@@ -17,9 +17,13 @@ Run this checklist before generating or editing code.
    [docs/workflow/dev-workflow.md](../workflow/dev-workflow.md).
 5. Inspect repository structure, package files, lockfiles, tests, and existing
    conventions.
-6. Draft a compact plan (exact files, public signatures, edge cases, and exact
+6. State the desired effect and the smallest change that produces it before
+   writing code.
+7. Draft a compact plan (exact files, public signatures, edge cases, and exact
    verification commands).
-7. State assumptions, rollback notes, and predeclared `N/A` items explicitly.
+8. Plan code comments and docstrings to follow the plain-language comment rule
+   in `docs/language-guidelines.md`.
+9. State assumptions, rollback notes, and predeclared `N/A` items explicitly.
 
 ## Completion Gate
 

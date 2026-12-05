@@ -41,3 +41,6 @@ any executable snippet/eval check failed or was skipped without an explicit
 - `90-99`: usable, but one or more senior decisions or checks remain implicit.
 - `70-89`: partial guidance or partial verification; requires remediation.
 - Below `70`: not acceptable for autonomous or production code generation.
+- Criterion 4 includes the plain-language comment rule in
+  `docs/language-guidelines.md`. Comments that restate the code, narrate edits,
+  hype the result, or pad with filler lower that score.

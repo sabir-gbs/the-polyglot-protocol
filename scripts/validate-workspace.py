@@ -3,17 +3,20 @@
 Enforces required entrypoints, ``SKILL.md`` YAML frontmatter, kebab-case
 naming (preserving native language conventions inside ``tests/`` and
 ``evals/tasks/*`` fixtures), Markdown headings, internal Markdown links,
-backticked repository paths, language guidance contracts, and vendored skill
-package sync per ``docs/languages/python/python.md``.
+backticked repository paths, language guidance contracts, model profiles,
+the artifact-group audit gate references, model-neutral core docs, and
+vendored skill package sync per ``docs/languages/python/python.md``.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
 import sys
 from collections.abc import Iterator
+from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -620,10 +623,309 @@ def check_files(root: Path = ROOT) -> list[str]:
         rel = path.relative_to(root)
         if is_ignored_rel_path(rel) or is_eval_fixture_file(rel):
             continue
+        # Hidden folders such as .github or local agent state are not docs.
+        if any(part.startswith(".") for part in rel.parts):
+            continue
         if path.suffix not in {".md", ".py", ".sh"}:
             continue
         errors.extend(_validate_single_file(path, root))
 
+    return errors
+
+
+ROLES: tuple[str, ...] = ("orchestrator", "auditor_a", "auditor_b", "worker")
+LICENCE_POLICIES: tuple[str, ...] = ("any", "permissive", "commercial-ok")
+PROFILE_KEYS: tuple[str, ...] = (
+    "name",
+    "harnesses",
+    "constraints",
+    "pins",
+    "fallback",
+    "verified_on",
+    "sources",
+)
+CONSTRAINT_KEYS: tuple[str, ...] = (
+    "allowed_providers",
+    "max_cost_per_mtok",
+    "licence_policy",
+    "local_only",
+)
+PROFILE_STALE_DAYS = 30
+MODEL_NAME_RE = re.compile(r"Sonnet|Opus|Haiku|gpt-|Gemini|Kimi|GLM|DeepSeek|Qwen|MiMo")
+MODEL_NEUTRAL_DOCS: tuple[str, ...] = (
+    "docs/workflow/artifact-group-audit-workflow.md",
+    "docs/workflow/dev-workflow.md",
+    "SKILL.md",
+)
+AUDIT_WORKFLOW_DOC = Path("docs/workflow/artifact-group-audit-workflow.md")
+AUDIT_GATE_THRESHOLD = "`85`"
+
+
+def check_audit_workflow_references(root: Path = ROOT) -> list[str]:
+    """Check the artifact-group audit gate doc, scorer, links, and threshold.
+
+    ``SKILL.md``, ``dev-workflow.md``, ``readme.md`` and ``docs/AGENTS.md``
+    must link the doc. The doc, ``dev-workflow.md`` and ``SKILL.md`` must state
+    the gate threshold. Files a lean install leaves out are skipped.
+
+    Args:
+        root: Repository or installed-skill root.
+
+    Returns:
+        Error strings (empty when every check passes).
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(B), where B is the byte size of the checked files.
+
+    Space complexity:
+        O(B).
+    """
+    doc = root / AUDIT_WORKFLOW_DOC
+    if not doc.is_file():
+        return [f"missing workflow doc: {AUDIT_WORKFLOW_DOC.as_posix()}"]
+    errors: list[str] = []
+    if not (root / "scripts" / "score-audit-gate.py").is_file():
+        errors.append("missing gate scorer: scripts/score-audit-gate.py")
+    skill = root / "SKILL.md"
+    dev_workflow = root / "docs" / "workflow" / "dev-workflow.md"
+    referrers = (skill, dev_workflow, root / "readme.md", root / "docs" / "AGENTS.md")
+    for path in referrers:
+        rel = path.relative_to(root).as_posix()
+        if not path.is_file():
+            errors.append(f"missing guidance file: {rel}")
+        elif AUDIT_WORKFLOW_DOC.name not in path.read_text(encoding="utf-8"):
+            errors.append(f"{rel} does not reference {AUDIT_WORKFLOW_DOC.name}")
+    for path in (doc, dev_workflow, skill):
+        if path.is_file() and AUDIT_GATE_THRESHOLD not in path.read_text(
+            encoding="utf-8"
+        ):
+            rel = path.relative_to(root).as_posix()
+            errors.append(f"{rel} does not state gate threshold {AUDIT_GATE_THRESHOLD}")
+    return errors
+
+
+def extract_profile_json(text: str) -> object:
+    """Return the parsed first fenced ``json`` block of a profile file.
+
+    Raises:
+        ValueError: If there is no block or it is not valid JSON.
+    """
+    match = re.search(r"```json\s*\n(.*?)\n```", text, re.DOTALL)
+    if match is None:
+        msg = "no ```json block found"
+        raise ValueError(msg)
+    try:
+        parsed: object = json.loads(match.group(1))
+    except json.JSONDecodeError as error:
+        msg = f"invalid JSON: {error}"
+        raise ValueError(msg) from error
+    return parsed
+
+
+def _is_name(value: object) -> bool:
+    """Return True for a non-empty, non-blank string."""
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _check_harnesses(harnesses: dict[str, object]) -> list[str]:
+    """Check each harness has a command and a list of known roles."""
+    errors: list[str] = []
+    for name, entry in harnesses.items():
+        if not isinstance(entry, dict):
+            errors.append(f"harnesses.{name} must be a JSON object")
+            continue
+        if not _is_name(entry.get("command")):
+            errors.append(f"harnesses.{name} needs a non-empty string command")
+        roles = entry.get("roles")
+        if not isinstance(roles, list) or not all(
+            isinstance(role, str) and role in ROLES for role in roles
+        ):
+            errors.append(
+                f"harnesses.{name} roles must be a list of names from {list(ROLES)}"
+            )
+    return errors
+
+
+def _check_fallback(fallback: dict[str, object], harnesses: object) -> list[str]:
+    """Check every role has a fallback and the two auditors use different models."""
+    errors: list[str] = []
+    for role in ROLES:
+        entry = fallback.get(role)
+        if not isinstance(entry, dict):
+            errors.append(f"fallback.{role} needs harness and model")
+            continue
+        for field_name in ("harness", "model"):
+            if not _is_name(entry.get(field_name)):
+                errors.append(
+                    f"fallback.{role} {field_name} must be a non-empty string"
+                )
+        harness = entry.get("harness")
+        if (
+            _is_name(harness)
+            and isinstance(harnesses, dict)
+            and harness not in harnesses
+        ):
+            errors.append(f"fallback.{role} uses undeclared harness {harness!r}")
+    models = [
+        entry.get("model")
+        for entry in (fallback.get("auditor_a"), fallback.get("auditor_b"))
+        if isinstance(entry, dict)
+    ]
+    if len(models) == 2 and all(_is_name(m) for m in models) and models[0] == models[1]:
+        errors.append(
+            "fallback uses the same model for auditor_a and auditor_b; "
+            "the gate needs two models"
+        )
+    return errors
+
+
+def _check_constraints(constraints: dict[str, object]) -> list[str]:
+    """Check the profile's constraints block keys and values."""
+    errors = [
+        f"missing constraints key: {key}"
+        for key in CONSTRAINT_KEYS
+        if key not in constraints
+    ]
+    if "allowed_providers" in constraints and not isinstance(
+        constraints["allowed_providers"], list
+    ):
+        errors.append("constraints.allowed_providers must be a list")
+    if constraints.get("licence_policy") not in LICENCE_POLICIES:
+        errors.append(f"licence_policy must be one of {list(LICENCE_POLICIES)}")
+    return errors
+
+
+def _check_verified_on(
+    data: dict[str, object], today: date
+) -> tuple[list[str], list[str]]:
+    """Return ``(errors, warnings)`` for the profile's ``verified_on`` date."""
+    verified = data.get("verified_on")
+    if isinstance(verified, str):
+        try:
+            age = (today - date.fromisoformat(verified)).days
+        except ValueError:
+            return ["verified_on must be an ISO date (YYYY-MM-DD)"], []
+        if age > PROFILE_STALE_DAYS:
+            return [], [
+                f"verified_on is {age} days old (over {PROFILE_STALE_DAYS} days); "
+                "re-verify"
+            ]
+        return [], []
+    if "verified_on" in data:
+        return ["verified_on must be an ISO date (YYYY-MM-DD)"], []
+    return [], []
+
+
+def validate_profile(data: object, today: date) -> tuple[list[str], list[str]]:
+    """Validate a parsed model profile and return ``(errors, warnings)``.
+
+    Wrong-typed values are reported as errors; malformed input never raises.
+    A ``verified_on`` date older than ``PROFILE_STALE_DAYS`` is a warning.
+
+    Args:
+        data: Parsed JSON from a profile's fenced ``json`` block.
+        today: Date used for the staleness check.
+
+    Returns:
+        ``(errors, warnings)``.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(H + R), where H is harness count and R is role count.
+
+    Space complexity:
+        O(H + R).
+    """
+    if not isinstance(data, dict):
+        return ["profile must be a JSON object"], []
+    errors = [f"missing key: {key}" for key in PROFILE_KEYS if key not in data]
+    for key in ("harnesses", "constraints", "pins", "fallback"):
+        if key in data and not isinstance(data[key], dict):
+            errors.append(f"{key} must be a JSON object")
+    sources = data.get("sources")
+    if "sources" in data and (
+        not isinstance(sources, list) or not all(isinstance(s, str) for s in sources)
+    ):
+        errors.append("sources must be a list of strings")
+    constraints = data.get("constraints")
+    if isinstance(constraints, dict):
+        errors.extend(_check_constraints(constraints))
+    harnesses = data.get("harnesses")
+    if isinstance(harnesses, dict):
+        errors.extend(_check_harnesses(harnesses))
+    fallback = data.get("fallback")
+    if isinstance(fallback, dict):
+        errors.extend(_check_fallback(fallback, harnesses))
+    date_errors, warnings = _check_verified_on(data, today)
+    errors.extend(date_errors)
+    return errors, warnings
+
+
+def check_profiles(root: Path = ROOT, today: date | None = None) -> list[str]:
+    """Validate every ``profiles/*.md`` file; print staleness warnings.
+
+    Args:
+        root: Repository or installed-skill root.
+        today: Date for the staleness check (defaults to today).
+
+    Returns:
+        Error strings (empty when every profile is valid).
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(P * B), where P is profile count and B is profile byte size.
+
+    Space complexity:
+        O(B).
+    """
+    profile_dir = root / "profiles"
+    if not profile_dir.is_dir():
+        return ["missing directory: profiles/"]
+    current = today if today is not None else date.today()
+    errors: list[str] = []
+    for path in sorted(profile_dir.glob("*.md")):
+        rel = path.relative_to(root).as_posix()
+        try:
+            data = extract_profile_json(path.read_text(encoding="utf-8"))
+        except ValueError as error:
+            errors.append(f"{rel}: {error}")
+            continue
+        problems, warnings = validate_profile(data, current)
+        errors.extend(f"{rel}: {problem}" for problem in problems)
+        for warning in warnings:
+            print(f"WARNING {rel}: {warning}")
+    errors.extend(
+        f"missing profile: profiles/{required}"
+        for required in ("default.md", "template.md")
+        if not (profile_dir / required).is_file()
+    )
+    return errors
+
+
+def find_model_names(text: str) -> list[str]:
+    """Return model-family tokens found in ``text``, in order of appearance."""
+    return MODEL_NAME_RE.findall(text)
+
+
+def check_core_docs_model_neutral(root: Path = ROOT) -> list[str]:
+    """Core workflow docs must not name a model; names live in ``profiles/``."""
+    errors: list[str] = []
+    for name in MODEL_NEUTRAL_DOCS:
+        path = root / name
+        if not path.is_file():
+            continue
+        hits = find_model_names(path.read_text(encoding="utf-8"))
+        if hits:
+            errors.append(
+                f"{name} names models {sorted(set(hits))}; move them to profiles/"
+            )
     return errors
 
 
@@ -649,6 +951,9 @@ def main() -> int:
     errors.extend(run_packaged_language_validator(ROOT))
     errors.extend(check_files(ROOT))
     errors.extend(check_markdown_links(ROOT))
+    errors.extend(check_audit_workflow_references(ROOT))
+    errors.extend(check_profiles(ROOT))
+    errors.extend(check_core_docs_model_neutral(ROOT))
     errors.extend(check_skill_package_sync(ROOT))
 
     if errors:

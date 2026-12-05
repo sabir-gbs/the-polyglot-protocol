@@ -7,10 +7,10 @@ description: Use when generating, reviewing, refactoring, or planning code in po
 
 Use this skill before code generation, code review, dependency changes,
 architecture changes, or refactoring in any single-language or polyglot
-repository. Optimized for **progressive disclosure** so both compact/fast models
-(e.g., Gemini 4 Hydrogen, GPT-6 Luna, Claude Haiku, DeepSeek Flash, Qwen, GLM,
-and Inkling) and larger models (e.g., GPT Terra, Claude Sonnet) produce
-verified, production-grade code.
+repository. Optimized for **progressive disclosure** so compact, fast models
+and larger models alike produce verified, production-grade code. Which model
+fills which role lives only in `profiles/`; this file and the workflow docs
+stay model-neutral.
 
 ## Precedence Rule (Zero Contradictions)
 
@@ -26,7 +26,7 @@ When using the fast path or running benchmark evals:
    (`PASS / FAIL / BLOCKED / N/A`); `docs/languages/scoring-rubric.md` applies
    to guidance-document audits only.
 
-## Fast-Path Workflow (Progressive Disclosure)
+## Required Workflow (Progressive Disclosure)
 
 Do **not** bulk-load every guide in this repo. Load **only** what the task needs:
 
@@ -46,6 +46,12 @@ Do **not** bulk-load every guide in this repo. Load **only** what the task needs
      [docs/languages/typescript/typescript.md](docs/languages/typescript/typescript.md)
    - Formal multi-artifact workflow / Docker / Lighthouse / browser QA:
      [docs/workflow/dev-workflow.md](docs/workflow/dev-workflow.md)
+   - Multi-artifact work: split it into artifact groups and pass each group
+     through the dual-auditor gate in
+     [docs/workflow/artifact-group-audit-workflow.md](docs/workflow/artifact-group-audit-workflow.md)
+     before starting the next group. Roles and harnesses:
+     [docs/workflow/role-resolution.md](docs/workflow/role-resolution.md);
+     model choices: `profiles/`.
 5. Execute every applicable verification command (order of authority:
    `task.json` in evals → project CI/scripts → detected local tools → active
    card gate) and iterate on exact errors up to 3 repairs until every
@@ -53,7 +59,9 @@ Do **not** bulk-load every guide in this repo. Load **only** what the task needs
 6. Report each gate with its literal command, exit status, and outcome
    (`PASS`, `FAIL`, `BLOCKED`, or predeclared `N/A`). Never report `PASS` when
    an applicable tool is missing—report `BLOCKED`.
-7. When editing this protocol repository itself, run:
+7. When editing this protocol repository itself, run validation from the skill
+   root (the folder that contains this file). It checks the protocol
+   repository, not the project you are generating code for:
 
 ```sh
 python3 scripts/validate-workspace.py
@@ -61,6 +69,9 @@ python3 scripts/validate-workspace.py
 
 ## Core Rules
 
+- **Basic rule**: take the minimal path, with the minimal change, that produces
+  the desired effect. Name the effect first. Do not add features, options, or
+  abstractions the request does not need.
 - **Discover before coding**: inspect manifests, lockfiles, tests, and existing
   conventions first. Never invent APIs, flags, package names, or config keys.
 - **Preserve repo conventions**: keep existing language, framework, package
@@ -73,6 +84,13 @@ python3 scripts/validate-workspace.py
   or dependencies until requirements justify them.
 - **External ground truth over self-confidence**: compiler, linter, strict type
   checker, sanitizer, and hidden/unit test outputs decide completion.
+- **Plain-language comments**: write code comments and docstrings in plain US
+  English at about a 6th grade reading level. Technical terms are fine. No
+  filler, hype, or edit narration. See `docs/language-guidelines.md`.
+- **Artifact-group audit gate**: a group passes at a mean score of `85` or more
+  from two independent auditors with no `CRITICAL` finding (`90` when only one
+  model family is available). The gate lets work continue; it is not a
+  completion claim, and the binary verification gates still decide completion.
 - **Honest status reporting**: use `BLOCKED` for missing applicable toolchains
   and reserve `N/A` strictly for predeclared inapplicable gates.
 
@@ -100,7 +118,13 @@ vs. anti-pattern code snippets, and runnable verification gates:
 - Runnable eval suite: [docs/evals/small-model-benchmarks.md](docs/evals/small-model-benchmarks.md)
 - Language choice: [docs/languages/decision-matrix.md](docs/languages/decision-matrix.md)
 - Hard stops: [docs/languages/do-not-generate-policy.md](docs/languages/do-not-generate-policy.md)
+- Required preflight: [docs/languages/pre-codegen-checklist.md](docs/languages/pre-codegen-checklist.md)
 - Universal guardrails: [docs/languages/universal-guardrails.md](docs/languages/universal-guardrails.md)
+- Artifact-group audit gate: [docs/workflow/artifact-group-audit-workflow.md](docs/workflow/artifact-group-audit-workflow.md)
+- Gate scorer: `scripts/score-audit-gate.py`
+- Role resolution and harness reference: [docs/workflow/role-resolution.md](docs/workflow/role-resolution.md)
+- Model profiles: `profiles/`
+- LLM failure modes: [docs/languages/top-llm-coding-nuances.md](docs/languages/top-llm-coding-nuances.md)
 - Guidance audit rubric: [docs/languages/scoring-rubric.md](docs/languages/scoring-rubric.md)
 - Status report: [docs/languages/score-report.md](docs/languages/score-report.md)
 

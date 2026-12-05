@@ -29,9 +29,16 @@ Key directories and guides:
   repair budget, and binary gate states (overrides `dev-workflow.md`).
 - `docs/workflow/dev-workflow.md`: Optional formal workflow for multi-artifact
   requests (Docker, Lighthouse, browser QA).
+- `docs/workflow/artifact-group-audit-workflow.md`: Per-artifact-group
+  dual-auditor audit gate for multi-artifact work.
+- `docs/workflow/role-resolution.md`: Harness classes, capability contract, and
+  observed harnesses.
+- `profiles/`: Model profiles (`default`, `opencode-open-weights`, `template`)
+  used by the audit gate. Model names live only here.
 - `adapters/`: Lightweight entrypoints and READMEs for Codex, Claude Code, and
   OpenCode.
-- `scripts/`: Zero-dependency Python validation and installation CLIs.
+- `scripts/`: Zero-dependency Python validation, installation, and gate-scoring
+  CLIs.
 - `tests/`: Automated `pytest` test suite for repository scripts.
 - `assets/`: Repository documentation visuals.
 

@@ -27,6 +27,10 @@ code—never string concatenation. Enforce integrity with `NOT NULL`, `PRIMARY K
 `FOREIGN KEY`, `UNIQUE`, and `CHECK` constraints, wrap multi-step writes in
 transactions, and provide idempotent `up.sql` and reversible `down.sql`.
 
+- Bind parameters carry data, not code. They cannot stand in for table names, column names, or sort direction.
+- Map the user's choice of identifier or `ASC` or `DESC` to a fixed allow-list in code. Do not paste the raw input into the query.
+- Avoid dynamic SQL inside stored procedures. If you cannot, bind values where the dialect allows, and validate or allow-list the other inputs.
+
 ## Source Documentation And Comments
 
 Comment migrations with intent, data impact, locking risk on large tables, and

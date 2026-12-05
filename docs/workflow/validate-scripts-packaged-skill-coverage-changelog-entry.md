@@ -27,3 +27,11 @@
 python scripts/validate-workspace.py
 python -m pytest tests/ -v
 ```
+
+## Correction (2026-10-11)
+
+- **Packaged copy.** The `Added` items describe a `the-polyglot-protocol/`
+  skill package and sync checks against it. That directory has never existed in
+  this repository's git history (`git log --all -- 'the-polyglot-protocol/*'`
+  is empty), so those checks only run in a host workspace that vendors the
+  skill.

@@ -15,10 +15,10 @@ from collections.abc import Callable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-INSTALLER_VERSION = "1.3.0"
+INSTALLER_VERSION = "1.4.0"
 
 DEFAULT_TARGETS: dict[str, Path] = {
-    "codex": Path.home() / ".codex" / "skills" / "the-polyglot-protocol",
+    "codex": Path.home() / ".agents" / "skills" / "the-polyglot-protocol",
     "claude-code": Path.home() / ".claude" / "skills" / "the-polyglot-protocol",
     "opencode": (
         Path.home() / ".config" / "opencode" / "skills" / "the-polyglot-protocol"
@@ -33,6 +33,7 @@ ALWAYS_EXCLUDED_NAMES: frozenset[str] = frozenset(
         ".pytest_cache",
         ".mypy_cache",
         ".ruff_cache",
+        ".superpowers",
         # Local agent settings and machine state never belong in an install.
         ".claude",
         ".codex",
@@ -55,6 +56,8 @@ DEV_ONLY_TOP_LEVEL: frozenset[str] = frozenset(
         ".github",
         ".gitignore",
         "assets",
+        # Release history cites workflow logs that a lean install drops.
+        "changelog.md",
         "evals",
         "pyproject.toml",
         "requirements-dev.txt",
@@ -75,7 +78,9 @@ DEV_ONLY_SCRIPTS: frozenset[str] = frozenset(
 
 KEEP_WORKFLOW_FILES: frozenset[str] = frozenset(
     {
+        "artifact-group-audit-workflow.md",
         "dev-workflow.md",
+        "role-resolution.md",
         "small-model-execution-loop.md",
     }
 )

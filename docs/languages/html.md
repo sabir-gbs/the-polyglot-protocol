@@ -29,6 +29,11 @@ all controls keyboard-operable, bind every `<label for="...">` (or `htmlFor` in
 JSX) to its input, and never rely on `placeholder` as a label. Avoid inline
 `onclick` handlers and non-tabular layout tables.
 
+- Render untrusted data only through the template engine's output encoding, and keep its default escaping on.
+- Do not join untrusted data into markup as strings. Use `textContent`, not `innerHTML`, for untrusted text.
+- Do not put untrusted data in `<script>` blocks or event-handler attributes. In CSS, untrusted data may only be a validated property value.
+- Add a Content Security Policy as a second layer. It does not replace escaping.
+
 ## Source Documentation And Comments
 
 Use HTML comments sparingly for template boundaries, server-rendered insertion

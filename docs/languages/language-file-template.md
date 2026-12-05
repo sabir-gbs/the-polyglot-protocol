@@ -35,3 +35,5 @@ kebab-case and do not include dates.
   red-green-refactor, refactoring playbook, senior checklist, and final
   guardrail sections.
 - Avoid generic advice that could apply to any language without adjustment.
+- Require comments and docstrings in plain US English at about a 6th grade
+  reading level, as `docs/language-guidelines.md` states.
