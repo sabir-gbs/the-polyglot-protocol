@@ -1,0 +1,720 @@
+"""Tests for ``scripts/review-pairs.py`` (blind dual-auditor review and judge).
+
+No test calls a real model CLI: stub ``claude`` and ``codex`` executables are put
+first on ``PATH``. The stubs log every call (arguments, working directory,
+prompt, start and end time) so tests can check what each reviewer was sent.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+import time
+from collections.abc import Callable
+from datetime import date
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+from conftest import REPO_ROOT, load_script
+
+PROFILE = REPO_ROOT / "profiles" / "uplift-benchmark.md"
+TASK_ID = "t1-demo"
+PAIR_ID = "t1-demo:seed-0"
+CRITERIA = (
+    "correctness",
+    "edge_cases",
+    "errors",
+    "performance",
+    "memory",
+    "safety",
+    "clarity",
+    "tests",
+    "scope",
+    "maintainability",
+)
+
+
+def _mod() -> ModuleType:
+    return load_script("review-pairs.py")
+
+
+def _auditor_text(marker: str = "m1") -> str:
+    """Return a valid auditor output with prose, 20 scores, 2 findings, a guess."""
+    lines = ["Here is my review.", ""]
+    for side, base in (("A", 7), ("B", 4)):
+        lines.extend(
+            f"SCORE {side} {name}: {(base + i) % 11}" for i, name in enumerate(CRITERIA)
+        )
+    lines.append(
+        f"FINDING HIGH B src/main.py:12 test:test_empty :: empty input crashes {marker}"
+    )
+    lines.append("FINDING LOW A src/util.py:3 code :: unused helper")
+    lines.append("GUESS A 70")
+    lines.append("Thanks.")
+    return "\n".join(lines) + "\n"
+
+
+JUDGE_TEXT = (
+    "Merged review follows.\n"
+    "JUDGED HIGH B src/main.py:12 agreed :: empty input crashes\n"
+    "JUDGED LOW A src/util.py:3 sol-only :: unused helper\n"
+    "INSIGHT 1 :: A handles empty input; B crashes.\n"
+    "INSIGHT 2 :: A has fewer unused helpers.\n"
+)
+
+
+# --------------------------------------------------------------------------- #
+# Contract parsing
+# --------------------------------------------------------------------------- #
+
+
+def test_valid_auditor_output_parses() -> None:
+    mod = _mod()
+    result = mod.parse_auditor_output(_auditor_text())
+    assert list(result.scores) == ["A", "B"]
+    assert list(result.scores["A"]) == list(CRITERIA)
+    assert result.scores["A"]["correctness"] == 7
+    assert result.scores["A"]["maintainability"] == (7 + 9) % 11
+    assert result.scores["B"]["correctness"] == 4
+    assert result.findings == [
+        {
+            "severity": "HIGH",
+            "side": "B",
+            "location": "src/main.py:12",
+            "evidence": "test:test_empty",
+            "description": "empty input crashes m1",
+        },
+        {
+            "severity": "LOW",
+            "side": "A",
+            "location": "src/util.py:3",
+            "evidence": "code",
+            "description": "unused helper",
+        },
+    ]
+    assert result.guess == {"side": "A", "confidence": 70}
+
+
+def _drop_first_score(text: str) -> str:
+    lines = text.splitlines()
+    first = next(i for i, line in enumerate(lines) if line.startswith("SCORE"))
+    del lines[first]
+    return "\n".join(lines)
+
+
+def _duplicate_score(text: str) -> str:
+    return text + "SCORE A correctness: 5\n"
+
+
+AUDITOR_MUTATIONS: dict[str, Callable[[str], str]] = {
+    "19 scores": _drop_first_score,
+    "duplicate score": _duplicate_score,
+    "score of 11": lambda t: t.replace(
+        "SCORE A correctness: 7", "SCORE A correctness: 11"
+    ),
+    "unknown criterion": lambda t: t.replace("SCORE A clarity:", "SCORE A style:"),
+    "FINDING SEVERE": lambda t: t.replace("FINDING LOW", "FINDING SEVERE"),
+    "missing ::": lambda t: t.replace("code :: unused", "code unused"),
+    "two GUESS lines": lambda t: t + "GUESS B 40\n",
+    "GUESS C 50": lambda t: t.replace("GUESS A 70", "GUESS C 50"),
+    "decorated score": lambda t: t.replace(
+        "SCORE A correctness: 7", "**SCORE A correctness: 7**"
+    ),
+    "bad evidence": lambda t: t.replace("test:test_empty", "hunch"),
+    "guess over 100": lambda t: t.replace("GUESS A 70", "GUESS A 101"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(AUDITOR_MUTATIONS))
+def test_auditor_contract_errors(case: str) -> None:
+    mod = _mod()
+    bad = AUDITOR_MUTATIONS[case](_auditor_text())
+    assert bad != _auditor_text()
+    with pytest.raises(mod.ContractError):
+        mod.parse_auditor_output(bad)
+
+
+def test_valid_judge_output_parses() -> None:
+    mod = _mod()
+    result = mod.parse_judge_output(JUDGE_TEXT)
+    assert result.judged[0] == {
+        "severity": "HIGH",
+        "side": "B",
+        "location": "src/main.py:12",
+        "agreement": "agreed",
+        "description": "empty input crashes",
+    }
+    assert result.judged[1]["agreement"] == "sol-only"
+    assert result.insights == [
+        {"rank": 1, "text": "A handles empty input; B crashes."},
+        {"rank": 2, "text": "A has fewer unused helpers."},
+    ]
+
+
+JUDGE_MUTATIONS: dict[str, Callable[[str], str]] = {
+    "zero JUDGED lines": lambda t: "\n".join(
+        line for line in t.splitlines() if not line.startswith("JUDGED")
+    ),
+    "INSIGHT rank gap": lambda t: t.replace("INSIGHT 2 ::", "INSIGHT 3 ::"),
+    "unknown agreement tag": lambda t: t.replace("sol-only", "both"),
+    "zero INSIGHT lines": lambda t: "\n".join(
+        line for line in t.splitlines() if not line.startswith("INSIGHT")
+    ),
+    "eleven insights": lambda t: (
+        t + "".join(f"INSIGHT {n} :: extra point {n}.\n" for n in range(3, 12))
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(JUDGE_MUTATIONS))
+def test_judge_contract_errors(case: str) -> None:
+    mod = _mod()
+    bad = JUDGE_MUTATIONS[case](JUDGE_TEXT)
+    assert bad != JUDGE_TEXT
+    with pytest.raises(mod.ContractError):
+        mod.parse_judge_output(bad)
+
+
+# --------------------------------------------------------------------------- #
+# Profile
+# --------------------------------------------------------------------------- #
+
+
+def test_benchmark_profile_validates() -> None:
+    validator = load_script("validate-workspace.py")
+    data = validator.extract_profile_json(PROFILE.read_text(encoding="utf-8"))
+    errors, warnings = validator.validate_profile(data, date(2026, 12, 5))
+    assert errors == []
+    assert warnings == []
+    roles = _mod().load_profile(PROFILE)
+    assert set(roles) == {"auditor_a", "auditor_b", "judge"}
+    assert "codex exec" in roles["auditor_a"].command
+    assert "--effort high" in roles["auditor_b"].command
+    assert "--effort medium" in roles["judge"].command
+    assert roles["auditor_a"].model != roles["auditor_b"].model
+
+
+# --------------------------------------------------------------------------- #
+# End-to-end pipeline with stub CLIs
+# --------------------------------------------------------------------------- #
+
+STUB_COMMON = """
+import json, os, sys, time
+from pathlib import Path
+
+stub_dir = Path(os.environ["STUB_DIR"])
+
+
+def arg_after(flag):
+    args = sys.argv[1:]
+    return args[args.index(flag) + 1] if flag in args else None
+
+
+def setting(kind, model, default):
+    path = stub_dir / f"{kind}-{model}"
+    return path.read_text(encoding="utf-8") if path.is_file() else default
+
+
+def log_call(cli, model, prompt, start):
+    record = {
+        "cli": cli,
+        "model": model,
+        "cwd": os.getcwd(),
+        "prompt": prompt,
+        "start": start,
+        "end": time.time(),
+        "args": sys.argv[1:],
+    }
+    with (stub_dir / "calls.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record) + "\\n")
+"""
+
+CLAUDE_STUB = """
+start = time.time()
+model = arg_after("--model")
+prompt = sys.stdin.read()
+time.sleep(float(setting("sleep", model, "0")))
+text = setting("out", model, "no output configured")
+cost = float(setting("cost", model, "0.01"))
+log_call("claude", model, prompt, start)
+print(json.dumps({
+    "result": text,
+    "total_cost_usd": cost,
+    "usage": {"input_tokens": 1200, "output_tokens": 340},
+    "duration_ms": 5,
+}))
+sys.exit(int(setting("exit", model, "0")))
+"""
+
+CODEX_STUB = """
+start = time.time()
+model = arg_after("-m")
+out_file = arg_after("-o")
+prompt = sys.stdin.read()
+time.sleep(float(setting("sleep", model, "0")))
+Path(out_file).write_text(setting("out", model, "no output"), encoding="utf-8")
+log_call("codex", model, prompt, start)
+usage = {
+    "input_tokens": 1000,
+    "cached_input_tokens": 200,
+    "output_tokens": 300,
+    "reasoning_output_tokens": 100,
+    "total_tokens": 1300,
+}
+print(json.dumps({"type": "thread.started", "thread_id": "x"}))
+print(json.dumps({"type": "turn.completed", "usage": usage}))
+"""
+
+
+class Harness:
+    """A temp run directory, stub CLIs, and helpers to run ``review-pairs``."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.mod = _mod()
+        self.roles = self.mod.load_profile(PROFILE)
+        self.run_dir = tmp_path / "run"
+        self.tasks_dir = tmp_path / "tasks"
+        self.stub_dir = tmp_path / "stub"
+        self.stub_dir.mkdir()
+        self.blind_calls: list[dict[str, object]] = []
+        self._write_stubs(tmp_path / "bin", monkeypatch)
+        self._write_run()
+        # Default: every reviewer returns a valid contract.
+        self.set_output("auditor_a", _auditor_text("marker-from-auditor-a"))
+        self.set_output("auditor_b", _auditor_text("marker-from-auditor-b"))
+        self.set_output("judge", JUDGE_TEXT)
+
+    def _write_stubs(self, bin_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        bin_dir.mkdir()
+        for name, body in (("claude", CLAUDE_STUB), ("codex", CODEX_STUB)):
+            path = bin_dir / name
+            path.write_text(
+                f"#!{sys.executable}\n{STUB_COMMON}\n{body}", encoding="utf-8"
+            )
+            path.chmod(0o755)
+        monkeypatch.setenv(
+            "PATH", f"{bin_dir}:{Path(sys.executable).parent}:/usr/bin:/bin"
+        )
+        monkeypatch.setenv("STUB_DIR", str(self.stub_dir))
+
+    def _write_run(self) -> None:
+        task_dir = self.tasks_dir / TASK_ID
+        task_dir.mkdir(parents=True)
+        (task_dir / "prompt.md").write_text(
+            "# Demo task\n\nBuild a widget counter. Handle empty input.\n",
+            encoding="utf-8",
+        )
+        self.run_dir.mkdir()
+        records = []
+        for arm, g4, edge in (("baseline", "FAIL", 11), ("treatment", "PASS", 17)):
+            workspace = self.run_dir / "workspaces" / TASK_ID / PAIR_ID / arm
+            (workspace / "src").mkdir(parents=True)
+            (workspace / "src" / "main.py").write_text(
+                f"print('{arm}-code')\n", encoding="utf-8"
+            )
+            gates = {
+                gate: {
+                    "status": "PASS",
+                    "command": "true",
+                    "exit_code": 0,
+                    "evidence": f"exit 0 in /tmp/ws/{arm}/src",
+                }
+                for gate in (
+                    "G1_build",
+                    "G2_lint",
+                    "G3_types_sanitizers",
+                    "G5_safety",
+                    "G6_hygiene",
+                )
+            }
+            gates["G4_tests"] = {
+                "status": g4,
+                "command": "pytest hidden",
+                "exit_code": 0 if g4 == "PASS" else 1,
+                "evidence": (
+                    f"{arm.upper()} test_empty_input failed\nEDGE_CASES {edge}/20"
+                ),
+            }
+            records.append(
+                {
+                    "task_id": TASK_ID,
+                    "pair_id": PAIR_ID,
+                    "arm": arm,
+                    "seed": 0,
+                    "model_id": "builder-model",
+                    "overall_status": "PASS" if g4 == "PASS" else "FAIL",
+                    "passed_gates": 6 if g4 == "PASS" else 5,
+                    "applicable_gates": 6,
+                    "gates": dict(sorted(gates.items())),
+                    "edge_cases": {"passed": edge, "total": 20},
+                }
+            )
+        self._write_jsonl(self.run_dir / "records.jsonl", records)
+        measurements: list[dict[str, object]] = [
+            {
+                "task_id": TASK_ID,
+                "pair_id": PAIR_ID,
+                "arm": arm,
+                "seed": 0,
+                "model_id": "builder-model",
+                "name": "diff-20k",
+                "status": "OK",
+                "repeats": 5,
+                "wall_s": {"median": wall, "min": wall, "max": wall},
+                "cpu_s": {"median": wall, "min": wall, "max": wall},
+                "max_rss_kib": {"median": 2048, "min": 2000, "max": 2100},
+                "gpu_mem_mib": None,
+                "kpis": {"ops": {"median": ops, "unit": "ops/s"}},
+                "error": None,
+            }
+            for arm, wall, ops in (
+                ("baseline", 0.5, 900.0),
+                ("treatment", 0.25, 1800.0),
+            )
+        ]
+        self._write_jsonl(self.run_dir / "measurements.jsonl", measurements)
+
+    @staticmethod
+    def _write_jsonl(path: Path, rows: list[dict[str, object]]) -> None:
+        path.write_text(
+            "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+        )
+
+    def set_output(self, role: str, text: str) -> None:
+        (self.stub_dir / f"out-{self.roles[role].model}").write_text(
+            text, encoding="utf-8"
+        )
+
+    def set_value(self, kind: str, role: str, value: float) -> None:
+        (self.stub_dir / f"{kind}-{self.roles[role].model}").write_text(
+            str(value), encoding="utf-8"
+        )
+
+    def fake_blind_pair(
+        self, baseline: Path, treatment: Path, *, pair_id: str, seed: int, out_dir: Path
+    ) -> dict[str, object]:
+        """Stand-in for Task 3's ``blind_pair``: treatment always goes to ``A``."""
+        self.blind_calls.append({"pair_id": pair_id, "seed": seed})
+        shutil.copytree(treatment, out_dir / "A")
+        shutil.copytree(baseline, out_dir / "B")
+        mapping: dict[str, object] = {
+            "pair_id": pair_id,
+            "seed": seed,
+            "A": "treatment",
+            "B": "baseline",
+            "leaks": {"A": [], "B": []},
+        }
+        (out_dir / "sealed-mapping.json").write_text(
+            json.dumps(mapping), encoding="utf-8"
+        )
+        return mapping
+
+    def run(self, *extra: str) -> int:
+        argv = [
+            "--run-dir",
+            str(self.run_dir),
+            "--profile",
+            str(PROFILE),
+            "--budget-usd",
+            "50",
+            "--tasks-dir",
+            str(self.tasks_dir),
+            *extra,
+        ]
+        code: int = self.mod.main(argv, blind_pair_fn=self.fake_blind_pair)
+        return code
+
+    def calls(self) -> list[dict[str, object]]:
+        path = self.stub_dir / "calls.jsonl"
+        if not path.is_file():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def calls_for(self, role: str) -> list[dict[str, object]]:
+        model = self.roles[role].model
+        return [call for call in self.calls() if call["model"] == model]
+
+    def reviews(self) -> list[dict[str, object]]:
+        path = self.run_dir / "reviews.jsonl"
+        if not path.is_file():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def review(self, role: str) -> dict[str, object]:
+        matches = [r for r in self.reviews() if r["role"] == role]
+        assert len(matches) == 1, matches
+        return matches[0]
+
+    def spend(self) -> list[dict[str, object]]:
+        path = self.run_dir / "spend.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+@pytest.fixture
+def harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Harness:
+    return Harness(tmp_path, monkeypatch)
+
+
+def test_full_run_writes_ok_records_and_raw_outputs(harness: Harness) -> None:
+    assert harness.run() == 0
+    assert harness.blind_calls == [{"pair_id": PAIR_ID, "seed": 0}]
+    records = harness.reviews()
+    assert [r["role"] for r in records].count("judge") == 1
+    auditor_a = harness.review("auditor_a")
+    assert auditor_a["status"] == "OK"
+    assert auditor_a["attempts"] == 1
+    assert auditor_a["task_id"] == TASK_ID
+    assert auditor_a["pair_id"] == PAIR_ID
+    assert auditor_a["seed"] == 0
+    assert auditor_a["model_id"] == harness.roles["auditor_a"].model
+    assert auditor_a["guess"] == {"side": "A", "confidence": 70}
+    judge = harness.review("judge")
+    assert judge["status"] == "OK"
+    assert judge["scores"] is None
+    assert judge["insights"] == [
+        {"rank": 1, "text": "A handles empty input; B crashes."},
+        {"rank": 2, "text": "A has fewer unused helpers."},
+    ]
+    for record in records:
+        raw = harness.run_dir / str(record["raw_path"])
+        assert raw.is_file()
+        assert raw.resolve().is_relative_to((harness.run_dir / "reviews").resolve())
+
+
+def test_each_review_runs_in_its_own_copy_outside_the_run_dir(
+    harness: Harness,
+) -> None:
+    assert harness.run() == 0
+    cwds = {str(call["cwd"]) for call in harness.calls()}
+    assert len(cwds) == 3
+    for cwd in cwds:
+        assert not Path(cwd).resolve().is_relative_to(harness.run_dir.resolve())
+        assert not Path(cwd).resolve().is_relative_to(REPO_ROOT)
+
+
+def test_invalid_review_is_retried_once_then_recorded(harness: Harness) -> None:
+    harness.set_output("auditor_b", "I think both versions look fine overall.\n")
+    assert harness.run() == 1
+    assert len(harness.calls_for("auditor_b")) == 2
+    record = harness.review("auditor_b")
+    assert record["status"] == "INVALID"
+    assert record["attempts"] == 2
+    assert record["scores"] is None
+    assert record["guess"] is None
+    # The valid auditor and the judge still produce records.
+    assert harness.review("auditor_a")["status"] == "OK"
+    assert harness.review("judge")["status"] == "OK"
+
+
+def test_cli_failure_is_retried_once_then_recorded_as_error(
+    harness: Harness,
+) -> None:
+    harness.set_value("exit", "auditor_b", 1)
+    assert harness.run() == 1
+    assert len(harness.calls_for("auditor_b")) == 2
+    record = harness.review("auditor_b")
+    assert record["status"] == "ERROR"
+    assert record["attempts"] == 2
+    # Both failed calls were still paid for, so both are in the ledger.
+    roles = [entry["role"] for entry in harness.spend()]
+    assert roles.count("auditor_b") == 2
+
+
+def test_judge_is_skipped_and_recorded_when_no_auditor_is_valid(
+    harness: Harness,
+) -> None:
+    harness.set_output("auditor_a", "Looks fine.\n")
+    harness.set_output("auditor_b", "SCORE A correctness: 7\n")
+    assert harness.run() == 1
+    assert harness.calls_for("judge") == []
+    judge = harness.review("judge")
+    assert judge["status"] == "ERROR"
+    assert judge["attempts"] == 0
+    assert (harness.run_dir / str(judge["raw_path"])).is_file()
+    assert harness.review("auditor_a")["status"] == "INVALID"
+    assert harness.review("auditor_b")["status"] == "INVALID"
+
+
+def test_auditors_run_in_parallel_then_judge(harness: Harness) -> None:
+    harness.set_value("sleep", "auditor_a", 1.0)
+    harness.set_value("sleep", "auditor_b", 1.0)
+    started = time.monotonic()
+    assert harness.run() == 0
+    assert time.monotonic() - started < 10
+    auditors = harness.calls_for("auditor_a") + harness.calls_for("auditor_b")
+    assert len(auditors) == 2
+    first_start = min(float(str(call["start"])) for call in auditors)
+    last_end = max(float(str(call["end"])) for call in auditors)
+    assert last_end - first_start < 1.8
+    (judge_call,) = harness.calls_for("judge")
+    assert float(str(judge_call["start"])) >= last_end
+    judge_prompt = str(judge_call["prompt"])
+    assert "marker-from-auditor-a" in judge_prompt
+    assert "marker-from-auditor-b" in judge_prompt
+
+
+def test_judge_prompt_contains_measurements_and_grades_but_no_arm_names(
+    harness: Harness,
+) -> None:
+    assert harness.run() == 0
+    calls = harness.calls()
+    assert len(calls) == 3
+    for call in calls:
+        prompt = str(call["prompt"])
+        assert "baseline" not in prompt.lower()
+        assert "treatment" not in prompt.lower()
+        assert "Build a widget counter" in prompt
+        assert "diff-20k" in prompt
+        assert "G4_tests" in prompt
+        assert "17/20" in prompt
+        assert "11/20" in prompt
+        assert "1800" in prompt
+        assert "SCORE" in prompt
+    (judge_call,) = harness.calls_for("judge")
+    assert "JUDGED" in str(judge_call["prompt"])
+    # Version A holds the treatment copy in the fake blinding, so its edge-case
+    # count (17/20) must be listed under A, before B's section.
+    judge_prompt = str(judge_call["prompt"])
+    assert judge_prompt.index("17/20") < judge_prompt.index("11/20")
+
+
+def test_budget_cap_stops_before_next_call(harness: Harness) -> None:
+    (harness.run_dir / "spend.jsonl").write_text(
+        json.dumps(
+            {
+                "stage": "build",
+                "role": "worker",
+                "model_id": "builder-model",
+                "cost_usd": 40.0,
+                "estimated": False,
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "stage": "build",
+                "role": "worker",
+                "model_id": "builder-model",
+                "cost_usd": 9.9,
+                "estimated": False,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    harness.set_value("cost", "auditor_b", 0.10)
+    assert harness.run() == 3
+    # Both auditors started below the cap; the judge call would follow the
+    # spend that reached 50.0, so it is never made.
+    assert len(harness.calls_for("auditor_a")) == 1
+    assert len(harness.calls_for("auditor_b")) == 1
+    assert harness.calls_for("judge") == []
+    # Finished results are kept.
+    assert harness.review("auditor_a")["status"] == "OK"
+    assert harness.review("auditor_b")["status"] == "OK"
+    assert [r for r in harness.reviews() if r["role"] == "judge"] == []
+    total = sum(float(str(entry["cost_usd"])) for entry in harness.spend())
+    assert total >= 50.0
+
+
+def test_budget_already_reached_makes_no_call(harness: Harness) -> None:
+    (harness.run_dir / "spend.jsonl").write_text(
+        json.dumps(
+            {
+                "stage": "build",
+                "role": "worker",
+                "model_id": "builder-model",
+                "cost_usd": 50.0,
+                "estimated": False,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert harness.run() == 3
+    assert harness.calls() == []
+    assert harness.reviews() == []
+
+
+def test_claude_cost_and_codex_tokens_are_recorded(
+    harness: Harness, tmp_path: Path
+) -> None:
+    harness.set_value("cost", "auditor_b", 0.25)
+    assert (
+        harness.run("--codex-usd-per-mtok-in", "2", "--codex-usd-per-mtok-out", "10")
+        == 0
+    )
+    auditor_b = harness.review("auditor_b")
+    assert auditor_b["cost_usd"] == pytest.approx(0.25)
+    assert auditor_b["tokens"] == {"input": 1200, "output": 340}
+    auditor_a = harness.review("auditor_a")
+    assert auditor_a["tokens"] == {"input": 1000, "output": 300}
+    # 1000 input tokens at $2/Mtok plus 300 output tokens at $10/Mtok.
+    assert auditor_a["cost_usd"] == pytest.approx(0.005)
+    ledger = {str(entry["role"]): entry for entry in harness.spend()}
+    assert ledger["auditor_a"]["estimated"] is True
+    assert ledger["auditor_a"]["stage"] == "review"
+    assert ledger["auditor_a"]["cost_usd"] == pytest.approx(0.005)
+    assert ledger["auditor_b"]["estimated"] is False
+    assert ledger["auditor_b"]["cost_usd"] == pytest.approx(0.25)
+    assert ledger["judge"]["stage"] == "judge"
+
+    # Without the per-Mtok flags the Codex cost is unknown (null), tokens stay.
+    (harness.run_dir / "reviews.jsonl").unlink()
+    (harness.run_dir / "spend.jsonl").unlink()
+    assert harness.run() == 0
+    auditor_a = harness.review("auditor_a")
+    assert auditor_a["cost_usd"] is None
+    assert auditor_a["tokens"] == {"input": 1000, "output": 300}
+    ledger = {str(entry["role"]): entry for entry in harness.spend()}
+    assert ledger["auditor_a"]["estimated"] is True
+
+
+def test_codex_usage_counts_separate_reasoning_tokens() -> None:
+    mod = _mod()
+    events = "\n".join(
+        [
+            "not json",
+            json.dumps({"type": "item.completed", "item": {"text": "hi"}}),
+            json.dumps(
+                {
+                    "type": "turn.completed",
+                    "usage": {
+                        "input_tokens": 10,
+                        "cached_input_tokens": 0,
+                        "output_tokens": 5,
+                        "reasoning_output_tokens": 3,
+                        "total_tokens": 18,
+                    },
+                }
+            ),
+        ]
+    )
+    assert mod.find_token_usage(events) == {"input": 10, "output": 8}
+    assert mod.find_token_usage("prose only") is None
+
+
+def test_dry_run_makes_no_model_calls(harness: Harness) -> None:
+    assert harness.run("--dry-run") == 0
+    assert harness.calls() == []
+    assert harness.reviews() == []
+    assert not (harness.run_dir / "spend.jsonl").exists()
+    prompts = sorted((harness.run_dir / "reviews").rglob("*prompt*.md"))
+    assert prompts, "dry run should write the rendered prompts for inspection"
+
+
+def test_rerun_reuses_finished_reviews(harness: Harness) -> None:
+    assert harness.run() == 0
+    assert len(harness.calls()) == 3
+    assert harness.run() == 0
+    assert len(harness.calls()) == 3
+    assert len(harness.reviews()) == 3
+
+
+def test_only_pair_filters_and_unknown_pair_is_an_error(harness: Harness) -> None:
+    assert harness.run("--only-pair", "missing:seed-9") == 2
+    assert harness.calls() == []
+    assert harness.run("--only-pair", PAIR_ID) == 0
+    assert len(harness.calls()) == 3
