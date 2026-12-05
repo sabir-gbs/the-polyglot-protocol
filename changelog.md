@@ -3,6 +3,36 @@
 All notable changes to The Polyglot Protocol are recorded here. The newest
 entry is first. Dates use `YYYY-MM-DD`.
 
+## Unreleased: edge-case protocol for runtime correctness
+
+Branch `feat/edge-case-runtime-correctness`, 2026-12-05.
+
+### Why this change exists
+
+Small and fast models iterate until code compiles, then stop. The code builds
+but gives wrong output on edge cases because nothing made them test those
+cases. Gate G4 now needs runtime proof, not only a passing build.
+
+### Changes
+
+- New `docs/workflow/edge-case-protocol.md`: an edge-case matrix written before
+  code with expected outputs taken from the spec, a ten-class edge-case
+  catalog, red-first tests seen failing on a stub, runs of the real entrypoint
+  on every spec example, a three-mutant probe, changed-line branch coverage of
+  `90%` where a coverage tool exists, property or differential tests for
+  parsers and math, and optional independent tests from a second model.
+- `SKILL.md`, `docs/workflow/small-model-execution-loop.md`, and
+  `docs/languages/pre-codegen-checklist.md` load the protocol and tighten G4.
+- Every Tier-1 card has a new `## Edge-Case Checklist` with language-specific
+  inputs to test. The language validator requires it, with at least 5 items,
+  and requires the protocol doc. Lean installs keep the protocol doc.
+
+### Known limits
+
+- The eval suite has not yet measured the effect. The grader still checks G4
+  with hidden tests only; it does not check the matrix, red run, or mutants.
+- Tier-2 cards do not have the checklist yet.
+
 ## Unreleased: model-agnostic audit gate and round one fixes
 
 Branch `feat/model-agnostic-roles`, 2026-10-11. This is a large change. It adds

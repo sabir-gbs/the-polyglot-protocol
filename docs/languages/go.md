@@ -138,6 +138,24 @@ Use goroutines + `context.Context` + bounded semaphores/worker pools for
 concurrent work. Always run `go test -race ./...` (requires cgo + C compiler)
 to prove zero data races.
 
+## Edge-Case Checklist
+
+Add these rows to the edge-case matrix in
+`docs/workflow/edge-case-protocol.md`. Each names an input to test and the
+runtime bug it catches.
+
+- A write to a nil map: panics. A nil slice is safe for `len` and `append`,
+  but JSON encodes it as `null`, not `[]`.
+- `"héllo"`: `len` counts bytes and `s[i]` is a byte; `range` yields runes.
+- `math.MaxInt64 + 1`: integers wrap silently; check bounds before math.
+- A closed channel: receive returns the zero value; send and double `close`
+  panic.
+- A cancelled `context`: every goroutine exits; test for leaks and run
+  `go test -race`.
+- Output built from a map: iteration order is random; sort keys first.
+- Parsers: fuzz with `go test -fuzz=FuzzName -fuzztime=10s`. Coverage:
+  `go test -coverprofile=cover.out ./...`.
+
 ## Verification Gate
 
 Run all applicable gates (if `GATES.md` exists, it replaces this section):

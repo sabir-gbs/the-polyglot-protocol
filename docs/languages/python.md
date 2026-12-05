@@ -134,6 +134,29 @@ blocking I/O, and processes or native extensions for CPU-bound work. Require
 timeouts, cancellation cleanup, bounded queues, and benchmarks before adding
 parallelism or GPU libraries.
 
+## Edge-Case Checklist
+
+Add these rows to the edge-case matrix in
+`docs/workflow/edge-case-protocol.md`. Each names an input to test and the
+runtime bug it catches.
+
+- `True` / `False` where an `int` is expected: `bool` is a subclass of `int`,
+  so `isinstance(True, int)` is `True`; reject bools explicitly.
+- `" 7 "`, `"+7"`, `"1_000"`, `"٣"`: `int()` accepts all of them; use a regex
+  or `str.isascii()` when the spec wants plain ASCII digits.
+- `0.1 + 0.2`, `round(2.5)`, `nan`: float error, banker's rounding
+  (`round(2.5) == 2`), and `nan != nan`; use `Decimal` for money.
+- `-7 // 2` and `-7 % 2`: floor division gives `-4` and `1`, not `-3` and `-1`.
+- `""`, `" "`, `"a  b"`: `"".split(",") == [""]`, and `split()` with no
+  argument differs from `split(" ")` on repeated spaces.
+- Two calls in a row: a mutable default argument (`def f(x=[])`) keeps state
+  between calls.
+- Naive versus aware `datetime`, and a daylight saving shift with `zoneinfo`:
+  comparing the two raises `TypeError`.
+- Property tests: use Hypothesis `@given` if it is already a dev dependency.
+  Coverage: `python -m coverage run --branch -m pytest` then
+  `python -m coverage report` if coverage is installed.
+
 ## Verification Gate
 
 Run all applicable gates (if `GATES.md` exists, it replaces this section):

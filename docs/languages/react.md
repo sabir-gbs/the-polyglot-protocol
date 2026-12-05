@@ -174,6 +174,26 @@ responsive during expensive renders, and `AbortController` for cancellable
 requests. Offload heavy client compute to Web Workers rather than blocking the
 main UI thread.
 
+## Edge-Case Checklist
+
+Add these rows to the edge-case matrix in
+`docs/workflow/edge-case-protocol.md`. Each names an input to test and the
+runtime bug it catches.
+
+- Each render state: empty list, one item, loading, error, and very long text.
+  Each state gets its own test.
+- Insert, delete, and reorder list items: stable unique keys keep each row's
+  state on the right item (index keys fail this).
+- Unmount during a fetch and a change of dependency: effect cleanup aborts the
+  request and stops updates; StrictMode runs effects twice in development.
+- Two fast requests where the first finishes last: only the latest result may
+  render.
+- Double-click on submit: one submission only.
+- Input value `""` versus `undefined`: switching makes a controlled input
+  uncontrolled; number inputs give strings.
+- Keyboard-only use, queried with `getByRole` and driven with user-event: every
+  action works without a mouse.
+
 ## Verification Gate
 
 Run all applicable project scripts (using locally installed tools; if

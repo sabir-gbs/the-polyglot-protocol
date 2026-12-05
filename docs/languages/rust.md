@@ -125,6 +125,26 @@ Use `tokio`/async for concurrent I/O, `rayon` or scoped threads for CPU-bound
 parallelism, and bounded channels for backpressure. Never use `unsafe` for
 concurrency without `miri`/stress validation.
 
+## Edge-Case Checklist
+
+Add these rows to the edge-case matrix in
+`docs/workflow/edge-case-protocol.md`. Each names an input to test and the
+runtime bug it catches.
+
+- `u32::MAX + 1`: overflow panics in debug builds but wraps in release; use
+  `checked_*` or `saturating_*` and test at the max value in both profiles.
+- An empty collection with `len() - 1`: `usize` underflow panics; check
+  `is_empty()` first.
+- `&s[..1]` on `"é"`: slicing a `str` off a char boundary panics; use
+  `char_indices` or `s.get(..n)`.
+- Inputs that reach `unwrap`, `expect`, or `v[i]`: each panic is a runtime
+  failure; test the bad input and return a `Result` instead.
+- `f64::NAN` in sorting: `partial_cmp` returns `None`; use `total_cmp`.
+- Output built from a `HashMap`: iteration order changes between runs; sort
+  before printing or comparing.
+- Property tests: use `proptest` if it is already a dev dependency. Coverage:
+  `cargo llvm-cov` if installed.
+
 ## Verification Gate
 
 Run all applicable gates (if `GATES.md` exists, it replaces this section):

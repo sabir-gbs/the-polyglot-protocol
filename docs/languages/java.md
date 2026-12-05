@@ -134,6 +134,26 @@ Use virtual threads or bounded `ExecutorService` for concurrent I/O; never use
 unbounded thread pools (`Executors.newCachedThreadPool`) on untrusted load.
 Restore thread interrupts and shut down executors cleanly.
 
+## Edge-Case Checklist
+
+Add these rows to the edge-case matrix in
+`docs/workflow/edge-case-protocol.md`. Each names an input to test and the
+runtime bug it catches.
+
+- `Integer.MAX_VALUE + 1` and `Math.abs(Integer.MIN_VALUE)`: overflow wraps
+  silently; use `Math.addExact` and friends.
+- Boxed values outside `-128..127` compared with `==`: false even when equal;
+  use `equals`.
+- `new BigDecimal("2.0")` versus `"2.00"`: `equals` compares scale; use
+  `compareTo`. `1 / 3` with no rounding mode throws `ArithmeticException`.
+- `null` unboxed to a primitive: throws `NullPointerException`; `Map.get`
+  returns `null` both for a missing key and a `null` value.
+- `"a,b,,".split(",")`: trailing empty strings are dropped; `split(".")` is a
+  regex that matches every character.
+- Removing items inside a for-each loop: `ConcurrentModificationException`;
+  use `removeIf` or an `Iterator`.
+- Output built from a `HashMap`: order is not stable; sort first.
+
 ## Verification Gate
 
 Run the project's full verification lifecycle (Maven or Gradle; if `GATES.md`

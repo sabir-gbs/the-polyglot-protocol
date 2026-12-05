@@ -12,6 +12,11 @@ the smallest change to pass, then refactor with tests green. If a test cannot be
 added, document the manual verification and why automated coverage is not
 practical.
 
+A passing test only counts once it has been seen failing: against a stub, the
+old code, or a deliberate mutant. Build tests from the edge-case matrix in
+`docs/workflow/edge-case-protocol.md`, with expected values taken from the
+spec rather than from running the code.
+
 ## Refactoring Playbook
 
 - **Characterization Refactor**: capture current behavior with tests before

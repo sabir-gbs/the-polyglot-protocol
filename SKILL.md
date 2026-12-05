@@ -35,8 +35,11 @@ Do **not** bulk-load every guide in this repo. Load **only** what the task needs
 2. Read the active language/runtime card(s) under `docs/languages/` (e.g.,
    `docs/languages/python.md`, or `docs/languages/react.md` paired with
    `typescript.md`, `html.md`, `css.md` for React UI tasks).
-3. Respect hard stops in [docs/languages/do-not-generate-policy.md](docs/languages/do-not-generate-policy.md).
-4. Load **on demand only**:
+3. Before writing tests or code that changes behavior, read
+   [docs/workflow/edge-case-protocol.md](docs/workflow/edge-case-protocol.md)
+   and build its edge-case matrix. Compiling code is not proof that it works.
+4. Respect hard stops in [docs/languages/do-not-generate-policy.md](docs/languages/do-not-generate-policy.md).
+5. Load **on demand only**:
    - Language selection: [docs/language-guidelines.md](docs/language-guidelines.md)
      and [docs/languages/decision-matrix.md](docs/languages/decision-matrix.md)
    - Full refactoring playbook or senior checklists:
@@ -52,14 +55,14 @@ Do **not** bulk-load every guide in this repo. Load **only** what the task needs
      before starting the next group. Roles and harnesses:
      [docs/workflow/role-resolution.md](docs/workflow/role-resolution.md);
      model choices: `profiles/`.
-5. Execute every applicable verification command (order of authority:
+6. Execute every applicable verification command (order of authority:
    `task.json` in evals → project CI/scripts → detected local tools → active
    card gate) and iterate on exact errors up to 3 repairs until every
    applicable binary gate is `PASS`.
-6. Report each gate with its literal command, exit status, and outcome
+7. Report each gate with its literal command, exit status, and outcome
    (`PASS`, `FAIL`, `BLOCKED`, or predeclared `N/A`). Never report `PASS` when
    an applicable tool is missing—report `BLOCKED`.
-7. When editing this protocol repository itself, run validation from the skill
+8. When editing this protocol repository itself, run validation from the skill
    root (the folder that contains this file). It checks the protocol
    repository, not the project you are generating code for:
 
@@ -84,6 +87,10 @@ python3 scripts/validate-workspace.py
   or dependencies until requirements justify them.
 - **External ground truth over self-confidence**: compiler, linter, strict type
   checker, sanitizer, and hidden/unit test outputs decide completion.
+- **Runtime proof, not just a build**: G4 passes only when the edge-case
+  matrix is fully tested, new tests were seen failing first, the real
+  entrypoint matches the spec examples, and a three-mutant probe is caught.
+  See `docs/workflow/edge-case-protocol.md`.
 - **Plain-language comments**: write code comments and docstrings in plain US
   English at about a 6th grade reading level. Technical terms are fine. No
   filler, hype, or edit narration. See `docs/language-guidelines.md`.
@@ -118,6 +125,7 @@ vs. anti-pattern code snippets, and runnable verification gates:
 - Runnable eval suite: [docs/evals/small-model-benchmarks.md](docs/evals/small-model-benchmarks.md)
 - Language choice: [docs/languages/decision-matrix.md](docs/languages/decision-matrix.md)
 - Hard stops: [docs/languages/do-not-generate-policy.md](docs/languages/do-not-generate-policy.md)
+- Edge-case protocol (runtime correctness): [docs/workflow/edge-case-protocol.md](docs/workflow/edge-case-protocol.md)
 - Required preflight: [docs/languages/pre-codegen-checklist.md](docs/languages/pre-codegen-checklist.md)
 - Universal guardrails: [docs/languages/universal-guardrails.md](docs/languages/universal-guardrails.md)
 - Artifact-group audit gate: [docs/workflow/artifact-group-audit-workflow.md](docs/workflow/artifact-group-audit-workflow.md)

@@ -27,6 +27,8 @@ Key directories and guides:
   `docs/languages/typescript/typescript.md`).
 - `docs/workflow/small-model-execution-loop.md`: Fast-path execution loop,
   repair budget, and binary gate states (overrides `dev-workflow.md`).
+- `docs/workflow/edge-case-protocol.md`: Edge-case matrix, red-first tests,
+  entrypoint runs, and mutation probe that gate G4 runtime correctness.
 - `docs/workflow/dev-workflow.md`: Optional formal workflow for multi-artifact
   requests (Docker, Lighthouse, browser QA).
 - `docs/workflow/artifact-group-audit-workflow.md`: Per-artifact-group

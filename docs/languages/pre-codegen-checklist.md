@@ -21,9 +21,13 @@ Run this checklist before generating or editing code.
    writing code.
 7. Draft a compact plan (exact files, public signatures, edge cases, and exact
    verification commands).
-8. Plan code comments and docstrings to follow the plain-language comment rule
+8. Write the edge-case matrix from
+   [edge-case-protocol.md](../workflow/edge-case-protocol.md), including the
+   active card's `## Edge-Case Checklist`, with expected outputs taken from the
+   spec.
+9. Plan code comments and docstrings to follow the plain-language comment rule
    in `docs/language-guidelines.md`.
-9. State assumptions, rollback notes, and predeclared `N/A` items explicitly.
+10. State assumptions, rollback notes, and predeclared `N/A` items explicitly.
 
 ## Completion Gate
 

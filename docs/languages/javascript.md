@@ -152,6 +152,24 @@ Async/await handles I/O concurrency, not CPU parallelism. Keep the event loop
 unblocked; move measured CPU-heavy tasks to Worker Threads or Web Workers with
 timeouts and cancellation.
 
+## Edge-Case Checklist
+
+Add these rows to the edge-case matrix in
+`docs/workflow/edge-case-protocol.md`. Each names an input to test and the
+runtime bug it catches.
+
+- `0`, `""`, `false` with `||`: `count || 10` replaces a valid `0`; use `??`.
+- `null`: `typeof null === "object"`; check `value === null` first.
+- `==` comparisons: `"0" == false` is `true`; use `===` and test mixed types.
+- `[10, 9, 1].sort()`: sorts as strings to `[1, 10, 9]`; pass a comparator.
+- Keys `__proto__`, `constructor`, `prototype` in merged input: prototype
+  pollution; use `Object.create(null)` or skip those keys.
+- `new Date("2026-01-01")` is UTC but `new Date("2026-01-01T00:00")` is local
+  time, and months are 0-based in `new Date(y, m, d)`.
+- `2 ** 53 + 1` and `"😀".length === 2`: integer precision and UTF-16 length.
+- Unhandled promise rejection and a rejected `await` inside a loop: the error
+  must reach the caller.
+
 ## Verification Gate
 
 Run all applicable project scripts (using locally installed tools; if

@@ -115,6 +115,26 @@ Keep transactions short to avoid lock contention and deadlocks. Use
 `CREATE INDEX CONCURRENTLY` (PostgreSQL) on large live tables, batch large
 backfills, and choose isolation levels deliberately.
 
+## Edge-Case Checklist
+
+Add these rows to the edge-case matrix in
+`docs/workflow/edge-case-protocol.md`. Each names an input to test and the
+runtime bug it catches.
+
+- `NULL` values: `x = NULL` is never true; `NOT IN` with a `NULL` in the list
+  returns no rows; `COUNT(col)` skips `NULL`s; `SUM` over zero rows is `NULL`
+  (wrap in `COALESCE`).
+- Empty table, one row, and duplicate keys: each query returns the stated
+  result, not an error or a duplicate.
+- Ties in `ORDER BY` with `LIMIT` / `OFFSET`: add a unique tiebreaker column so
+  pages are stable.
+- `5 / 2` on integer columns: integer division gives `2`; cast when the spec
+  wants a fraction. Store money as `NUMERIC`, not a float.
+- Date ranges: use `>= start` and `< end`; `BETWEEN` includes both ends.
+- Bad rows: unique, foreign key, and check constraints reject them, and a
+  failed transaction rolls back fully.
+- Text: trailing spaces, case, and collation; empty string versus `NULL`.
+
 ## Verification Gate
 
 Execute migrations (including idempotence and `down -> down -> up` rollback)

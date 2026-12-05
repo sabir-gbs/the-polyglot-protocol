@@ -132,6 +132,27 @@ Use `async`/`await` for I/O and bounded `System.Threading.Channels` or
 `Parallel.ForEachAsync(..., new ParallelOptions { MaxDegreeOfParallelism = ... })`
 for measured CPU work, always propagating `CancellationToken`.
 
+## Edge-Case Checklist
+
+Add these rows to the edge-case matrix in
+`docs/workflow/edge-case-protocol.md`. Each names an input to test and the
+runtime bug it catches.
+
+- `int.MaxValue + 1`: wraps unless in a `checked` context; use `checked` for
+  counts and `decimal` for money.
+- `Math.Round(2.5)`: returns `2` (banker's rounding by default); pass a
+  `MidpointRounding` value when the spec says otherwise.
+- `double.Parse("1.5")` under a German culture: parses wrong or throws; pass
+  `CultureInfo.InvariantCulture`. Use `ToUpperInvariant` for keys.
+- `null` passed to a non-nullable parameter: nullable reference types are
+  compile-time only; guard with `ArgumentNullException.ThrowIfNull`.
+- `"a,,b".Split(',')`: keeps empty entries by default; pass
+  `StringSplitOptions` when the spec says to drop them.
+- A LINQ query enumerated twice: it runs twice, and its exceptions appear at
+  enumeration time; call `ToList()` when needed.
+- `DateTime` with `Kind` `Unspecified`: time zone errors; prefer
+  `DateTimeOffset`.
+
 ## Verification Gate
 
 Run all applicable gates against the solution/project (if `GATES.md` exists,

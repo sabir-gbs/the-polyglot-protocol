@@ -122,6 +122,24 @@ Keep DOM trees lean and use `width`/`height`, responsive `srcset`, and `defer`
 scripts so browser parsing, layout, and compositing run smoothly without render
 blocking.
 
+## Edge-Case Checklist
+
+Add these rows to the edge-case matrix in
+`docs/workflow/edge-case-protocol.md`. Each names an input to test and the
+runtime bug it catches.
+
+- Zero items, one item, and very long text or long words with no spaces: the
+  layout and meaning hold.
+- User text containing `<`, `&`, and quotes: it renders as text, never markup.
+- Form fields left empty, whitespace only, at max length, and with a bad
+  format: each shows an error tied to its field (`aria-describedby`,
+  `aria-invalid`).
+- Keyboard only: every control is reachable with Tab, works with Enter or
+  Space, and shows a visible focus ring.
+- Right-to-left text (`dir="rtl"`) and multi-byte characters.
+- Missing optional data (no image, no description): no broken element or empty
+  label remains.
+
 ## Verification Gate
 
 Run the project's locked local HTML/accessibility lint and build scripts (never

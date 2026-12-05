@@ -147,6 +147,28 @@ Use `pthreads` / C11 `<stdatomic.h>` only with documented lock hierarchy,
 memory ordering, and clean shutdown. Validate with ThreadSanitizer
 (`-fsanitize=thread`) and stress tests before shipping.
 
+## Edge-Case Checklist
+
+Add these rows to the edge-case matrix in
+`docs/workflow/edge-case-protocol.md`. Each names an input to test and the
+runtime bug it catches.
+
+- `INT_MIN / -1`, `abs(INT_MIN)`, `INT_MAX + 1`: signed overflow is undefined
+  behavior; check before the operation.
+- `n == 0` with `n - 1` on a `size_t`: it wraps to a huge value.
+- A string exactly the buffer size: room for the `NUL` byte (`len + 1`);
+  `strncpy` may leave no terminator; check the `snprintf` return value for
+  truncation.
+- A short read: `fread` and `read` may return fewer bytes than asked; tell EOF
+  from error with `feof` and `ferror`.
+- Byte `0xFF` read with `getc`: store the result in an `int` so it is not
+  confused with `EOF`.
+- Bytes above `0x7F` passed to `isdigit` or `isspace`: cast to
+  `unsigned char` first.
+- Every error path: memory and files are freed; run tests under ASan, UBSan,
+  and LeakSanitizer. For parsers, fuzz with libFuzzer (`-fsanitize=fuzzer`)
+  when clang is available.
+
 ## Verification Gate
 
 Configure, build, and execute the exact same sanitizer-instrumented test target
