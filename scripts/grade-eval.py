@@ -1448,7 +1448,7 @@ def run_verify_self(
     out_path: Path | None = None,
     root: Path = ROOT,
 ) -> tuple[int, list[EvalRecord]]:
-    """Verify exact 12-task inventory passes on ``reference/`` and fails on ``faulty/``.
+    """Verify every inventoried task passes on ``reference/`` and fails on ``faulty/``.
 
     Args:
         evals_dir: Directory containing ``<task_id>/`` subdirectories.
@@ -1457,8 +1457,8 @@ def run_verify_self(
         root: Repository root directory.
 
     Returns:
-        Tuple of ``(exit_code, records)``. Exit ``0`` only when all 12 tasks
-        exist, zero references fail, all expected faulty gates fail, and (in
+        Tuple of ``(exit_code, records)``. Exit ``0`` only when every inventoried
+        task exists, zero references fail, all expected faulty gates fail, and (in
         ``strict=True`` mode) zero tasks are ``BLOCKED``.
 
     Raises:
@@ -1560,7 +1560,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--verify-self",
         action="store_true",
-        help="verify all 12 tasks pass on reference/ and fail on faulty/",
+        help="verify every inventoried task passes on reference/ and fails on faulty/",
     )
     parser.add_argument(
         "--strict",

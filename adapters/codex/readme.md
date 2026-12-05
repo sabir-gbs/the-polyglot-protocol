@@ -15,7 +15,8 @@ agents.
 - Use `../../docs/languages/pre-codegen-checklist.md` before editing.
 - Read the relevant individualized language guide under
   `../../docs/languages/`.
-- Record unsupported workflow checks as explicit `N/A` items.
+- Record inapplicable workflow checks as predeclared `N/A` items and applicable
+  checks with a missing tool as `BLOCKED`.
 
 ## Accuracy Controls
 

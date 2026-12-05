@@ -26,8 +26,8 @@ Do not submit changes that reduce the validation score below `100/100`.
 - Do not put dates in filenames.
 - Keep guidance concise and action-oriented.
 - Prefer official or primary sources for version and tooling claims.
-- Record unsupported checks as explicit `N/A` items instead of pretending they
-  passed.
+- Record checks that do not apply as predeclared `N/A` items, and applicable
+  checks whose tool is missing as `BLOCKED`, instead of pretending they passed.
 
 ## Pull Requests
 
@@ -37,4 +37,4 @@ Include:
 - Reason for the change
 - Files touched
 - Validation output
-- Any intentional `N/A` decisions
+- Any intentional `N/A` decisions and any `BLOCKED` checks

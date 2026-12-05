@@ -70,7 +70,7 @@ bar.
 | Agents guess at APIs and flags | Agents verify before relying on tools or APIs |
 | Generic code ignores repository conventions | Code follows existing language, framework, and project patterns |
 | Language and runtime choices drift | Language choice follows documented decision rules |
-| Validation is skipped or vague | Validation is required, and unsupported checks are marked `N/A` with evidence |
+| Validation is skipped or vague | Validation is required: checks that do not apply are predeclared `N/A`, and applicable checks with a missing tool are `BLOCKED`, never `PASS` |
 | Dependencies get added casually | Dependencies require justification, version checks, and risk review |
 | Every session needs the same standards explained again | Standards are portable and reusable across agents |
 
@@ -145,7 +145,7 @@ If you have to ask for these things manually, you need a protocol.
   senior decision, final guardrail, and LLM coding guardrail standards
 - `docs/languages/<language>/readme.md`: human-readable quality,
   completeness, and accuracy decisions for each language and runtime
-- `evals/` + `docs/evals/small-model-benchmarks.md`: **12 executable A/B eval
+- `evals/` + `docs/evals/small-model-benchmarks.md`: **15 executable A/B eval
   task packages** (pinned scaffolds, grader-owned hidden tests, reference &
   faulty fixtures, JSON schema, Dockerfile) plus `scripts/run-eval.py` and
   `scripts/grade-eval.py`
@@ -209,8 +209,7 @@ language guidance validation: PASS
 language files: 24 (tier-1: 14, tier-2: 10)
 language readmes: 24
 operational files: 13
-eval tasks: 12
-structure: PASS
+eval tasks: 15
 workspace validation: PASS
 ```
 
@@ -230,7 +229,8 @@ workspace validation: PASS
 - Use platform-native languages for product surfaces.
 - Prefer the shortest reliable supported path.
 - Verify dependency, runtime, and API claims from local code or official docs.
-- Treat unsupported checks as explicit `N/A` items with evidence.
+- Mark inapplicable checks as predeclared `N/A` with a reason, and applicable
+  checks whose tool is missing as `BLOCKED`; never report either as `PASS`.
 
 ## Human-Readable Decision Guides
 
@@ -253,8 +253,13 @@ Each coding environment adapter also has a README:
 ## Project Status
 
 - Structural & contract validation: `PASS` (`python3 scripts/validate-workspace.py`)
-- Executable eval grader self-check: `PASS` (`python3 scripts/grade-eval.py --verify-self`)
-- Live LLM A/B trial results: none published yet (see [docs/languages/score-report.md](docs/languages/score-report.md) and [docs/evals/small-model-benchmarks.md](docs/evals/small-model-benchmarks.md))
+- Executable eval grader self-check: `PASS` for all 15 tasks in the Docker CI
+  job (`python3 scripts/grade-eval.py --verify-self --strict`); hosts without
+  Go, JDK, .NET, or PostgreSQL report those tasks as `BLOCKED`
+- Live LLM A/B trial results: one exploratory pilot is published (18 trials:
+  1 seed x 6 tasks x 3 arms, every arm at 100%). It is below the `>= 5` paired
+  trials per task required for uplift claims, so no model-uplift result is
+  published yet (see [docs/languages/score-report.md](docs/languages/score-report.md) and [docs/evals/small-model-benchmarks.md](docs/evals/small-model-benchmarks.md))
 
 ## License
 

@@ -24,8 +24,9 @@ model.
   and document trust boundaries.
 - **Partial implementation**: update docs, tests, configs, exports, packaging,
   and operational notes when the code change requires them.
-- **False confidence**: record assumptions, evidence, and unsupported `N/A`
-  decisions instead of pretending unsupported checks passed.
+- **False confidence**: record assumptions, evidence, predeclared `N/A`
+  decisions, and `BLOCKED` checks (applicable but tool missing) instead of
+  pretending unsupported checks passed.
 
 ## Required Behavior
 

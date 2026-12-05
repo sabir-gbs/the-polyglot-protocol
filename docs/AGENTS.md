@@ -19,13 +19,16 @@ Key directories and guides:
 - `AGENTS.md`: Root contributor and agent entrypoint.
 - `docs/language-guidelines.md`: Language selection, default toolchains, and
   cross-language code generation rules.
-- `docs/languages/`: Individualized guidance for 22 languages, matching
+- `docs/languages/`: Individualized guidance for 24 languages, runtimes, and
+  frameworks, matching
   human-readable `<language>/readme.md` guides, shared
   `docs/languages/universal-guardrails.md`, operational governance files, and
   deep guides (`docs/languages/python/python.md`,
   `docs/languages/typescript/typescript.md`).
-- `docs/workflow/dev-workflow.md`: Operating workflow for add, change, and
-  update requests.
+- `docs/workflow/small-model-execution-loop.md`: Fast-path execution loop,
+  repair budget, and binary gate states (overrides `dev-workflow.md`).
+- `docs/workflow/dev-workflow.md`: Optional formal workflow for multi-artifact
+  requests (Docker, Lighthouse, browser QA).
 - `adapters/`: Lightweight entrypoints and READMEs for Codex, Claude Code, and
   OpenCode.
 - `scripts/`: Zero-dependency Python validation and installation CLIs.
@@ -34,8 +37,10 @@ Key directories and guides:
 
 ## Guidance Documents & Rules
 
-Check guidance before changing files. Use `docs/workflow/dev-workflow.md` for
-the operating process, `docs/language-guidelines.md` for language choice and
+Check guidance before changing files, loading only what the task needs as
+`SKILL.md` describes. Use `docs/workflow/small-model-execution-loop.md` for the
+operating process, `docs/workflow/dev-workflow.md` for formal multi-artifact
+work, `docs/language-guidelines.md` for language choice and
 default toolchains, `docs/languages/universal-guardrails.md` for shared
 standards, the relevant file under `docs/languages/` before generating
 language-specific code, `docs/languages/python/python.md` for Python code and
@@ -86,12 +91,15 @@ and internal Markdown link integrity.
 
 Use short, imperative commit subjects (for example, `Harden skill installer
 path validation`). Pull requests should include a summary, reason for the
-change, files touched, validation output, and any intentional `N/A` decisions.
+change, files touched, validation output, any intentional `N/A` decisions
+(predeclared inapplicable checks), and any `BLOCKED` checks (applicable but the
+tool was unavailable).
 Include screenshots only for rendered documentation or user interfaces.
 
 ## Agent-Specific Instructions
 
-Read `SKILL.md` and `docs/workflow/dev-workflow.md` before making add, change,
-script, or update requests in this workspace. Treat unsupported workflow steps
-as explicit `N/A` items with evidence rather than inventing build, deployment,
-or browser checks.
+Read `SKILL.md` first and follow its precedence rule before making add, change,
+script, or update requests in this workspace. Mark checks that do not apply to
+the change as predeclared `N/A` with a reason, and mark applicable checks whose
+tool is missing as `BLOCKED`, rather than inventing build, deployment, or
+browser checks.

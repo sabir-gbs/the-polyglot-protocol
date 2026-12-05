@@ -28,7 +28,7 @@ Every benchmark task is versioned under `evals/tasks/<task-id>/` with:
   `faulty/` compiles, lints, and passes `G5` safety checks, failing
   specifically at `G4_tests`) verified via
   `python3 scripts/grade-eval.py --verify-self` (and `--strict` inside the full
-  container where all 12 toolchains are installed).
+  container where every task's toolchain is installed).
 
 > Running the eval harness requires the full repository checkout (or an install
 > created with `python3 scripts/install-skill.py --include-dev`). Lean skill
@@ -176,8 +176,13 @@ generalization from worked-example transfer).
   `10a`, `11`, `12`, `13` — all `6/6 PASS` on `reference/` and `5/6 FAIL` at
   `G4_tests` on `faulty/`); `4/15` (`08`, `09a`, `09b`, `10b`) require Docker /
   CI (`--verify-self --strict`) where Go, JDK 21, .NET 10 SDK, and PostgreSQL 16
-  are installed.
-- **Live LLM A/B Pilot Results ([evals/results/haiku-5-5-pilot.jsonl](../../evals/results/haiku-5-5-pilot.jsonl))**:
+  are installed. The `docker-eval-matrix` CI job verified all `15/15` in strict
+  mode (zero `BLOCKED`) at harness `2.1.0`.
+- **Live LLM A/B Pilot Results ([evals/results/haiku-5-5-pilot.jsonl](../../evals/results/haiku-5-5-pilot.jsonl))**
+  (exploratory only: one seed per task, below the `>= 5` paired-trial bar for
+  publishing uplift; recorded before harness `2.1.0`, so the records do not
+  carry the `isolation` field and the isolation mode below is not
+  machine-verifiable):
   `18` paired schema-validated trials of `claude-haiku-5-5` (`small-fast`,
   `effort=low`, `cli-native` project-only isolation) across `3` core tasks
   (`01-python-ledger-cli`, `05-rust-log-aggregator`, `06-c-tlv-parser`) + `3`
