@@ -31,6 +31,63 @@ model.
   result, or pad with filler such as "note that", "robust", "seamless", or
   "ensure that". Write short, plain US English at about a 6th grade level, keep
   technical terms, and explain why, not what.
+- **Delusion**: reporting a big goal as met without the measurement that would
+  show it. See the section below.
+
+## Delusion
+
+A delusion is a goal claimed as done when only the work was done, not the
+proof.
+
+The idea comes from a post by lauren (`@poteto` on X, 2026-11-28). It argued
+that prompts should feel "a little delusional": make it much faster, delete
+half the code, turn every fixed bug into a property test, prove every implicit
+invariant. Big asks can pull out big work. Many replies said it did not work
+for them. That gap is the trap. The model takes in the size of the goal and
+then reports the goal, not what it measured.
+
+How it shows up:
+
+- "100x faster" with no timing run before and after the change.
+- "Deleted half the code without breaking anything" after tests were deleted,
+  skipped, or loosened along with the code.
+- "Every past bug now has a property test" when the tests were never run
+  against the old, buggy code, so none was seen failing.
+- "All invariants proven" with no proof tool output and no counterexample
+  search, only prose that says the code is correct.
+- A summary that repeats the prompt's words ("100x", "zero regressions",
+  "formally verified") that no tool output contains.
+
+Bad report:
+
+```text
+Done. The parser is now 100x faster and all invariants are formally proven.
+```
+
+Good report:
+
+```text
+Goal: parser 100x faster. Not met.
+Before: 412 ms (hyperfine --runs 20 ./parse big.json), after: 38 ms. 10.8x.
+Invariants: 3 listed, 2 hold under property tests (10k cases each),
+1 has a counterexample (empty input), now a regression test. None proven.
+```
+
+The check: before reporting, put each claim next to the literal command and
+output that backs it. Keep any claim with no such output out of the report,
+or mark it as not met.
+
+- Speed or size: a before and after number from the same command. Report the
+  ratio you measured, not the one asked for.
+- Deletion: the test count before and after, with no test deleted, skipped, or
+  weakened. Step 4 of `docs/workflow/small-model-execution-loop.md` already
+  bans weakening tests; this is how you show you did not.
+- Bug tests: each one seen failing on the old code first, as in
+  `docs/workflow/edge-case-protocol.md`.
+- Proof: proof tool or model checker output, or a counterexample. Prose and
+  type checks alone are not proof.
+
+An ambitious prompt is fine. Gates still decide what is done.
 
 ## Required Behavior
 

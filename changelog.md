@@ -3,6 +3,24 @@
 All notable changes to The Polyglot Protocol are recorded here. The newest
 entry is first. Dates use `YYYY-MM-DD`.
 
+## Unreleased: delusion antipattern
+
+Branch `feat/delusion-antipattern`, 2026-12-05.
+
+### Why this change exists
+
+Big, "delusional" goals in a prompt can pull out big work, but a model can
+then report the goal instead of what it measured. The idea comes from a post
+by `@poteto` on X (2026-11-28) and the replies saying it did not work.
+
+### Changes
+
+- `docs/languages/top-llm-coding-nuances.md` names **Delusion** as a failure
+  mode, with how it shows up, a bad and a good report, and the check: each
+  claim sits next to the command output that backs it, or is marked not met.
+- `docs/languages/do-not-generate-policy.md` adds a hard stop for it, so it is
+  loaded on the fast path and in the eval treatment bundle.
+
 ## Unreleased: edge-case eval tasks
 
 Branch `feat/edge-case-eval-tasks`, 2026-12-05. Builds on
