@@ -356,6 +356,38 @@ def _measure_command(
     return record
 
 
+def _copy_without_links(src: Path, workdir: Path, rel: Path) -> None:
+    """Copy one file to ``workdir/rel`` without ever writing through a symlink.
+
+    Args:
+        src: Grader-owned source file.
+        workdir: Root of the measurement workdir.
+        rel: Destination path relative to ``workdir``.
+
+    Returns:
+        None.
+
+    Raises:
+        OSError: If a directory or file cannot be created.
+
+    Time complexity:
+        O(D) for path depth D, plus the file copy.
+
+    Space complexity:
+        O(1).
+    """
+    current = workdir
+    for part in rel.parent.parts:
+        current = current / part
+        if current.is_symlink():
+            current.unlink()
+        current.mkdir(exist_ok=True)
+    dest = workdir / rel
+    if dest.is_symlink():
+        dest.unlink()
+    shutil.copy2(src, dest)
+
+
 def _prepare_workdir(task_dir: Path, submission: Path, workdir: Path) -> None:
     """Copy submission, locked scaffold files, and bench inputs into ``workdir``."""
     shutil.copytree(submission, workdir, symlinks=True, dirs_exist_ok=True)
@@ -363,11 +395,14 @@ def _prepare_workdir(task_dir: Path, submission: Path, workdir: Path) -> None:
     for rel in manifest.get("locked_files", []):
         src = task_dir / "scaffold" / rel
         if src.is_file():
-            (workdir / rel).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, workdir / rel)
+            _copy_without_links(src, workdir, Path(rel))
     bench = task_dir / "bench"
     if bench.is_dir():
-        shutil.copytree(bench, workdir / "bench", dirs_exist_ok=True)
+        for item in sorted(bench.rglob("*")):
+            if item.is_file():
+                _copy_without_links(
+                    item, workdir, Path("bench") / item.relative_to(bench)
+                )
 
 
 def measure_submission(

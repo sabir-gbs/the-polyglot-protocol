@@ -273,3 +273,49 @@ def test_submission_symlinks_are_not_followed(tmp_path: Path) -> None:
     (sub / "link").symlink_to(outside)
     (rec,) = run(task_dir, sub)
     assert rec["status"] == "OK", rec["error"]
+
+
+def _prep(task_dir: Path, sub: Path, tmp_path: Path) -> Path:
+    workdir = tmp_path / "work"
+    ms._prepare_workdir(task_dir, sub, workdir)
+    return workdir
+
+
+def test_locked_file_symlink_is_replaced_not_written_through(tmp_path: Path) -> None:
+    task_dir, sub = make_task(tmp_path, [cmd("pass")], repeats=1)
+    (task_dir / "scaffold" / "lock.txt").write_text("LOCKED", encoding="utf-8")
+    manifest = json.loads((task_dir / "task.json").read_text(encoding="utf-8"))
+    manifest["locked_files"] = ["lock.txt"]
+    (task_dir / "task.json").write_text(json.dumps(manifest), encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("original", encoding="utf-8")
+    (sub / "lock.txt").symlink_to(outside)
+    workdir = _prep(task_dir, sub, tmp_path)
+    assert outside.read_text(encoding="utf-8") == "original"
+    assert not (workdir / "lock.txt").is_symlink()
+    assert (workdir / "lock.txt").read_text(encoding="utf-8") == "LOCKED"
+
+
+def test_symlinked_parent_dir_and_bench_are_not_written_through(
+    tmp_path: Path,
+) -> None:
+    task_dir, sub = make_task(tmp_path, [cmd("pass")], repeats=1)
+    (task_dir / "scaffold" / "d").mkdir()
+    (task_dir / "scaffold" / "d" / "lock.txt").write_text("LOCKED", encoding="utf-8")
+    (task_dir / "bench" / "a.txt").write_text("bench", encoding="utf-8")
+    manifest = json.loads((task_dir / "task.json").read_text(encoding="utf-8"))
+    manifest["locked_files"] = ["d/lock.txt"]
+    (task_dir / "task.json").write_text(json.dumps(manifest), encoding="utf-8")
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "lock.txt").write_text("original", encoding="utf-8")
+    (outside_dir / "a.txt").write_text("original", encoding="utf-8")
+    (sub / "d").symlink_to(outside_dir)
+    (sub / "bench").symlink_to(outside_dir)
+    workdir = _prep(task_dir, sub, tmp_path)
+    assert (outside_dir / "lock.txt").read_text(encoding="utf-8") == "original"
+    assert (outside_dir / "a.txt").read_text(encoding="utf-8") == "original"
+    assert (workdir / "d" / "lock.txt").read_text(encoding="utf-8") == "LOCKED"
+    assert (workdir / "bench" / "a.txt").read_text(encoding="utf-8") == "bench"
+    assert not (workdir / "d").is_symlink()
+    assert not (workdir / "bench").is_symlink()
