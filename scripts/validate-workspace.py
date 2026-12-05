@@ -25,6 +25,8 @@ IGNORED_DIRS: frozenset[str] = frozenset(
     {
         ".git",
         ".venv",
+        # Agent state and agent worktrees, which hold other checkouts.
+        ".claude",
         "__pycache__",
         ".pytest_cache",
         ".mypy_cache",

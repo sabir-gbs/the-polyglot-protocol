@@ -155,3 +155,11 @@ def test_check_skill_package_sync_detects_missing_dir_missing_file_and_drift(
     assert any(
         "missing" in err and "validate-language-guidance.py" in err for err in errors
     )
+
+
+def test_agent_worktrees_under_dot_claude_are_ignored(tmp_path: Path) -> None:
+    _seed_minimal_workspace(tmp_path)
+    nested = tmp_path / ".claude" / "worktrees" / "wt" / "docs"
+    nested.mkdir(parents=True)
+    (nested / "notes.md").write_text("# Notes\n\nSee `scripts/missing.py`.\n")
+    assert not any(".claude" in err for err in vw.check_markdown_links(tmp_path))
