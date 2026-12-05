@@ -1,0 +1,18 @@
+{
+  "name": "eval-ts-semver-resolver",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "node --check src/semver.ts && node --check test/semver.test.ts",
+    "lint": "eslint src/semver.ts test/semver.test.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test test/semver.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "22.15.3",
+    "@typescript-eslint/eslint-plugin": "8.32.0",
+    "@typescript-eslint/parser": "8.32.0",
+    "eslint": "9.26.0",
+    "typescript": "5.8.3"
+  }
+}
