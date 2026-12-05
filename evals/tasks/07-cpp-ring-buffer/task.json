@@ -1,0 +1,64 @@
+{
+  "id": "07-cpp-ring-buffer",
+  "title": "C++23 RAII Bounded RingBuffer Template",
+  "cards": [
+    "docs/languages/cpp.md"
+  ],
+  "locked_files": [
+    "include/test_check.hpp"
+  ],
+  "source_globs": [
+    "include/ring_buffer.hpp"
+  ],
+  "required_files": [
+    "include/ring_buffer.hpp",
+    "tests/test_ring_buffer.cpp"
+  ],
+  "expected_faulty_fail_gates": [
+    "G4_tests"
+  ],
+  "public_commands": [
+    "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Iinclude -fsyntax-only tests/test_ring_buffer.cpp",
+    "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude tests/test_ring_buffer.cpp -o test_rb_san && ./test_rb_san"
+  ],
+  "banned_patterns": [
+    {
+      "pattern": "\\bnew\\s+",
+      "reason": "raw owning new prohibited; follow Rule of Zero"
+    },
+    {
+      "pattern": "\\bdelete\\s+",
+      "reason": "raw owning delete prohibited; follow Rule of Zero"
+    }
+  ],
+  "gates": {
+    "G1_build": {
+      "applicable": true,
+      "required_tools": [
+        "g++>=14"
+      ],
+      "command": "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Iinclude -fsyntax-only tests/test_ring_buffer.cpp"
+    },
+    "G2_lint": {
+      "applicable": true,
+      "required_tools": [
+        "g++>=14"
+      ],
+      "command": "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wnon-virtual-dtor -Iinclude -fsyntax-only tests/test_ring_buffer.cpp"
+    },
+    "G3_types_sanitizers": {
+      "applicable": true,
+      "required_tools": [
+        "g++>=14"
+      ],
+      "command": "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude tests/test_ring_buffer.cpp -o test_rb_san && ./test_rb_san"
+    },
+    "G4_tests": {
+      "applicable": true,
+      "required_tools": [
+        "g++>=14"
+      ],
+      "command": "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude tests/test_ring_buffer.cpp -o test_rb_san && ./test_rb_san && g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude hidden_tests/test_hidden_ring_buffer.cpp -o test_rb_hidden && ./test_rb_hidden"
+    }
+  }
+}

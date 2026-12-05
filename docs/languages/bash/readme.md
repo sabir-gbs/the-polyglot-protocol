@@ -2,7 +2,7 @@
 
 Purpose: Shell glue and local command orchestration.
 
-Use this README as the human-readable summary for `bash.md`. The full rules live in `../bash.md`.
+Use this README as the human-readable summary for `../bash.md`.
 
 ## Quality Controls
 
@@ -29,4 +29,5 @@ Use this README as the human-readable summary for `bash.md`. The full rules live
 - Full language guide: `../bash.md`
 - Decision matrix: `../decision-matrix.md`
 - Hard stops: `../do-not-generate-policy.md`
+- Universal guardrails: `../universal-guardrails.md`
 - LLM guardrails: `../top-llm-coding-nuances.md`

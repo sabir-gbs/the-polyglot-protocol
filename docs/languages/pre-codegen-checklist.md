@@ -2,24 +2,28 @@
 
 Run this checklist before generating or editing code.
 
-## Required Steps
+## Required Steps (Progressive Disclosure)
 
-1. Read `docs/workflow/dev-workflow.md`.
-2. Read `AGENTS.md`.
-3. Read `language-guidelines.md`.
-4. Read `docs/languages/decision-matrix.md`.
-5. Read the relevant individualized language file.
-6. Read `docs/languages/python/python.md` for Python scripts or `docs/languages/typescript/typescript.md` for TypeScript and
-   JavaScript work.
-7. Inspect the repository structure, package files, lockfiles, tests, and
-   existing conventions.
-8. Identify whether the task is product code, operational script, migration,
-   configuration, documentation, or deployment work.
-9. Check `docs/languages/do-not-generate-policy.md` for hard stops.
-10. State assumptions, validation commands, rollback notes, and justified `N/A`
-    items in the workflow artifacts.
+1. Read [SKILL.md](../../SKILL.md) and
+   [docs/workflow/small-model-execution-loop.md](../workflow/small-model-execution-loop.md).
+2. Read only the active language/runtime card(s) under `docs/languages/`
+   (during evals, use the exact `cards[]` list in `evals/tasks/<id>/task.json`).
+3. Check [do-not-generate-policy.md](do-not-generate-policy.md) for hard stops.
+4. Load on demand only: [docs/language-guidelines.md](../language-guidelines.md),
+   [decision-matrix.md](decision-matrix.md),
+   [universal-guardrails.md](universal-guardrails.md),
+   [python/python.md](python/python.md),
+   [typescript/typescript.md](typescript/typescript.md), or
+   [docs/workflow/dev-workflow.md](../workflow/dev-workflow.md).
+5. Inspect repository structure, package files, lockfiles, tests, and existing
+   conventions.
+6. Draft a compact plan (exact files, public signatures, edge cases, and exact
+   verification commands).
+7. State assumptions, rollback notes, and predeclared `N/A` items explicitly.
 
 ## Completion Gate
 
-Do not edit code until the relevant guidance is read, the repo conventions are
-known, and the workflow plan has passed the required audit round.
+A task is **`PASS`** only when every applicable gate (`G1`–`G6`) executes and
+passes with fresh output (zero `FAIL`, zero `BLOCKED`). If an applicable tool
+is missing in the environment, report overall status **`BLOCKED`**—never
+`PASS` or `N/A`.

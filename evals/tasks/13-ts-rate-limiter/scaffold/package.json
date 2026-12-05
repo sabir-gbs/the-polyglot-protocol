@@ -1,0 +1,18 @@
+{
+  "name": "eval-ts-rate-limiter",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "node --check src/rate-limiter.ts && node --check test/rate-limiter.test.ts",
+    "lint": "eslint src/rate-limiter.ts test/rate-limiter.test.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test test/rate-limiter.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "22.15.3",
+    "@typescript-eslint/eslint-plugin": "8.32.0",
+    "@typescript-eslint/parser": "8.32.0",
+    "eslint": "9.26.0",
+    "typescript": "5.8.3"
+  }
+}

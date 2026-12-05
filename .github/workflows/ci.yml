@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.14"
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+
+      - name: Install validation and test tools
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: Run workspace, language guidance, and eval manifest validators
+        run: python scripts/validate-workspace.py
+
+      - name: Check formatting with ruff
+        run: python -m ruff format --check scripts tests
+
+      - name: Lint with ruff
+        run: python -m ruff check scripts tests
+
+      - name: Type-check with mypy --strict
+        run: python -m mypy --strict scripts tests
+
+      - name: Run pytest suite
+        run: python -m pytest tests/ -v
+
+      - name: Verify executable eval grader (reference PASS, faulty FAIL)
+        run: python scripts/grade-eval.py --verify-self
+
+  docker-eval-matrix:
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Build multi-language eval container
+        run: docker build -f evals/environment/Dockerfile -t polyglot-eval:ci .
+
+      - name: Run strict 12-task self-check inside container (zero BLOCKED allowed)
+        run: |
+          docker run --rm --network=none --user root polyglot-eval:ci \
+            bash -lc "service postgresql start && runuser -u postgres -- psql -c \"CREATE USER evaluser WITH LOGIN PASSWORD 'evalpass';\" && runuser -u postgres -- createdb -O evaluser polyglot_eval_test && runuser -u evaluser -- env TEST_DATABASE_URL=postgresql://evaluser:evalpass@127.0.0.1:5432/polyglot_eval_test python3 scripts/grade-eval.py --verify-self --strict"

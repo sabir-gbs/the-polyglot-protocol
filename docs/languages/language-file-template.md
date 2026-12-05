@@ -10,25 +10,28 @@ kebab-case and do not include dates.
 3. `## Tooling`
 4. `## Generation Rules`
 5. `## Source Documentation And Comments`
-6. `## Test-First Red Green Refactor`
-7. `## Refactoring Playbook`
+6. `## Small-Model Failure Traps` *(required for Tier-1 guides: `| Trap | Why It Fails | Exact Fix |` table)*
+7. `## Idiomatic Code Patterns` *(required for Tier-1 guides: fenced Bad vs. Good code block)*
 8. `## Best Practice Examples`
 9. `## Project Discovery And Structure`
 10. `## Design Patterns And Architecture`
 11. `## Algorithmic Complexity And Dynamic Programming`
 12. `## Senior Architecture Decisions`
 13. `## Concurrency Parallelism And Hardware Acceleration`
-14. `## Senior Decision Checklist`
-15. `## Final Senior Guardrails`
-16. `## LLM Coding Guardrails`
+14. `## Verification Gate` *(required for Tier-1 guides: copy-paste binary PASS/FAIL commands)*
+15. `## Universal Guardrails` (linking `universal-guardrails.md`,
+    `top-llm-coding-nuances.md`, and `do-not-generate-policy.md`)
 
-## Writing Rules
+## Token Budget & Writing Rules
 
+- Keep Tier-1 cards under **260 lines** so smaller/fast models can ingest the
+  entire active card without context dilution.
 - Keep sections concise and action-oriented.
 - Prefer language-native tooling and patterns.
 - State when the language should not be used for a task.
 - Include performance, security, testing, and rollback concerns.
-- Require red-green-refactor for bug fixes and behavior changes.
-- Include the 10 standard refactoring playbook items.
-- Include concise language-specific bad/good examples.
+- Include concise language-specific bad/good examples and copy-accurate code.
+- Reference `universal-guardrails.md` instead of duplicating universal
+  red-green-refactor, refactoring playbook, senior checklist, and final
+  guardrail sections.
 - Avoid generic advice that could apply to any language without adjustment.

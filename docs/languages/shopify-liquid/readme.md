@@ -2,7 +2,7 @@
 
 Purpose: Shopify themes, sections, snippets, and storefront rendering.
 
-Use this README as the human-readable summary for `shopify-liquid.md`. The full rules live in `../shopify-liquid.md`.
+Use this README as the human-readable summary for `../shopify-liquid.md`.
 
 ## Quality Controls
 
@@ -29,4 +29,5 @@ Use this README as the human-readable summary for `shopify-liquid.md`. The full 
 - Full language guide: `../shopify-liquid.md`
 - Decision matrix: `../decision-matrix.md`
 - Hard stops: `../do-not-generate-policy.md`
+- Universal guardrails: `../universal-guardrails.md`
 - LLM guardrails: `../top-llm-coding-nuances.md`

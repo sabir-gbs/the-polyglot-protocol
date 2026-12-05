@@ -2,7 +2,7 @@
 
 Purpose: Default operational scripts, automation, CLIs, services, and data workflows.
 
-Use this README as the human-readable summary for `python.md`. The full rules live in `../python.md`.
+Use this README as the human-readable summary for `../python.md`.
 
 ## Quality Controls
 
@@ -29,4 +29,5 @@ Use this README as the human-readable summary for `python.md`. The full rules li
 - Full language guide: `../python.md`
 - Decision matrix: `../decision-matrix.md`
 - Hard stops: `../do-not-generate-policy.md`
+- Universal guardrails: `../universal-guardrails.md`
 - LLM guardrails: `../top-llm-coding-nuances.md`

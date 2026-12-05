@@ -1,126 +1,148 @@
 # Java
 
-Use Java for JVM services, Android-adjacent libraries, enterprise systems, and
+Use Java for JVM services, enterprise backends, Android-adjacent libraries, and
 repositories that already use Java.
 
 ## Runtime And Build
 
-- Use the project's configured JDK. For new server projects, prefer current LTS
-  JDK verified from the chosen vendor or distro source.
-- Use the existing Maven or Gradle wrapper.
-- Preserve package naming and module boundaries.
+- Use the project's configured JDK (prefer current LTS JDK such as 21/25+ for
+  new server projects).
+- Always run through the project's Maven (`./mvnw`) or Gradle (`./gradlew`)
+  wrapper rather than a global build tool.
+- Compile with `-Xlint:all -Werror` in `pom.xml` / `build.gradle`.
 
 ## Tooling
 
 ```sh
 java -version
-./mvnw test
-./gradlew test
+./mvnw -q spotless:check verify
+./gradlew check
 ```
 
 ## Generation Rules
 
-Use immutable values where practical, validate boundaries, avoid shared mutable
-state, and keep exceptions meaningful. Use JUnit and the project's formatter or
-Spotless/Checkstyle setup.
+Prefer immutable `record` types, `sealed` hierarchies, `List.copyOf` /
+`Map.copyOf`, explicit null validation (`Objects.requireNonNull`), and
+`try-with-resources` for every `AutoCloseable`. Never swallow exceptions or
+return `null` where `Optional<T>` or an explicit exception is expected.
 
 ## Source Documentation And Comments
 
-Use Javadoc for public classes, interfaces, records, methods, constructors, and
-library APIs. Document parameters, return values, exceptions, thread-safety,
-nullability, and compatibility contracts. Use inline comments for invariants,
-workarounds, and complex algorithms; avoid restating obvious code.
+Use Javadoc for public classes, interfaces, records, methods, and constructors
+(parameters, returns, thrown exceptions, nullability, thread safety). Keep
+inline comments focused on invariants and non-obvious decisions.
 
-## Test-First Red Green Refactor
+## Small-Model Failure Traps
 
-For bug fixes and behavior changes, write or identify a failing test first, make
-the smallest change to pass, then refactor with tests green. If a test cannot be
-added, document the manual verification and why automated coverage is not
-practical.
+| Trap | Why It Fails | Exact Fix |
+|---|---|---|
+| Comparing strings/objects with `==` | Compares references, not value equality | Use `Objects.equals(a, b)` or `.equals()` |
+| `BigDecimal.equals` for numeric equality | `2.0` != `2.00` because `.equals()` compares scale | Normalize scale explicitly or compare numerically with `.compareTo() == 0` |
+| Hardcoding scale `2` for all currencies | Corrupts zero-decimal (`JPY`) and 3-decimal (`KWD`/`BHD`) currencies | Use `Currency.getInstance(code).getDefaultFractionDigits()` and `RoundingMode.UNNECESSARY` on construction |
+| Returning mutable internal `List`/`Map` | Callers mutate internal domain state | Return `List.copyOf(...)` / unmodifiable views |
+| Swallowing `InterruptedException` | Breaks thread cancellation & shutdown | Restore interrupt flag `Thread.currentThread().interrupt();` |
+| Unclosed streams/connections/JDBC | Leaks file descriptors & DB connections | Always use `try-with-resources` |
 
-## Refactoring Playbook
+## Idiomatic Code Patterns
 
-- **Characterization Refactor**: capture current behavior with tests before changing legacy, risky, or poorly understood code.
-- **Extract And Isolate**: extract functions, modules, classes, or components only when it reduces duplication, isolates an external system, or clarifies a real boundary.
-- **Rename For Domain Clarity**: rename symbols when names hide intent; keep scope narrow and update tests, docs, and public references deliberately.
-- **Simplify Control Flow**: flatten nested conditionals, remove duplicated branches, and replace clever logic with direct readable logic.
-- **Dead Code And Dependency Pruning**: remove unused code, imports, flags, config, assets, and dependencies only after search and test evidence.
-- **Boundary Refactor**: move validation, serialization, authorization, persistence, and external API calls to explicit boundaries.
-- **Performance Refactor**: optimize for lower complexity, lower allocation, or better I/O only with a measured bottleneck or obvious pathological cost.
-- **Compatibility-Preserving Migration**: add compatibility first, migrate callers or data, verify both paths, then remove the old path in a separate cleanup.
-- **Concurrency Refactor**: introduce async, threads, workers, queues, GPU, or parallelism only after profiling and with cancellation, backpressure, and race tests.
-- **Architecture De-Escalation**: remove unnecessary factories, inheritance, brokers, abstractions, or frameworks when simpler code satisfies the contract.
+```java
+// BAD: mutable class, double money, == string check, hardcoded scale 2
+public class BadInvoice {
+    public double total;
+    public boolean isCurrency(String code) { return code == "USD"; }
+}
+
+// GOOD: ISO Currency validation, per-currency fraction digits, exact construction, explicit rounding on conversion
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.util.Currency;
+import java.util.Objects;
+
+public record Money(BigDecimal amount, Currency currency) {
+    public Money {
+        Objects.requireNonNull(amount, "amount must not be null");
+        Objects.requireNonNull(currency, "currency must not be null");
+        int scale = Math.max(0, currency.getDefaultFractionDigits());
+        try {
+            amount = amount.setScale(scale, RoundingMode.UNNECESSARY);
+        } catch (ArithmeticException err) {
+            throw new IllegalArgumentException(
+                "amount scale exceeds fraction digits for " + currency.getCurrencyCode(), err);
+        }
+    }
+
+    public static Money of(String rawAmount, String isoCode) {
+        Objects.requireNonNull(rawAmount, "rawAmount must not be null");
+        Objects.requireNonNull(isoCode, "isoCode must not be null");
+        return new Money(new BigDecimal(rawAmount.trim()), Currency.getInstance(isoCode));
+    }
+
+    public Money convertTo(Currency target, BigDecimal rate, RoundingMode mode) {
+        Objects.requireNonNull(target, "target must not be null");
+        Objects.requireNonNull(rate, "rate must not be null");
+        Objects.requireNonNull(mode, "mode must not be null");
+        if (rate.compareTo(BigDecimal.ZERO) <= 0) {
+            throw new IllegalArgumentException("rate must be positive");
+        }
+        int targetScale = Math.max(0, target.getDefaultFractionDigits());
+        return new Money(amount.multiply(rate).setScale(targetScale, mode), target);
+    }
+}
+```
 
 ## Best Practice Examples
 
-- Bad: swallow checked exceptions and return `null`. Good: return explicit
-  result types, throw domain-specific exceptions, or preserve the cause.
-- Bad: make everything mutable and globally accessible. Good: use immutable
-  values, constructor injection, and narrow object lifetimes.
-- Bad: add a framework abstraction for a small branch. Good: use a simple method
-  or strategy only when variation is real and tested.
+- Bad: catch `Exception` and return `null`. Good: throw typed domain exceptions
+  preserving cause, or return `Optional<T>` for legitimate absence.
+- Bad: construct mutable DTOs with setters everywhere. Good: use `record` with
+  compact constructor validation.
+- Bad: concatenate user strings into JDBC SQL. Good: use `PreparedStatement`
+  with bind parameters.
 
 ## Project Discovery And Structure
 
-Before generating Java, inspect Maven/Gradle files, JDK target, package layout,
-framework conventions, dependency injection setup, tests, and static analysis.
-Preserve package boundaries, public APIs, annotations, and exception style.
+Inspect `pom.xml` or `build.gradle*`, JDK target, framework (Spring Boot,
+Quarkus, Micronaut, plain JVM), Spotless/Checkstyle/ErrorProne config, and
+JUnit 5 tests before editing.
 
 ## Design Patterns And Architecture
 
-Use patterns when they clarify boundaries: Builder for complex immutable
-objects, Strategy for replaceable behavior, Adapter for external systems, and
-Factory for controlled creation. Avoid abstract factories, deep inheritance, and
-layering that adds allocations or indirection without need.
+Prefer `record`s, `sealed` interfaces, constructor injection, and small focused
+services. Use Builder/Strategy/Adapter only when variation is real. Avoid
+unnecessary abstract factories and deep inheritance.
+
 ## Algorithmic Complexity And Dynamic Programming
 
-Document complexity for algorithms, streams, and collection choices. Prefer
-`O(n)` iteration, maps/sets, indexed queries, and primitive arrays in hot paths
-over nested scans or boxing-heavy streams. Use dynamic programming only when
-state, transition, base cases, and memory limits are clear. Avoid hidden
-quadratic behavior in service and batch jobs.
+Document complexity for non-trivial algorithms and stream pipelines. Prefer
+`O(n)` passes, `HashMap`/`HashSet`, and primitive arrays in hot paths over
+boxing-heavy streams or nested loops.
 
 ## Senior Architecture Decisions
 
-Use message queues, schedulers, transactions, caches, and dependency injection
-only when they match service boundaries and operational needs. Queue consumers
-need idempotency, bounded retries, dead-letter queues, correlation IDs, metrics,
-and backpressure. Avoid event sourcing, CQRS, or distributed transactions unless
-the domain and consistency model require them.
+Use bounded DB/HTTP connection pools, explicit timeouts, short transactions,
+and structured logging (SLF4J) with correlation IDs (MDC). Add queues only when
+asynchronous retries or decoupling are required.
 
 ## Concurrency Parallelism And Hardware Acceleration
 
-Use virtual threads or async APIs for high-concurrency I/O when the target JDK supports them. Use bounded executors, structured concurrency, and cancellation for parallel work. Use parallel streams only after profiling and only when splitting overhead is justified. Use GPU/accelerator libraries for large numeric or ML workloads with measured transfer costs and operational support.
+Use virtual threads or bounded `ExecutorService` for concurrent I/O; never use
+unbounded thread pools (`Executors.newCachedThreadPool`) on untrusted load.
+Restore thread interrupts and shut down executors cleanly.
 
+## Verification Gate
 
-## Senior Decision Checklist
+Run the project's full verification lifecycle (Maven or Gradle; if `GATES.md`
+exists, it replaces this section):
 
-- **Security Threat Modeling And Abuse Cases**: identify trust boundaries, validate all inputs, protect secrets, avoid injection and unsafe deserialization, and apply least privilege for this language surface.
-- **Data Modeling And Persistence**: define ownership, schema or shape, indexes, migrations, serialization, retention, and compatibility before changing stored data.
-- **API Contracts And Compatibility**: preserve public signatures, request/response schemas, events, error formats, pagination, and versioning unless a breaking change is explicit.
-- **Error Handling And Recovery**: separate retryable, user-correctable, and terminal failures; add timeouts, fallback behavior, cleanup, and clear error reporting.
-- **Observability And Operability**: emit useful logs, metrics, traces, correlation IDs, health signals, and runbook notes for production-relevant behavior.
-- **Testing Strategy By Risk**: match tests to risk with unit, integration, property, fuzz, race, load, snapshot, or end-to-end tests as appropriate; avoid mocks that hide contract failures.
-- **Performance Budgets And Profiling**: set budgets for latency, memory, startup, bundle size, query count, render cost, or throughput; profile before optimizing.
-- **Dependency And Supply-Chain Governance**: add dependencies only with justification, lock exact versions, check licenses and vulnerabilities, and prefer standard library or platform APIs.
-- **Configuration And Environment Strategy**: validate config at startup, keep secrets out of source, document defaults, and preserve local/stage/prod parity.
-- **Release Migration And Rollback Strategy**: plan safe rollout, backward compatibility, data backfills, feature flags, rollback paths, and cleanup after migration.
-- **Accessibility And Internationalization**: for user-facing surfaces, support keyboard access, readable text, locale-aware formatting, translation boundaries, and inclusive defaults.
-- **Privacy Compliance And Data Governance**: minimize PII, redact logs, enforce retention/deletion rules, protect consent boundaries, and document audit-sensitive data flows.
+```sh
+./mvnw -q spotless:check verify
+# or for Gradle projects:
+./gradlew check
+```
 
+## Universal Guardrails
 
-## Final Senior Guardrails
-
-- **Code Review Checklist**: block changes that lack clear correctness, security, test, performance, compatibility, or maintainability evidence.
-- **Refactoring Rules**: refactor only with preserved behavior, small reviewable steps, characterization tests for risky code, and no unrelated churn.
-- **Generated And AI-Assisted Code Rules**: verify generated APIs, dependencies, licenses, and claims against source docs; remove hallucinated options and unused code.
-- **Platform And OS Integration**: handle filesystem, permissions, signals, services, shells, installers, encodings, and platform differences explicitly.
-- **Serialization And Wire Formats**: validate schemas, preserve backward compatibility, define encoding, version formats, and reject malformed input safely.
-- **Time Date Locale And Money**: use timezone-aware UTC internally, handle DST and locale formatting deliberately, and never use binary floats for money.
-- **Resource Lifecycle**: close files, sockets, database handles, locks, processes, and transactions deterministically; support cancellation and cleanup on failure.
-- **Build And Packaging Strategy**: keep builds reproducible, outputs minimal, metadata accurate, artifacts verifiable, and target platforms explicit.
-
-
-## LLM Coding Guardrails
-
-Apply `top-llm-coding-nuances.md` before generating code in this language. Verify APIs, flags, package names, runtime behavior, and tool output against local files or official docs before relying on them. Preserve existing project conventions, avoid speculative rewrites, and choose the shortest reliable supported path. Do not add dependencies, queues, concurrency, GPU paths, migrations, or design patterns without evidence, tests, rollback notes, and documented tradeoffs.
+On demand only (per [small-model-execution-loop.md](../workflow/small-model-execution-loop.md)):
+consult [universal-guardrails.md](universal-guardrails.md) and
+[top-llm-coding-nuances.md](top-llm-coding-nuances.md); always respect hard
+stops in [do-not-generate-policy.md](do-not-generate-policy.md).

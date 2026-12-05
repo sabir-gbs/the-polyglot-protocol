@@ -1,8 +1,9 @@
 # Language Guidance Index
 
 Use this directory for language-specific code generation rules. Start with
-`../../language-guidelines.md` for language selection and default-script policy,
-then open the relevant language file before generating code.
+`../language-guidelines.md` for language selection and default-script policy,
+then open [universal-guardrails.md](universal-guardrails.md) and the relevant
+language file before generating code.
 
 ## Default Rule
 
@@ -30,6 +31,8 @@ language `.md` file remains the enforceable agent guidance.
 - [Scoring Rubric](scoring-rubric.md)
 - [Score Report](score-report.md)
 - [Top LLM Coding Nuances](top-llm-coding-nuances.md)
+- [Universal Guardrails](universal-guardrails.md)
+- [Language Guidance README](readme.md)
 - [Bash](bash.md)
 - [Bash README](bash/readme.md)
 - [C](c.md)
@@ -54,12 +57,16 @@ language `.md` file remains the enforceable agent guidance.
 - [Kotlin README](kotlin/readme.md)
 - [Lua](lua.md)
 - [Lua README](lua/readme.md)
+- [Node.js](nodejs.md)
+- [Node.js README](nodejs/readme.md)
 - [PHP](php.md)
 - [PHP README](php/readme.md)
 - [Python](python.md)
 - [Python README](python/readme.md)
 - [R](r.md)
 - [R README](r/readme.md)
+- [React](react.md)
+- [React README](react/readme.md)
 - [Ruby](ruby.md)
 - [Ruby README](ruby/readme.md)
 - [Rust](rust.md)

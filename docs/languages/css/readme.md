@@ -2,7 +2,7 @@
 
 Purpose: Presentation, layout, design systems, and rendering behavior.
 
-Use this README as the human-readable summary for `css.md`. The full rules live in `../css.md`.
+Use this README as the human-readable summary for `../css.md`.
 
 ## Quality Controls
 
@@ -29,4 +29,5 @@ Use this README as the human-readable summary for `css.md`. The full rules live 
 - Full language guide: `../css.md`
 - Decision matrix: `../decision-matrix.md`
 - Hard stops: `../do-not-generate-policy.md`
+- Universal guardrails: `../universal-guardrails.md`
 - LLM guardrails: `../top-llm-coding-nuances.md`

@@ -2,7 +2,7 @@
 
 Purpose: iOS, macOS, Apple platform apps, and Swift packages.
 
-Use this README as the human-readable summary for `swift.md`. The full rules live in `../swift.md`.
+Use this README as the human-readable summary for `../swift.md`.
 
 ## Quality Controls
 
@@ -29,4 +29,5 @@ Use this README as the human-readable summary for `swift.md`. The full rules liv
 - Full language guide: `../swift.md`
 - Decision matrix: `../decision-matrix.md`
 - Hard stops: `../do-not-generate-policy.md`
+- Universal guardrails: `../universal-guardrails.md`
 - LLM guardrails: `../top-llm-coding-nuances.md`

@@ -10,6 +10,7 @@ Use `docs/languages/` for language-specific instructions:
 - `docs/languages/decision-matrix.md`
 - `docs/languages/do-not-generate-policy.md`
 - `docs/languages/examples.md`
+- `docs/languages/index.md`
 - `docs/languages/install-version-commands.md`
 - `docs/languages/language-file-template.md`
 - `docs/languages/maintenance-policy.md`
@@ -18,6 +19,7 @@ Use `docs/languages/` for language-specific instructions:
 - `docs/languages/scoring-rubric.md`
 - `docs/languages/score-report.md`
 - `docs/languages/top-llm-coding-nuances.md`
+- `docs/languages/universal-guardrails.md`
 - `docs/languages/bash.md`
 - `docs/languages/c.md`
 - `docs/languages/c-sharp.md`
@@ -30,9 +32,11 @@ Use `docs/languages/` for language-specific instructions:
 - `docs/languages/javascript.md`
 - `docs/languages/kotlin.md`
 - `docs/languages/lua.md`
+- `docs/languages/nodejs.md`
 - `docs/languages/php.md`
 - `docs/languages/python.md`
 - `docs/languages/r.md`
+- `docs/languages/react.md`
 - `docs/languages/ruby.md`
 - `docs/languages/rust.md`
 - `docs/languages/shopify-liquid.md`

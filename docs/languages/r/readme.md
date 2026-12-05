@@ -2,7 +2,7 @@
 
 Purpose: Statistical analysis, reports, reproducible research, and R packages.
 
-Use this README as the human-readable summary for `r.md`. The full rules live in `../r.md`.
+Use this README as the human-readable summary for `../r.md`.
 
 ## Quality Controls
 
@@ -29,4 +29,5 @@ Use this README as the human-readable summary for `r.md`. The full rules live in
 - Full language guide: `../r.md`
 - Decision matrix: `../decision-matrix.md`
 - Hard stops: `../do-not-generate-policy.md`
+- Universal guardrails: `../universal-guardrails.md`
 - LLM guardrails: `../top-llm-coding-nuances.md`

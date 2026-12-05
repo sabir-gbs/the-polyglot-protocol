@@ -2,7 +2,7 @@
 
 Purpose: Embedded scripting, host plugins, and lightweight runtime extension code.
 
-Use this README as the human-readable summary for `lua.md`. The full rules live in `../lua.md`.
+Use this README as the human-readable summary for `../lua.md`.
 
 ## Quality Controls
 
@@ -29,4 +29,5 @@ Use this README as the human-readable summary for `lua.md`. The full rules live 
 - Full language guide: `../lua.md`
 - Decision matrix: `../decision-matrix.md`
 - Hard stops: `../do-not-generate-policy.md`
+- Universal guardrails: `../universal-guardrails.md`
 - LLM guardrails: `../top-llm-coding-nuances.md`

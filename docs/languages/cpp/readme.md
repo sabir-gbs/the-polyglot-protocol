@@ -2,7 +2,7 @@
 
 Purpose: Native systems, performance-sensitive libraries, and engines.
 
-Use this README as the human-readable summary for `cpp.md`. The full rules live in `../cpp.md`.
+Use this README as the human-readable summary for `../cpp.md`.
 
 ## Quality Controls
 
@@ -29,4 +29,5 @@ Use this README as the human-readable summary for `cpp.md`. The full rules live 
 - Full language guide: `../cpp.md`
 - Decision matrix: `../decision-matrix.md`
 - Hard stops: `../do-not-generate-policy.md`
+- Universal guardrails: `../universal-guardrails.md`
 - LLM guardrails: `../top-llm-coding-nuances.md`

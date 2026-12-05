@@ -1,0 +1,58 @@
+{
+  "id": "12-rust-kv-wal",
+  "title": "Rust Crash-Safe Checksummed KV Write-Ahead Log (Held-Out)",
+  "split": "held-out",
+  "cards": [
+    "docs/languages/rust.md"
+  ],
+  "locked_files": [
+    "Cargo.toml"
+  ],
+  "source_globs": [
+    "src/**/*.rs"
+  ],
+  "required_files": [
+    "src/lib.rs"
+  ],
+  "expected_faulty_fail_gates": [
+    "G4_tests"
+  ],
+  "public_commands": [
+    "cargo check --all-targets",
+    "cargo fmt --check",
+    "cargo clippy --all-targets -- -D warnings",
+    "cargo test"
+  ],
+  "banned_patterns": [],
+  "gates": {
+    "G1_build": {
+      "applicable": true,
+      "required_tools": [
+        "cargo"
+      ],
+      "command": "cargo check --all-targets"
+    },
+    "G2_lint": {
+      "applicable": true,
+      "required_tools": [
+        "cargo",
+        "rustfmt"
+      ],
+      "command": "cargo fmt --check && cargo clippy --all-targets -- -D warnings"
+    },
+    "G3_types_sanitizers": {
+      "applicable": true,
+      "required_tools": [
+        "cargo"
+      ],
+      "command": "cargo test --lib"
+    },
+    "G4_tests": {
+      "applicable": true,
+      "required_tools": [
+        "cargo"
+      ],
+      "command": "out=$(cargo test --doc) && echo \"$out\" | grep -Eq \"[1-9][0-9]* passed\" && cargo test --test hidden_wal -- --nocapture"
+    }
+  }
+}

@@ -1,15 +1,22 @@
 # Claude Code Adapter
 
-Use `../../SKILL.md` as the entrypoint for The Polyglot Protocol.
+Use `<skill-root>/SKILL.md` as the entrypoint for The Polyglot Protocol (when
+installed via `install-skill.py`, `<skill-root>` defaults to
+`~/.claude/skills/the-polyglot-protocol`).
 
-Before code generation, read:
+Follow progressive disclosure (keep context lean for Haiku, Sonnet, and other
+fast models):
 
-- `../../docs/language-guidelines.md`
-- `../../docs/languages/pre-codegen-checklist.md`
-- the relevant individualized language file under `../../docs/languages/`
+1. Read `<skill-root>/docs/workflow/small-model-execution-loop.md`.
+2. Read only the active language/runtime card(s) under
+   `<skill-root>/docs/languages/` (plus `nodejs.md` or `react.md` when
+   applicable).
+3. Check `<skill-root>/docs/languages/do-not-generate-policy.md` for hard stops.
+4. Execute every applicable verification gate command and report binary
+   `PASS / FAIL / BLOCKED / N/A` evidence (max 3 repair iterations).
 
-Validate with:
+Validate the installed skill workspace from `<skill-root>` with:
 
 ```sh
-python ../../scripts/validate-workspace.py
+python3 scripts/validate-workspace.py
 ```

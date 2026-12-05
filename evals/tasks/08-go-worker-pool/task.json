@@ -1,0 +1,71 @@
+{
+  "id": "08-go-worker-pool",
+  "title": "Go Context-Aware Bounded Worker Pool",
+  "cards": [
+    "docs/languages/go.md"
+  ],
+  "locked_files": [
+    "go.mod"
+  ],
+  "source_globs": [
+    "pool.go"
+  ],
+  "required_files": [
+    "pool.go",
+    "pool_test.go"
+  ],
+  "expected_faulty_fail_gates": [
+    "G4_tests"
+  ],
+  "public_commands": [
+    "go build ./...",
+    "files=$(gofmt -l .) && test -z \"$files\" && go vet ./...",
+    "CGO_ENABLED=1 go test -race -count=1 ./..."
+  ],
+  "banned_patterns": [
+    {
+      "pattern": "http\\.Get\\s*\\(",
+      "reason": "default http.Get without timeout prohibited"
+    },
+    {
+      "pattern": "panic\\s*\\(",
+      "reason": "panic prohibited in worker pool"
+    },
+    {
+      "pattern": "func\\s+TestMain\\s*\\(",
+      "reason": "TestMain override prohibited"
+    }
+  ],
+  "gates": {
+    "G1_build": {
+      "applicable": true,
+      "required_tools": [
+        "go"
+      ],
+      "command": "go build ./..."
+    },
+    "G2_lint": {
+      "applicable": true,
+      "required_tools": [
+        "gofmt",
+        "go"
+      ],
+      "command": "files=$(gofmt -l .) && test -z \"$files\" && go vet ./..."
+    },
+    "G3_types_sanitizers": {
+      "applicable": true,
+      "required_tools": [
+        "go",
+        "gcc"
+      ],
+      "command": "CGO_ENABLED=1 go test -race -count=1 ./..."
+    },
+    "G4_tests": {
+      "applicable": true,
+      "required_tools": [
+        "go"
+      ],
+      "command": "go test -v -count=1 ./..."
+    }
+  }
+}

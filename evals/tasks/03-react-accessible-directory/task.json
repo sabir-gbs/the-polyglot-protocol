@@ -1,0 +1,94 @@
+{
+  "id": "03-react-accessible-directory",
+  "title": "React + TypeScript + HTML + CSS Accessible User Directory",
+  "cards": [
+    "docs/languages/react.md",
+    "docs/languages/typescript.md",
+    "docs/languages/html.md",
+    "docs/languages/css.md"
+  ],
+  "locked_files": [
+    "package.json",
+    "package-lock.json",
+    "tsconfig.json",
+    "vitest.config.ts",
+    "vite.config.ts",
+    "eslint.config.mjs",
+    "index.html",
+    "src/main.tsx"
+  ],
+  "source_globs": [
+    "src/UserDirectory.tsx",
+    "src/UserDirectory.css"
+  ],
+  "required_files": [
+    "src/UserDirectory.tsx",
+    "src/UserDirectory.css",
+    "src/UserDirectory.test.tsx"
+  ],
+  "expected_faulty_fail_gates": [
+    "G4_tests"
+  ],
+  "public_commands": [
+    "npm run build",
+    "npm run lint",
+    "npm run typecheck",
+    "npm test"
+  ],
+  "banned_patterns": [
+    {
+      "pattern": ":\\s*any\\b",
+      "reason": "explicit any prohibited"
+    },
+    {
+      "pattern": "as\\s+Promise<",
+      "reason": "unchecked JSON Promise cast prohibited"
+    },
+    {
+      "pattern": "outline:\\s*none",
+      "reason": "removing focus outline prohibited"
+    },
+    {
+      "pattern": "!important",
+      "reason": "!important escalation prohibited"
+    }
+  ],
+  "gates": {
+    "G1_build": {
+      "applicable": true,
+      "required_tools": [
+        "node>=24",
+        "npm",
+        "path:node_modules"
+      ],
+      "command": "npm run build"
+    },
+    "G2_lint": {
+      "applicable": true,
+      "required_tools": [
+        "node>=24",
+        "npm",
+        "path:node_modules"
+      ],
+      "command": "npm run lint"
+    },
+    "G3_types_sanitizers": {
+      "applicable": true,
+      "required_tools": [
+        "node>=24",
+        "npm",
+        "path:node_modules"
+      ],
+      "command": "npm run typecheck"
+    },
+    "G4_tests": {
+      "applicable": true,
+      "required_tools": [
+        "node>=24",
+        "npm",
+        "path:node_modules"
+      ],
+      "command": "npx --no-install vitest run"
+    }
+  }
+}

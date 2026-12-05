@@ -2,7 +2,7 @@
 
 Purpose: Dart packages, CLIs, and Flutter applications.
 
-Use this README as the human-readable summary for `dart.md`. The full rules live in `../dart.md`.
+Use this README as the human-readable summary for `../dart.md`.
 
 ## Quality Controls
 
@@ -29,4 +29,5 @@ Use this README as the human-readable summary for `dart.md`. The full rules live
 - Full language guide: `../dart.md`
 - Decision matrix: `../decision-matrix.md`
 - Hard stops: `../do-not-generate-policy.md`
+- Universal guardrails: `../universal-guardrails.md`
 - LLM guardrails: `../top-llm-coding-nuances.md`

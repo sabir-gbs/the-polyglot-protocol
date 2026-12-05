@@ -10,8 +10,8 @@ These are hard stops for code generation.
 - Do not create unbounded queues, retries, thread pools, caches, or memory
   growth.
 - Do not store secrets, tokens, credentials, or private keys in source.
-- Do not write destructive scripts without dry-run, confirmation bypass, and
-  rollback notes.
+- Do not write destructive scripts without `--dry-run`, an explicit `--yes` or
+  `--force` guard (or interactive confirmation), and rollback notes.
 - Do not add dependencies without justification, exact versions, license review,
   and vulnerability consideration.
 - Do not ignore tests, type checks, linting, or security checks when they exist.
@@ -21,6 +21,7 @@ These are hard stops for code generation.
 
 ## Required Response To A Hard Stop
 
-Pause implementation, document the blocker in the workflow audit, and choose the
-shortest reliable supported alternative. Ask the user only when the safe path
-cannot be inferred.
+Pause implementation, document the blocker, and choose the shortest reliable
+supported alternative. Ask the user only when interactive and when the safe
+path cannot be inferred; in non-interactive evals or automation, proceed with
+explicitly documented safe assumptions or report `BLOCKED`.
