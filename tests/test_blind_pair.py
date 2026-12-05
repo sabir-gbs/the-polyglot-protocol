@@ -19,7 +19,14 @@ STRIPPED_DIRS = [
     "build",
     "dist",
 ]
-STRIPPED_FILES = ["AGENTS.md", "GATES.md", "PROMPT.md", "run.log"]
+STRIPPED_FILES = [
+    "AGENTS.md",
+    "GATES.md",
+    "PROMPT.md",
+    "run.log",
+    # Workspace marker that run-eval.py writes into every kept workspace.
+    ".polyglot-eval-workspace",
+]
 
 
 def make_arm(root: Path, *, extra_comment: str = "") -> Path:

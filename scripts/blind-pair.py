@@ -25,8 +25,12 @@ STRIPPED_DIRS: frozenset[str] = frozenset(
 # Build output folders removed only at the submission root, so a real source
 # folder such as ``src/build/`` is kept.
 ROOT_ONLY_STRIPPED_DIRS: frozenset[str] = frozenset({"target", "build", "dist"})
-# Exact file names removed from every copy.
-STRIPPED_FILES: frozenset[str] = frozenset({"AGENTS.md", "GATES.md", "PROMPT.md"})
+# Exact file names removed from every copy. ``.polyglot-eval-workspace`` is the
+# marker ``run-eval.py`` writes into every workspace (both arms), so it would
+# otherwise flag every pair as a leak.
+STRIPPED_FILES: frozenset[str] = frozenset(
+    {"AGENTS.md", "GATES.md", "PROMPT.md", ".polyglot-eval-workspace"}
+)
 # File name patterns removed from every copy.
 STRIPPED_GLOBS: tuple[str, ...] = ("*.log",)
 
