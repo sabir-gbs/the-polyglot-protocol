@@ -27,7 +27,7 @@ import subprocess
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import TypedDict
+from typing import NotRequired, TypedDict, TypeGuard
 
 ROOT = Path(__file__).resolve().parents[1]
 EVALS_DIR = ROOT / "evals" / "tasks"
@@ -62,6 +62,8 @@ STUB_PATTERN = re.compile(
 )
 TASK_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 VERSION_RE = re.compile(r"(\d+)(?:\.(\d+))?")
+# Hidden tests print this as their last line to report edge-case results.
+EDGE_CASES_RE = re.compile(r"^EDGE_CASES (\d+)/(\d+)$")
 
 
 class GateResult(TypedDict):
@@ -71,6 +73,23 @@ class GateResult(TypedDict):
     command: str
     exit_code: int | None
     evidence: str
+
+
+class EdgeCases(TypedDict):
+    """Edge-case test counts reported by the hidden ``G4_tests`` run."""
+
+    passed: int
+    total: int
+
+
+class Usage(TypedDict):
+    """Builder spend summed over every model call of one trial."""
+
+    cost_usd: float | None
+    input_tokens: int
+    output_tokens: int
+    duration_ms: int
+    calls: int
 
 
 class EvalRecord(TypedDict):
@@ -102,6 +121,8 @@ class EvalRecord(TypedDict):
     passed_gates: int
     applicable_gates: int
     gates: dict[str, GateResult]
+    edge_cases: EdgeCases | None
+    usage: NotRequired[Usage | None]
 
 
 IGNORED_TREE_DIRS: frozenset[str] = frozenset(
@@ -370,6 +391,7 @@ def _run_shell_gate(
     *,
     timeout_seconds: int = 120,
     required_token: str | None = None,
+    stdout_sink: list[str] | None = None,
 ) -> GateResult:
     """Execute one gate command inside its own process group with clean teardown.
 
@@ -379,6 +401,8 @@ def _run_shell_gate(
         env: Subprocess environment mapping.
         timeout_seconds: Hard wall-clock timeout for the gate command.
         required_token: Optional stdout token required for ``PASS`` (anti-tamper).
+        stdout_sink: Optional list that receives the full, unclipped stdout
+            when the command finishes (nothing is added on timeout).
 
     Returns:
         Structured ``GateResult``.
@@ -415,6 +439,8 @@ def _run_shell_gate(
             evidence=f"timed out after {timeout_seconds}s (process group killed)",
         )
 
+    if stdout_sink is not None:
+        stdout_sink.append(stdout)
     combined = "\n".join(part for part in (stdout.strip(), stderr.strip()) if part)
     evidence = _clip_evidence(combined) or f"exit {proc.returncode}"
 
@@ -932,8 +958,12 @@ def _evaluate_command_gate(
     workdir: Path,
     env: dict[str, str],
     nonce: str,
+    stdout_sink: list[str] | None = None,
 ) -> GateResult:
-    """Evaluate one command-backed gate (``G1``-``G4``)."""
+    """Evaluate one command-backed gate (``G1``-``G4``).
+
+    ``stdout_sink`` receives the command's full stdout when it runs to the end.
+    """
     if not bool(spec.get("applicable", True)):
         return GateResult(
             status="N/A",
@@ -975,7 +1005,41 @@ def _evaluate_command_gate(
         gate_env,
         timeout_seconds=timeout,
         required_token=token,
+        stdout_sink=stdout_sink,
     )
+
+
+def parse_edge_cases(output: str) -> EdgeCases | None:
+    """Read the ``EDGE_CASES <passed>/<total>`` result from hidden-test output.
+
+    The last line that matches wins, so a line the submission printed earlier
+    cannot replace the one the hidden tests print at the end.
+
+    Args:
+        output: Full stdout of the ``G4_tests`` command.
+
+    Returns:
+        ``{"passed": int, "total": int}``, or None when no line matches or the
+        last matching line is impossible (``passed > total`` or ``total == 0``).
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(L), where L is the output length.
+
+    Space complexity:
+        O(L) for the split lines.
+    """
+    for line in reversed(output.splitlines()):
+        match = EDGE_CASES_RE.match(line.strip())
+        if match is None:
+            continue
+        passed, total = int(match.group(1)), int(match.group(2))
+        if total == 0 or passed > total:
+            return None
+        return EdgeCases(passed=passed, total=total)
+    return None
 
 
 SCHEMA_GIT_SHA_RE = re.compile(r"^[0-9a-f]{7,40}(?:-dirty)?$")
@@ -1016,7 +1080,15 @@ REQUIRED_RECORD_KEYS: frozenset[str] = frozenset(
         "gates",
     }
 )
-ALLOWED_RECORD_KEYS: frozenset[str] = REQUIRED_RECORD_KEYS | {"pair_id", "isolation"}
+ALLOWED_RECORD_KEYS: frozenset[str] = REQUIRED_RECORD_KEYS | {
+    "pair_id",
+    "isolation",
+    "usage",
+    "edge_cases",
+}
+USAGE_KEYS: frozenset[str] = frozenset(
+    {"cost_usd", "input_tokens", "output_tokens", "duration_ms", "calls"}
+)
 VALID_ISOLATION: frozenset[str | None] = frozenset(
     {None, "home", "cli-native", "docker"}
 )
@@ -1120,6 +1192,41 @@ def _validate_record_bounds(record: dict[str, object]) -> list[str]:
     return errors
 
 
+def _is_count(value: object) -> TypeGuard[int]:
+    """Return True for a non-negative int that is not a bool."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _validate_usage(usage: object) -> list[str]:
+    """Validate the optional ``usage`` object (``None`` is allowed)."""
+    if usage is None:
+        return []
+    if not isinstance(usage, dict) or set(usage.keys()) != USAGE_KEYS:
+        return [f"usage keys must be exactly {sorted(USAGE_KEYS)}"]
+    errors: list[str] = []
+    cost = usage["cost_usd"]
+    if cost is not None and (
+        isinstance(cost, bool) or not isinstance(cost, (int, float)) or cost < 0
+    ):
+        errors.append("usage.cost_usd must be a number >= 0 or null")
+    for key in ("input_tokens", "output_tokens", "duration_ms", "calls"):
+        if not _is_count(usage[key]):
+            errors.append(f"usage.{key} must be an integer >= 0")
+    return errors
+
+
+def _validate_edge_cases(edge: object) -> list[str]:
+    """Validate the optional ``edge_cases`` object (``None`` is allowed)."""
+    if edge is None:
+        return []
+    if not isinstance(edge, dict) or set(edge.keys()) != {"passed", "total"}:
+        return ["edge_cases keys must be exactly ['passed', 'total']"]
+    passed, total = edge["passed"], edge["total"]
+    if not (_is_count(passed) and _is_count(total) and total >= 1 and passed <= total):
+        return ["edge_cases needs integers with 0 <= passed <= total and total >= 1"]
+    return []
+
+
 def validate_record_invariants(record: EvalRecord | dict[str, object]) -> list[str]:
     """Validate a record against every constraint in ``evals/run-config.schema.json``.
 
@@ -1149,6 +1256,8 @@ def validate_record_invariants(record: EvalRecord | dict[str, object]) -> list[s
     errors.extend(_validate_record_hashes_and_enums(rec))
     errors.extend(_validate_record_bounds(rec))
     errors.extend(_validate_gate_objects(rec.get("gates")))
+    errors.extend(_validate_usage(rec.get("usage")))
+    errors.extend(_validate_edge_cases(rec.get("edge_cases")))
     return errors
 
 
@@ -1263,12 +1372,19 @@ def grade_submission(
         raw_gates = manifest.get("gates", {})
         gates_spec = raw_gates if isinstance(raw_gates, dict) else {}
         results: dict[str, GateResult] = {}
+        # Full G4 stdout, kept unclipped so the EDGE_CASES line is never lost.
+        g4_stdout: list[str] = []
 
         for gate_name in ("G1_build", "G2_lint", "G3_types_sanitizers", "G4_tests"):
             raw_spec = gates_spec.get(gate_name, {})
             spec = raw_spec if isinstance(raw_spec, dict) else {}
             results[gate_name] = _evaluate_command_gate(
-                gate_name, spec, stage, env, nonce
+                gate_name,
+                spec,
+                stage,
+                env,
+                nonce,
+                stdout_sink=g4_stdout if gate_name == "G4_tests" else None,
             )
 
         raw_banned = manifest.get("banned_patterns", [])
@@ -1329,6 +1445,7 @@ def grade_submission(
         passed_gates=passed,
         applicable_gates=applicable,
         gates=results,
+        edge_cases=parse_edge_cases(g4_stdout[0]) if g4_stdout else None,
     )
 
 

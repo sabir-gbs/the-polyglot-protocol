@@ -17,6 +17,9 @@ from pathlib import Path
 from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[1]
+# Match ``scripts/run-trial.py`` defaults.
+DEFAULT_AGENT_TIMEOUT_S = 300
+DEFAULT_EFFORT = "medium"
 
 
 def _load_sibling(script_name: str, root: Path = ROOT) -> ModuleType:
@@ -72,6 +75,60 @@ def build_schedule(
     return schedule
 
 
+def crashed_trials_path(out_path: Path) -> Path:
+    """Return the sidecar JSONL holding crashed trials next to ``out_path``.
+
+    For ``records.jsonl`` this is ``records.crashed.jsonl``. Each line is
+    ``{"task_id", "arm", "seed", "pair_id", "model_id", "error", "usage"}``,
+    where ``usage`` has the trial-record ``usage`` shape or is null.
+
+    Args:
+        out_path: The suite's records JSONL path.
+
+    Returns:
+        Sidecar path in the same directory.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(1).
+
+    Space complexity:
+        O(1).
+    """
+    return out_path.with_name(f"{out_path.stem}.crashed.jsonl")
+
+
+def _append_crashed_trial(path: Path, entry: dict[str, object]) -> None:
+    """Append one crashed-trial line to the sidecar file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\n")
+
+
+def _keep_dirs(
+    schedule: list[tuple[str, str, int, str]], keep_root: Path | None
+) -> list[Path | None]:
+    """Return each scheduled trial's kept-workspace folder (or None).
+
+    Raises:
+        FileExistsError: If any folder already exists, so a rerun never mixes
+            new workspaces with old ones.
+    """
+    if keep_root is None:
+        return [None] * len(schedule)
+    dirs = [keep_root / task / pair / arm for task, arm, _seed, pair in schedule]
+    existing = [str(d) for d in dirs if d.exists()]
+    if existing:
+        msg = (
+            f"error: --keep-workspaces folders already exist: {existing[:3]}; "
+            "choose a new keep directory"
+        )
+        raise FileExistsError(msg)
+    return list(dirs)
+
+
 def run_ab_suite(
     tasks: list[str],
     arms: list[str],
@@ -90,6 +147,9 @@ def run_ab_suite(
     shuffle_seed: int = 42,
     append: bool = False,
     max_repairs: int = 3,
+    agent_timeout_seconds: int = DEFAULT_AGENT_TIMEOUT_S,
+    effort: str = DEFAULT_EFFORT,
+    keep_workspaces: Path | None = None,
     root: Path = ROOT,
 ) -> dict[str, object]:
     """Run all paired trials in ``schedule`` and return analyzed uplift summary.
@@ -114,16 +174,23 @@ def run_ab_suite(
         max_repairs: Repair attempts per trial after the first (0-3). With
             ``0`` each record is the first attempt, so its ``G4_tests``
             status is pass@1 on G4.
+        agent_timeout_seconds: Wall-clock limit for each agent attempt.
+        effort: Builder reasoning effort passed to every trial.
+        keep_workspaces: Optional directory; each finished workspace is copied
+            to ``<keep_workspaces>/<task_id>/<pair_id>/<arm>/``.
         root: Repository root directory.
 
     Returns:
         Summary dictionary produced by ``scripts/analyze-results.py``.
 
     Raises:
-        RuntimeError: If a trial emits a schema-invalid record.
+        RuntimeError: If a trial crashes (``TrialCrashedError``, for example a
+            schema-invalid record or changed grader files). The trial's spend
+            is first appended to ``crashed_trials_path(out_path)``.
         ValueError: If ``max_repairs`` is outside 0-3.
         FileExistsError: If ``out_path`` already holds records and ``append``
-            is False.
+            is False, or a kept-workspace folder for this schedule already
+            exists (checked before any trial runs).
 
     Time complexity:
         O(T * S * A * R), where R <= 4 attempts per trial.
@@ -145,29 +212,52 @@ def run_ab_suite(
     trial_mod = _load_sibling("run-trial.py", root)
     analyzer_mod = _load_sibling("analyze-results.py", root)
     schedule = build_schedule(tasks, arms, seeds, shuffle_seed=shuffle_seed)
+    keep_dirs = _keep_dirs(schedule, keep_workspaces)
     records: list[dict[str, object]] = []
 
     if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    for task_id, arm, seed, pair_id in schedule:
-        rec: dict[str, object] = trial_mod.run_single_trial(
-            task_id,
-            arm,
-            agent_cmd,
-            model_id=model_id,
-            provider=provider,
-            cohort=cohort,
-            temperature=temperature,
-            max_output_tokens=max_output_tokens,
-            seed=seed,
-            pair_id=pair_id,
-            docker_image=docker_image,
-            docker_network=docker_network,
-            isolation=isolation,
-            max_repairs=max_repairs,
-            root=root,
-        )
+    for (task_id, arm, seed, pair_id), keep_dir in zip(
+        schedule, keep_dirs, strict=True
+    ):
+        try:
+            rec: dict[str, object] = trial_mod.run_single_trial(
+                task_id,
+                arm,
+                agent_cmd,
+                model_id=model_id,
+                provider=provider,
+                cohort=cohort,
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+                seed=seed,
+                pair_id=pair_id,
+                docker_image=docker_image,
+                docker_network=docker_network,
+                isolation=isolation,
+                max_repairs=max_repairs,
+                agent_timeout_seconds=agent_timeout_seconds,
+                effort=effort,
+                keep_workspace=keep_dir,
+                root=root,
+            )
+        except trial_mod.TrialCrashedError as exc:
+            # Keep the crashed trial's spend before the suite stops.
+            if out_path is not None:
+                _append_crashed_trial(
+                    crashed_trials_path(out_path),
+                    {
+                        "task_id": task_id,
+                        "arm": arm,
+                        "seed": seed,
+                        "pair_id": pair_id,
+                        "model_id": model_id,
+                        "error": str(exc),
+                        "usage": exc.usage,
+                    },
+                )
+            raise
         records.append(rec)
         if out_path is not None:
             with out_path.open("a", encoding="utf-8") as fh:
@@ -233,6 +323,24 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="add records to an existing non-empty --out file instead of refusing",
     )
+    parser.add_argument(
+        "--agent-timeout-seconds",
+        type=int,
+        default=DEFAULT_AGENT_TIMEOUT_S,
+        help=f"wall-clock limit per agent attempt (default: {DEFAULT_AGENT_TIMEOUT_S})",
+    )
+    parser.add_argument(
+        "--effort",
+        default=DEFAULT_EFFORT,
+        help=f"builder reasoning effort as EVAL_EFFORT (default: {DEFAULT_EFFORT})",
+    )
+    parser.add_argument(
+        "--keep-workspaces",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="copy each finished workspace to DIR/<task>/<pair_id>/<arm>/",
+    )
     return parser
 
 
@@ -266,6 +374,9 @@ def _run_from_args(args: argparse.Namespace) -> dict[str, object]:
         isolation=args.isolation,
         append=args.append,
         max_repairs=args.max_repairs,
+        agent_timeout_seconds=args.agent_timeout_seconds,
+        effort=args.effort,
+        keep_workspaces=args.keep_workspaces,
         root=ROOT,
     )
 
