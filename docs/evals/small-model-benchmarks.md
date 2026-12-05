@@ -168,9 +168,8 @@ No task leaves language or database engine open to self-selection. Tasks `01`–
 cover all 14 Tier-1 cards; tasks `11`–`18` are **held-out unseen-domain tasks**
 whose APIs and domains do not appear in any Tier-1 card worked example (isolating
 generalization from worked-example transfer). Tasks `14`–`18` are the protocol
-uplift benchmark tasks: each also has a `measure` block that
-`scripts/measure-submission.py` uses to time grader-owned `bench/` inputs (see
-[protocol-uplift-benchmark-design.md](../workflow/protocol-uplift-benchmark-design.md)).
+uplift benchmark tasks: each also has a `measure` block that times
+grader-owned `bench/` inputs.
 Tasks `19`–`21` are **edge-case tasks**: their hidden tests concentrate on
 runtime boundaries (empty input, limit and limit+1, `i64` overflow, sort-order
 ties, Unicode normalization and malformed UTF-8, exact exit codes and
