@@ -5,14 +5,17 @@ auditable process.
 
 ## How To Use This Directory
 
-1. Read `../workflow/dev-workflow.md`.
-2. Read `../language-guidelines.md`.
-3. Read `decision-matrix.md`.
-4. Read `pre-codegen-checklist.md`.
-5. Read `universal-guardrails.md`.
-6. Read the individualized language file for the code being generated.
-7. Check `do-not-generate-policy.md` before editing.
-8. Use `scoring-rubric.md` when adding or changing guidance.
+Follow the progressive-disclosure load order in `../../SKILL.md`; do not
+bulk-load this directory.
+
+1. Read `../workflow/small-model-execution-loop.md`.
+2. Read the individualized language file for the code being generated.
+3. Check `do-not-generate-policy.md` before editing.
+4. Load on demand only: `../language-guidelines.md` and `decision-matrix.md`
+   for language selection, `pre-codegen-checklist.md` and
+   `universal-guardrails.md` for refactoring or senior checklists, and
+   `../workflow/dev-workflow.md` for formal multi-artifact work.
+5. Use `scoring-rubric.md` when adding or changing guidance.
 
 ## Organization
 

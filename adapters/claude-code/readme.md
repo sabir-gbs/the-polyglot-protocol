@@ -15,7 +15,7 @@ coding agents.
   dependency.
 - Read the relevant individualized language guide under
   `../../docs/languages/`.
-- Include verification evidence and known `N/A` items.
+- Include verification evidence, predeclared `N/A` items, and `BLOCKED` checks.
 
 ## Accuracy Controls
 

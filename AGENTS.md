@@ -1,8 +1,10 @@
 # The Polyglot Protocol
 
-Read `SKILL.md` first. Then follow `docs/workflow/dev-workflow.md`,
-`docs/language-guidelines.md`, and the relevant language file under
-`docs/languages/`.
+Read `SKILL.md` first and follow its precedence rule and progressive-disclosure
+load order: `docs/workflow/small-model-execution-loop.md`, then the relevant
+language file under `docs/languages/`. Load `docs/language-guidelines.md` for
+language selection and `docs/workflow/dev-workflow.md` for formal
+multi-artifact work only when the task needs them.
 
 Validate with:
 

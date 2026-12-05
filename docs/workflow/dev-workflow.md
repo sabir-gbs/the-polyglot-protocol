@@ -15,16 +15,27 @@ requests (Docker, Lighthouse, browser QA, formal multi-round plans).
 
 ## Guidance Priority
 
-Apply repository guidance in this order:
+Apply repository guidance in this order. It matches the precedence rule in
+`SKILL.md`, which is the entrypoint:
 
 1. Direct user request for the current task
-2. `docs/workflow/dev-workflow.md`
-3. Root `AGENTS.md` (and `docs/AGENTS.md`)
-4. `docs/language-guidelines.md`
-5. `docs/languages/universal-guardrails.md` and the relevant `docs/languages/<lang>.md`
-6. `docs/languages/python/python.md` or `docs/languages/typescript/typescript.md`
-7. Agent adapter guidance (`adapters/claude-code/CLAUDE.md`, `adapters/codex/AGENTS.md`, `adapters/opencode/AGENTS.md`)
-8. Other repository docs and scripts
+2. During benchmark evals: `evals/tasks/<id>/task.json` gates and `prompt.md`
+   contracts
+3. `SKILL.md` (entrypoint, precedence rule, and progressive-disclosure load
+   order)
+4. `docs/workflow/small-model-execution-loop.md` (fast path, repair budget, and
+   binary gate states)
+5. `docs/workflow/dev-workflow.md` (only for formal multi-artifact work: Docker,
+   Lighthouse, browser QA, multi-round plans)
+6. Root `AGENTS.md` (and `docs/AGENTS.md`)
+7. `docs/language-guidelines.md`
+8. `docs/languages/universal-guardrails.md` and the relevant `docs/languages/<lang>.md`
+9. `docs/languages/python/python.md` or `docs/languages/typescript/typescript.md`
+10. Agent adapter guidance (`adapters/claude-code/CLAUDE.md`, `adapters/codex/AGENTS.md`, `adapters/opencode/AGENTS.md`)
+11. Other repository docs and scripts
+
+Load these on demand, as `SKILL.md` describes; this list ranks sources when
+they conflict and is not a reading list.
 
 If two guidance files overlap, preserve useful constraints and resolve conflicts
 in favor of the higher-priority source.

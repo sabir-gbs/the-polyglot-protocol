@@ -54,7 +54,7 @@ jobs:
       - name: Build multi-language eval container
         run: docker build -f evals/environment/Dockerfile -t polyglot-eval:ci .
 
-      - name: Run strict 12-task self-check inside container (zero BLOCKED allowed)
+      - name: Run strict full-inventory self-check inside container (zero BLOCKED allowed)
         run: |
           docker run --rm --network=none --user root polyglot-eval:ci \
             bash -lc "service postgresql start && runuser -u postgres -- psql -c \"CREATE USER evaluser WITH LOGIN PASSWORD 'evalpass';\" && runuser -u postgres -- createdb -O evaluser polyglot_eval_test && runuser -u evaluser -- env TEST_DATABASE_URL=postgresql://evaluser:evalpass@127.0.0.1:5432/polyglot_eval_test python3 scripts/grade-eval.py --verify-self --strict"

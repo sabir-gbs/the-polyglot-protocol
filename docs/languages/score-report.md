@@ -6,8 +6,9 @@
 - Executable eval grader self-check (`reference/` PASS, `faulty/` FAIL at `G4_tests`):
   `11/15` verified live locally (`01`–`07`, `10a`, `11`–`13` all `6/6 PASS`);
   `4/15` (`08`, `09a`, `09b`, `10b`) require `evals/environment/Dockerfile`
-  with `--verify-self --strict`
-- Live LLM A/B pilot (`evals/results/haiku-5-5-pilot.jsonl`): `18` paired
+  with `--verify-self --strict`; the Docker CI job verified all `15/15`
+- Live LLM A/B pilot (`evals/results/haiku-5-5-pilot.jsonl`, exploratory, one
+  seed per task, below the `>= 5` paired-trial publishing bar): `18` paired
   trials (`claude-haiku-5-5`, 3 core + 3 held-out × `baseline` /
   `baseline-retry` / `treatment`) — `100%` pass across all 3 arms (`delta = 0.0`,
   agentic ceiling effect; see `docs/evals/small-model-benchmarks.md`)
