@@ -86,7 +86,8 @@ def split_argv(argv: Sequence[str]) -> RawArgs:
 
     Options are matched by their full name only (no abbreviations). A value
     comes after ``=`` in the same argument or is the next argument, taken as
-    is. ``--`` ends the options; ``-`` alone is the stdin INPUT.
+    is even when it starts with ``-``. Only ``--where`` may repeat. ``--``
+    ends the options; ``-`` alone is the stdin INPUT.
 
     Args:
         argv: Arguments without the program name.
@@ -95,8 +96,8 @@ def split_argv(argv: Sequence[str]) -> RawArgs:
         The INPUT path, the last value of each option, and every ``--where``.
 
     Raises:
-        UsageError: On an unknown option, a missing value, or not exactly one
-            INPUT.
+        UsageError: On an unknown option, a missing or repeated value, or
+            not exactly one INPUT.
 
     Time complexity:
         O(len(argv)).
@@ -130,6 +131,8 @@ def split_argv(argv: Sequence[str]) -> RawArgs:
             raise UsageError(f"option {name} needs a value")
         if name == "--where":
             where.append(value)
+        elif name in values:
+            raise UsageError(f"option {name} given more than once")
         else:
             values[name] = value
     if not positional:
@@ -254,7 +257,9 @@ def parse_query(argv: Sequence[str]) -> tuple[str, Query]:
         raise UsageError(msg)
     percentiles: tuple[tuple[str, float], ...] = ()
     if metric is not None:
-        percentiles = parse_percentiles(percentile_text or DEFAULT_PERCENTILES)
+        if percentile_text is None:
+            percentile_text = DEFAULT_PERCENTILES
+        percentiles = parse_percentiles(percentile_text)
     query = Query(
         since=since,
         until=until,

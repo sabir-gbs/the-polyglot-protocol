@@ -683,6 +683,11 @@ def test_edge_command_line_rules_and_usage_errors(tmp_path: Path) -> None:
         ("--metric", "ms", "--percent", "50"),  # abbreviation of --percentiles
         ("--metric",),  # option without its value
         ("second.jsonl",),  # two INPUT arguments
+        ("--metric", "ms", "--percentiles", ""),  # empty item
+        ("--metric", "ms", "--percentiles="),  # empty item, inline form
+        ("--metric", "ms", "--metric", "ms"),  # option given twice
+        ("--group-by", "svc", "--group-by=svc"),  # given twice, mixed forms
+        ("--since", "2026-01-01T00:00:00Z", "--since", "2026-01-01T00:00:00Z"),
     ]
     for extra in bad_invocations:
         res = run_cli(tmp_path, data, *extra)
@@ -697,6 +702,27 @@ def test_edge_command_line_rules_and_usage_errors(tmp_path: Path) -> None:
     assert inline.code == 0, inline.stderr
     assert inline.rows() == [
         {"group": "api", "count": 1, "min": "1", "max": "1", "sum": "1", "p50": "1"}
+    ]
+
+    # A value is the next argument even when it starts with "-".
+    dash_fields = jl(
+        {"ts": T0, "-x": "1", "-delta": 4},
+        {"ts": T0, "-x": "2", "-delta": 6},
+        {"ts": T0, "-x": "1", "-delta": 5},
+    )
+    dash_value = run_cli(
+        tmp_path,
+        dash_fields,
+        "--where",
+        "-x=1",
+        "--metric",
+        "-delta",
+        "--percentiles",
+        "50",
+    )
+    assert dash_value.code == 0, dash_value.stderr
+    assert dash_value.rows() == [
+        {"group": None, "count": 2, "min": "4", "max": "5", "sum": "9", "p50": "4"}
     ]
 
     # "--" ends the options, so an INPUT whose name starts with "-" can be read.

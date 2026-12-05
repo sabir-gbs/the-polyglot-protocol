@@ -159,6 +159,10 @@ def test_missing_file_exit_2(tmp_path: Path) -> None:
         ("--metric", "ms", "--percent", "50"),
         ("--metric",),
         ("extra.jsonl",),
+        ("--metric", "ms", "--percentiles", ""),
+        ("--metric", "ms", "--percentiles="),
+        ("--metric", "ms", "--metric", "ms"),
+        ("--group-by", "svc", "--group-by=svc"),
     ],
 )
 def test_strict_option_spelling_and_one_input(args: tuple[str, ...]) -> None:
@@ -214,3 +218,10 @@ def test_integers_of_any_length() -> None:
     assert (code, err) == (0, "")
     assert rows[0]["max"] == huge
     assert rows[0]["sum"] == "1" + "0" * 5000
+
+
+def test_option_value_may_start_with_dash() -> None:
+    data = line(**{"-delta": 4, "-x": "1"}) + line(**{"-delta": 6, "-x": "2"})
+    code, rows, _ = query(data, "--where", "-x=1", "--metric", "-delta")
+    assert code == 0
+    assert (rows[0]["count"], rows[0]["sum"]) == (1, "4")
