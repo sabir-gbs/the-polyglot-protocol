@@ -26,11 +26,28 @@ unmodified grader 17 of 25 cases failed, including:
 | G5 Safety | Credential scrubbing and integrity scan covered by regression tests | PASS |
 | G6 Hygiene | `python scripts/validate-workspace.py` | PASS |
 
-## Open Blockers
+## CI Verification (Docker Matrix)
 
-- Tasks 08, 09a, 09b, and 10b: `BLOCKED` locally. Follow-up: the
-  `docker-eval-matrix` CI job runs `--verify-self --strict` with every
-  toolchain; confirm it passes before publishing new results.
+The strict container self-check (`python3 scripts/grade-eval.py --verify-self
+--strict`, run by the `docker-eval-matrix` job on commit `a36d0a9`) passed:
+15/15 references `PASS`, 0 `BLOCKED`, every faulty fixture `FAIL`. Reaching
+that result required three fixes found only once every toolchain ran:
+
+- `09b-csharp-money-service` reference tripped analyzer rule CA1859 under
+  `AnalysisLevel=latest-recommended`; the currency table is now a
+  `FrozenDictionary`.
+- `evals/environment/Dockerfile`: `rustup-init` needs
+  `--component clippy,rustfmt`, and the uv-managed Python now lives in
+  `/opt/uv-python` so the non-root `evaluser` can run it.
+- `10b-sql-postgres-ledger` hidden verifier: psql 15+ prints every statement's
+  status in a multi-statement `-c` string; the verifier now runs psql with `-q`
+  and `SHOW_ALL_RESULTS=off`.
+
+## Open Items
+
+- The 09b prompt does not disclose that `G3` builds with
+  `AnalysisLevel=latest-recommended`; agents will hit the same CA rules the
+  reference did.
 - Residual risk documented in `docs/evals/small-model-benchmarks.md`: in-process
   submissions can still read the nonce through obfuscated code, and host-mode
   trials can modify unguarded paths.
