@@ -27,8 +27,9 @@ python3 src/log_query.py INPUT [--since TS] [--until TS] [--where FIELD=VALUE]..
   after the first `=` in the same argument (`--metric=ms`). The next argument
   is the value even when it starts with `-`: `--metric -delta` summarizes the
   field `-delta`, and `--where -x=1` filters on the field `-x`.
-- Only `--where` may be given more than once. Giving any other option twice,
-  in either form, is a usage error.
+- `--where` may be repeated and every copy applies. When any other option
+  is given more than once, in either form, the last one wins:
+  `--metric a --metric=b` summarizes `b`.
 - The argument `--` ends the options: every later argument is an `INPUT`,
   even one that starts with `-` (`-- -raw.jsonl` reads the file
   `-raw.jsonl`).
@@ -161,8 +162,7 @@ records with `ms` values `3`, `1.5`, `2` prints
 - `1`: the input was read but no record was kept: empty input, only blank
   lines, every line malformed, or everything filtered out. Stdout is empty.
 - `2`: usage error, before any output: unknown option, an option without
-  its value, an option other than `--where` given twice, missing `INPUT` or
-  more than one `INPUT`, a
+  its value, missing `INPUT` or more than one `INPUT`, a
   `--since`/`--until` that is invalid, naive, or not in order, a bad
   `--percentiles` item or duplicate, `--percentiles` without `--metric`, a
   `--where` without `=` or with an empty field, or an input file that cannot

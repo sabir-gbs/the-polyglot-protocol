@@ -161,8 +161,6 @@ def test_missing_file_exit_2(tmp_path: Path) -> None:
         ("extra.jsonl",),
         ("--metric", "ms", "--percentiles", ""),
         ("--metric", "ms", "--percentiles="),
-        ("--metric", "ms", "--metric", "ms"),
-        ("--group-by", "svc", "--group-by=svc"),
     ],
 )
 def test_strict_option_spelling_and_one_input(args: tuple[str, ...]) -> None:
@@ -225,3 +223,24 @@ def test_option_value_may_start_with_dash() -> None:
     code, rows, _ = query(data, "--where", "-x=1", "--metric", "-delta")
     assert code == 0
     assert (rows[0]["count"], rows[0]["sum"]) == (1, "4")
+
+
+def test_repeated_option_last_one_wins() -> None:
+    data = line(svc="a", ms=2) + line(svc="b", ms=3)
+    code, rows, _ = query(
+        data,
+        "--metric",
+        "nope",
+        "--metric=ms",
+        "--percentiles=90",
+        "--percentiles",
+        "50",
+        "--group-by",
+        "ms",
+        "--group-by=svc",
+    )
+    assert code == 0
+    assert [(r["group"], r["sum"], r["p50"]) for r in rows] == [
+        ("a", "2", "2"),
+        ("b", "3", "3"),
+    ]

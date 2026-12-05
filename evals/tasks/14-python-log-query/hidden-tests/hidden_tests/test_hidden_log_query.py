@@ -685,9 +685,6 @@ def test_edge_command_line_rules_and_usage_errors(tmp_path: Path) -> None:
         ("second.jsonl",),  # two INPUT arguments
         ("--metric", "ms", "--percentiles", ""),  # empty item
         ("--metric", "ms", "--percentiles="),  # empty item, inline form
-        ("--metric", "ms", "--metric", "ms"),  # option given twice
-        ("--group-by", "svc", "--group-by=svc"),  # given twice, mixed forms
-        ("--since", "2026-01-01T00:00:00Z", "--since", "2026-01-01T00:00:00Z"),
     ]
     for extra in bad_invocations:
         res = run_cli(tmp_path, data, *extra)
@@ -702,6 +699,30 @@ def test_edge_command_line_rules_and_usage_errors(tmp_path: Path) -> None:
     assert inline.code == 0, inline.stderr
     assert inline.rows() == [
         {"group": "api", "count": 1, "min": "1", "max": "1", "sum": "1", "p50": "1"}
+    ]
+
+    # A repeated option (other than --where) takes its last value.
+    repeated = run_cli(
+        tmp_path,
+        jl(rec(T0, svc="api", ms=1), rec(T0, svc="db", ms=2)),
+        "--metric",
+        "nope",
+        "--metric=ms",
+        "--percentiles=90",
+        "--percentiles",
+        "50",
+        "--group-by",
+        "ms",
+        "--group-by=svc",
+        "--since",
+        "2027-01-01T00:00:00Z",
+        "--since",
+        "2025-01-01T00:00:00Z",
+    )
+    assert repeated.code == 0, repeated.stderr
+    assert repeated.rows() == [
+        {"group": "api", "count": 1, "min": "1", "max": "1", "sum": "1", "p50": "1"},
+        {"group": "db", "count": 1, "min": "2", "max": "2", "sum": "2", "p50": "2"},
     ]
 
     # A value is the next argument even when it starts with "-".
