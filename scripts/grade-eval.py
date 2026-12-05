@@ -1368,6 +1368,17 @@ def render_markdown_table(records: list[EvalRecord]) -> str:
     return "\n".join(rows)
 
 
+def _failing_gate_details(record: EvalRecord) -> str:
+    """Render each failing gate's command and evidence for self-check output."""
+    lines = [
+        f"\n    [{name}] {result['command']}\n      "
+        + result["evidence"].replace("\n", "\n      ")
+        for name, result in record["gates"].items()
+        if result["status"] == "FAIL"
+    ]
+    return "".join(lines)
+
+
 def _check_self_pair(
     task_dir: Path,
     ref_rec: EvalRecord,
@@ -1379,7 +1390,9 @@ def _check_self_pair(
     failures: list[str] = []
     tid = task_dir.name
     if ref_rec["overall_status"] == "FAIL":
-        failures.append(f"{tid}: reference submission FAILED")
+        failures.append(
+            f"{tid}: reference submission FAILED{_failing_gate_details(ref_rec)}"
+        )
     elif strict and ref_rec["overall_status"] == "BLOCKED":
         failures.append(f"{tid}: reference submission BLOCKED under --strict")
 

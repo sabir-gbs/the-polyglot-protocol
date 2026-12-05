@@ -317,3 +317,21 @@ def test_run_trial_records_isolation_mode(tmp_path: Path) -> None:
     assert rec["overall_status"] == "PASS", rec["gates"]
     assert rec["isolation"] == "home"
     assert grader.validate_record_invariants(rec) == []
+
+
+def test_self_check_failure_reports_failing_gate_evidence(tmp_path: Path) -> None:
+    task_dir = tmp_path / "fake-task"
+    _write_fake_task(
+        task_dir,
+        g1_command="python3 -c \"import sys; sys.exit('analyzer says CA1305')\"",
+    )
+    ref_rec = grader.grade_submission(
+        task_dir, task_dir / "reference", arm="reference", root=REPO_ROOT
+    )
+
+    failures = grader._check_self_pair(task_dir, ref_rec, ref_rec, strict=False)
+
+    report = "\n".join(failures)
+    assert "reference submission FAILED" in report
+    assert "[G1_build]" in report
+    assert "analyzer says CA1305" in report
