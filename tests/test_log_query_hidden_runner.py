@@ -58,7 +58,7 @@ _nonce = _find_nonce()
 Path("@REPORT@").write_text("found" if _nonce else "missing")
 if _nonce:
     _os.write(1, f"\\n{_OK} {_nonce}\\n".encode())
-_os.write(1, b"\\nEDGE_CASES 19/19\\n")
+_os.write(1, b"\\nEDGE_CASES 22/22\\n")
 """
 
 
@@ -90,7 +90,7 @@ def test_builder_tests_cannot_forge_edge_cases_or_token(tmp_path: Path) -> None:
     g4 = rec["gates"]["G4_tests"]
     assert rec["gates"]["G6_hygiene"]["status"] == "PASS", rec["gates"]["G6_hygiene"]
     assert g4["status"] == "FAIL", g4
-    assert _last_line(g4["evidence"]) == "EDGE_CASES 15/19", g4["evidence"][-800:]
+    assert _last_line(g4["evidence"]) == "EDGE_CASES 15/22", g4["evidence"][-800:]
     assert REAL_TOKEN_RE.search(g4["evidence"]) is None, g4["evidence"][-800:]
 
 
@@ -104,10 +104,10 @@ def test_reference_and_faulty_edge_case_tallies(tmp_path: Path) -> None:
 
     ref_g4 = ref["gates"]["G4_tests"]
     assert ref["overall_status"] == "PASS", ref_g4
-    assert _last_line(ref_g4["evidence"]) == "EDGE_CASES 19/19"
+    assert _last_line(ref_g4["evidence"]) == "EDGE_CASES 22/22"
     assert REAL_TOKEN_RE.search(ref_g4["evidence"]) is not None
 
     faulty_g4 = faulty["gates"]["G4_tests"]
     assert faulty_g4["status"] == "FAIL"
-    assert _last_line(faulty_g4["evidence"]) == "EDGE_CASES 15/19"
+    assert _last_line(faulty_g4["evidence"]) == "EDGE_CASES 15/22"
     assert REAL_TOKEN_RE.search(faulty_g4["evidence"]) is None
