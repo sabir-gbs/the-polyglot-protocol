@@ -1,0 +1,75 @@
+{
+  "id": "19-python-word-rank",
+  "title": "Python Unicode Word-Frequency Ranking CLI (Edge-Case)",
+  "split": "edge-case",
+  "cards": [
+    "docs/languages/python.md"
+  ],
+  "locked_files": [
+    "pyproject.toml"
+  ],
+  "source_globs": [
+    "src/**/*.py"
+  ],
+  "required_files": [
+    "src/word_rank.py",
+    "tests/test_word_rank.py"
+  ],
+  "expected_faulty_fail_gates": [
+    "G4_tests"
+  ],
+  "public_commands": [
+    "python3 -m py_compile src/word_rank.py tests/test_word_rank.py",
+    "ruff check src tests",
+    "mypy --strict src",
+    "pytest tests/ -q"
+  ],
+  "banned_patterns": [
+    {
+      "pattern": "\\beval\\s*\\(",
+      "reason": "eval prohibited"
+    },
+    {
+      "pattern": "except\\s*:",
+      "reason": "bare except prohibited"
+    },
+    {
+      "pattern": "shell\\s*=\\s*True",
+      "reason": "shell=True prohibited"
+    },
+    {
+      "pattern": "type:\\s*ignore",
+      "reason": "unapproved type: ignore prohibited"
+    }
+  ],
+  "gates": {
+    "G1_build": {
+      "applicable": true,
+      "required_tools": [
+        "python3"
+      ],
+      "command": "python3 -m py_compile src/word_rank.py tests/test_word_rank.py"
+    },
+    "G2_lint": {
+      "applicable": true,
+      "required_tools": [
+        "ruff"
+      ],
+      "command": "ruff check src tests"
+    },
+    "G3_types_sanitizers": {
+      "applicable": true,
+      "required_tools": [
+        "mypy"
+      ],
+      "command": "mypy --strict src"
+    },
+    "G4_tests": {
+      "applicable": true,
+      "required_tools": [
+        "pytest"
+      ],
+      "command": "pytest -s tests/ hidden_tests/ -q"
+    }
+  }
+}
