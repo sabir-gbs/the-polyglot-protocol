@@ -543,3 +543,71 @@ def test_suite_parser_defaults_for_timeout_and_effort() -> None:
 def test_harness_version_marks_usage_and_edge_case_fields() -> None:
     # Records with ``usage`` and ``edge_cases`` come from harness 2.2.0 or later.
     assert grader.HARNESS_VERSION == "2.2.0"
+
+
+def _priced_agent(tmp_path: Path, cost: float) -> Path:
+    """Write a stub agent that reports ``cost`` USD per call and does nothing else."""
+    agent = tmp_path / "priced_agent.py"
+    line = {**USAGE_LINE, "cost_usd": cost}
+    agent.write_text(
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "with Path(os.environ['POLYGLOT_USAGE_FILE']).open('a') as fh:\n"
+        f"    fh.write(json.dumps({line!r}) + '\\n')\n",
+        encoding="utf-8",
+    )
+    return agent
+
+
+def _suite_argv(agent: Path, out: Path, *extra: str) -> list[str]:
+    return [
+        "--tasks", SQL_TASK, "--seeds", "0", "1", "--arms", "baseline", "treatment",
+        "--agent-cmd", f"{sys.executable} {agent}", "--model-id", "mock-model",
+        "--provider", "local-test", "--max-repairs", "0", "--out", str(out), *extra,
+    ]  # fmt: skip
+
+
+def test_suite_stops_before_a_trial_that_could_pass_the_cap(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run = tmp_path / "run"
+    out = run / "records.jsonl"
+    argv = _suite_argv(
+        _priced_agent(tmp_path, 0.6),
+        out,
+        "--budget-usd", "1.5", "--unknown-trial-usd", "0.5",
+    )  # fmt: skip
+    # Trial 1: 0.0 + 0.5 <= 1.5; trial 2: 0.6 + 0.5 <= 1.5; trial 3:
+    # 1.2 + 0.5 > 1.5, so the suite stops before it.
+    assert ab_suite.main(argv) == 3
+    lines = out.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    assert all(json.loads(line)["usage"]["cost_usd"] == 0.6 for line in lines)
+    assert "budget" in capsys.readouterr().err.lower()
+
+
+def test_suite_budget_counts_earlier_run_dirs(tmp_path: Path) -> None:
+    tuning = tmp_path / "tune-1"
+    tuning.mkdir()
+    (tuning / "spend.jsonl").write_text(
+        json.dumps(
+            {
+                "stage": "review",
+                "role": "auditor_a",
+                "model_id": "m",
+                "cost_usd": 1.2,
+                "estimated": False,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "run" / "records.jsonl"
+    argv = _suite_argv(
+        _priced_agent(tmp_path, 0.6),
+        out,
+        "--budget-usd", "1.5", "--unknown-trial-usd", "0.5",
+        "--budget-run-dirs", str(tuning),
+    )  # fmt: skip
+    assert ab_suite.main(argv) == 3
+    assert not out.is_file() or out.read_text(encoding="utf-8") == ""

@@ -352,7 +352,10 @@ def test_cost_section_sums_spend_ledger_and_marks_estimates(tmp_path: Path) -> N
     text = _build(run)
     assert "$4.00" in text
     assert "$0.75 (estimated)" in text
-    assert "$1.25" in text
+    # Records $4.00 + review $0.75 + judge $2.00; the $1.25 build ledger row
+    # is ignored because builds are counted from the records.
+    assert "Total spend: $6.75" in text
+    assert "1 `build` row(s) in `spend.jsonl` ignored" in text
 
 
 def test_invalid_reviews_are_listed_in_limits(tmp_path: Path) -> None:
@@ -575,3 +578,21 @@ def test_judge_insights_name_their_pair_and_side_mapping(tmp_path: Path) -> None
     assert any(
         "t2 seed 2" in ln and "reads the file twice" in ln for ln in text.splitlines()
     )
+
+
+def test_build_rows_in_spend_ledger_are_not_counted_twice(tmp_path: Path) -> None:
+    run = _make_run(tmp_path)  # 8 trials at $0.50 each in the records
+    _write_jsonl(
+        run / "spend.jsonl",
+        [
+            {"stage": "build", "role": "builder", "model_id": "m",
+             "cost_usd": 4.0, "estimated": False},
+            {"stage": "review", "role": "auditor_a", "model_id": "m",
+             "cost_usd": 1.0, "estimated": False},
+        ],
+    )  # fmt: skip
+    text = _build(run)
+    assert "Total spend: $5.00" in text
+    assert "1 `build` row(s) in `spend.jsonl` ignored" in text
+    spend = load_script("uplift-spend.py")
+    assert spend.campaign_total([run], 1.0) == pytest.approx(5.0)

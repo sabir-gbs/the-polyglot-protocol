@@ -273,6 +273,17 @@ print(setting("raw", model, "\\n".join(json.dumps(e) for e in events)))
 """
 
 
+def _builder_usage(cost: float) -> dict[str, object]:
+    """Return a trial-record ``usage`` block with builder cost ``cost``."""
+    return {
+        "cost_usd": cost,
+        "input_tokens": 100,
+        "output_tokens": 50,
+        "duration_ms": 1000,
+        "calls": 1,
+    }
+
+
 class Harness:
     """A temp run directory, stub CLIs, and helpers to run ``review-pairs``."""
 
@@ -355,6 +366,7 @@ class Harness:
                     "applicable_gates": 6,
                     "gates": dict(sorted(gates.items())),
                     "edge_cases": {"passed": edge, "total": 20},
+                    "usage": _builder_usage(0.0),
                 }
             )
         self._write_jsonl(self.run_dir / "records.jsonl", records)
@@ -381,6 +393,15 @@ class Harness:
             )
         ]
         self._write_jsonl(self.run_dir / "measurements.jsonl", measurements)
+
+    def set_builder_costs(self, baseline: float, treatment: float) -> None:
+        """Set each arm's builder ``usage.cost_usd`` in ``records.jsonl``."""
+        path = self.run_dir / "records.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        for row in rows:
+            cost = baseline if row["arm"] == "baseline" else treatment
+            row["usage"] = _builder_usage(cost)
+        self._write_jsonl(path, rows)
 
     @staticmethod
     def _write_jsonl(path: Path, rows: list[dict[str, object]]) -> None:
@@ -708,29 +729,8 @@ def test_judge_prompt_contains_measurements_and_grades_but_no_arm_names(
 
 
 def test_budget_cap_stops_before_next_call(harness: Harness) -> None:
-    (harness.run_dir / "spend.jsonl").write_text(
-        json.dumps(
-            {
-                "stage": "build",
-                "role": "worker",
-                "model_id": "builder-model",
-                "cost_usd": 40.0,
-                "estimated": False,
-            }
-        )
-        + "\n"
-        + json.dumps(
-            {
-                "stage": "build",
-                "role": "worker",
-                "model_id": "builder-model",
-                "cost_usd": 9.9,
-                "estimated": False,
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    # Builder spend from the trial records counts toward the same cap.
+    harness.set_builder_costs(40.0, 9.9)
     harness.set_value("cost", "auditor_b", 0.10)
     assert harness.run() == 3
     # Both auditors started below the cap; the judge call would follow the
@@ -743,23 +743,11 @@ def test_budget_cap_stops_before_next_call(harness: Harness) -> None:
     assert harness.review("auditor_b")["status"] == "OK"
     assert [r for r in harness.reviews() if r["role"] == "judge"] == []
     total = sum(float(str(entry["cost_usd"])) for entry in harness.spend())
-    assert total >= 50.0
+    assert total + 49.9 >= 50.0
 
 
 def test_budget_already_reached_makes_no_call(harness: Harness) -> None:
-    (harness.run_dir / "spend.jsonl").write_text(
-        json.dumps(
-            {
-                "stage": "build",
-                "role": "worker",
-                "model_id": "builder-model",
-                "cost_usd": 50.0,
-                "estimated": False,
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    harness.set_builder_costs(25.0, 25.0)
     assert harness.run() == 3
     assert harness.calls() == []
     assert harness.reviews() == []
@@ -840,19 +828,7 @@ def test_unrecognised_codex_usage_is_charged_default_ceiling(
 
 
 def test_estimated_ceiling_charges_count_toward_the_budget(harness: Harness) -> None:
-    (harness.run_dir / "spend.jsonl").write_text(
-        json.dumps(
-            {
-                "stage": "build",
-                "role": "worker",
-                "model_id": "builder-model",
-                "cost_usd": 47.5,
-                "estimated": False,
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    harness.set_builder_costs(20.0, 27.5)
     harness.set_raw("auditor_a", "not json at all")
     assert harness.run() == 3
     assert harness.calls_for("judge") == []
@@ -903,4 +879,42 @@ def test_only_pair_filters_and_unknown_pair_is_an_error(harness: Harness) -> Non
     assert harness.run("--only-pair", "missing:seed-9") == 2
     assert harness.calls() == []
     assert harness.run("--only-pair", PAIR_ID) == 0
+    assert len(harness.calls()) == 3
+
+
+def test_builder_spend_in_other_run_dirs_shares_the_cap(
+    harness: Harness, tmp_path: Path
+) -> None:
+    # A tuning run dir whose builds (one with unknown cost) used up the budget.
+    tuning = tmp_path / "tune-1"
+    tuning.mkdir()
+    rows = [
+        {"pair_id": "x", "usage": _builder_usage(48.0)},
+        {"pair_id": "y", "usage": None},
+    ]
+    (tuning / "records.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+    code = harness.run("--budget-run-dirs", str(tuning), "--unknown-trial-usd", "2.0")
+    assert code == 3
+    assert harness.calls() == []
+    assert harness.reviews() == []
+
+
+def test_build_rows_in_the_review_ledger_are_ignored(harness: Harness) -> None:
+    # Builds are counted from records only, never twice from spend.jsonl.
+    (harness.run_dir / "spend.jsonl").write_text(
+        json.dumps(
+            {
+                "stage": "build",
+                "role": "worker",
+                "model_id": "builder-model",
+                "cost_usd": 50.0,
+                "estimated": False,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert harness.run() == 0
     assert len(harness.calls()) == 3

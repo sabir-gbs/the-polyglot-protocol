@@ -13,7 +13,10 @@ submission of the same task and seed), this script:
    once, and records the result in ``reviews.jsonl`` (``OK``, ``INVALID``, or
    ``ERROR``); raw answers go under ``reviews/``;
 5. appends the cost of every model call to ``spend.jsonl`` and refuses the
-   next call once the ledger total reaches ``--budget-usd``. A call whose
+   next call once the campaign total reaches ``--budget-usd``. The campaign
+   total (``scripts/uplift-spend.py``) covers builder spend in the records,
+   crashed trials, and review spend, over this run directory and every
+   ``--budget-run-dirs`` directory, so builds and reviews share one cap. A call whose
    cost cannot be determined (timeout, unparsed output) is charged
    ``--unknown-call-usd`` (estimated). Codex reports tokens only, so its
    per-Mtok prices are required outside ``--dry-run``.
@@ -961,7 +964,8 @@ def run_harness(
 class Budget:
     """Thread-safe spend ledger that refuses calls once the cap is reached.
 
-    Every ledger line counts toward the cap, estimated charges included.
+    The starting total is the campaign spend so far (builds, crashed builds,
+    and review calls, estimated charges included); each new call adds to it.
     """
 
     def __init__(
@@ -969,23 +973,22 @@ class Budget:
         ledger: Path,
         limit_usd: float,
         unknown_call_usd: float = DEFAULT_UNKNOWN_CALL_USD,
+        *,
+        spent_usd: float = 0.0,
     ) -> None:
-        """Load the ledger total so far.
+        """Start from ``spent_usd``, the campaign total that includes ``ledger``.
 
-        Raises:
-            ValueError: If the ledger holds a malformed line or cost.
+        Args:
+            ledger: This run's ``spend.jsonl``; new calls are appended to it.
+            limit_usd: Campaign cap in USD.
+            unknown_call_usd: Charge for a call whose cost is unknown.
+            spent_usd: Campaign spend so far, from ``campaign_total``.
         """
         self._ledger = ledger
         self._limit = limit_usd
         self._unknown_call_usd = unknown_call_usd
         self._lock = Lock()
-        self._spent = 0.0
-        for row in read_jsonl(ledger):
-            cost = _as_float(row.get("cost_usd"))
-            if cost is None:
-                msg = f"{ledger}: cost_usd must be a number: {row}"
-                raise ValueError(msg)
-            self._spent += cost
+        self._spent = spent_usd
 
     @property
     def spent(self) -> float:
@@ -1547,6 +1550,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--profile", type=Path, default=DEFAULT_PROFILE)
     parser.add_argument("--budget-usd", type=float, required=True)
+    parser.add_argument(
+        "--budget-run-dirs",
+        nargs="+",
+        type=Path,
+        default=[],
+        metavar="DIR",
+        help="other run dirs of the campaign whose spend counts toward the cap; "
+        "--run-dir is always included",
+    )
+    parser.add_argument(
+        "--unknown-trial-usd",
+        type=float,
+        default=None,
+        help="cost charged for a build trial with unknown cost (default: 1.00)",
+    )
     parser.add_argument("--codex-usd-per-mtok-in", type=float, default=None)
     parser.add_argument("--codex-usd-per-mtok-out", type=float, default=None)
     parser.add_argument("--only-pair", default=None)
@@ -1586,6 +1604,25 @@ def _check_spend_inputs(args: argparse.Namespace, ctx: ReviewContext) -> None:
             "--codex-usd-per-mtok-out"
         )
         raise ValueError(msg)
+
+
+def _campaign_spent(args: argparse.Namespace) -> float:
+    """Return the campaign spend so far over ``--run-dir`` and ``--budget-run-dirs``.
+
+    Raises:
+        ValueError: If a spend file is malformed or the ceiling is invalid.
+    """
+    spend_mod = _load_sibling("uplift-spend.py")
+    ceiling = (
+        float(spend_mod.DEFAULT_UNKNOWN_TRIAL_USD)
+        if args.unknown_trial_usd is None
+        else float(args.unknown_trial_usd)
+    )
+    if not math.isfinite(ceiling) or ceiling < 0:
+        msg = "--unknown-trial-usd must be a finite number >= 0"
+        raise ValueError(msg)
+    run_dirs = [args.run_dir, *args.budget_run_dirs]
+    return float(spend_mod.campaign_total(run_dirs, ceiling))
 
 
 def _rates(args: argparse.Namespace) -> tuple[float, float] | None:
@@ -1692,7 +1729,10 @@ def main(argv: list[str] | None = None, *, blind_pair_fn: BlindFn | None = None)
         if not args.dry_run:
             _check_spend_inputs(args, ctx)
             ctx.budget = Budget(
-                args.run_dir / "spend.jsonl", args.budget_usd, args.unknown_call_usd
+                args.run_dir / "spend.jsonl",
+                args.budget_usd,
+                args.unknown_call_usd,
+                spent_usd=_campaign_spent(args),
             )
     except (ValueError, OSError, RuntimeError) as error:
         print(f"ERROR {error}", file=sys.stderr)

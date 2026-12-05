@@ -53,7 +53,6 @@ SEVERITIES: tuple[str, ...] = ("CRITICAL", "HIGH", "MEDIUM", "LOW")
 AUDITOR_ROLES: tuple[str, str] = ("auditor_a", "auditor_b")
 TOP_FINDINGS = 10
 DISAGREEMENT_GAP = 2
-DEFAULT_UNKNOWN_TRIAL_USD = 3.00
 
 Record = dict[str, object]
 PairKey = tuple[str, str, str]
@@ -74,6 +73,8 @@ def _load_sibling(script_name: str, root: Path = ROOT) -> ModuleType:
 
 
 _analyze = _load_sibling("analyze-results.py")
+_spend = _load_sibling("uplift-spend.py")
+DEFAULT_UNKNOWN_TRIAL_USD = float(_spend.DEFAULT_UNKNOWN_TRIAL_USD)
 
 
 def _read_jsonl(path: Path) -> list[Record]:
@@ -872,37 +873,24 @@ def _insights(reviews: list[Record], mappings: dict[str, dict[str, str]]) -> lis
     ]
 
 
-def _trial_costs(rows: list[Record]) -> tuple[float, int]:
-    """Return ``(known cost, unknown count)`` for trials' ``usage.cost_usd``.
-
-    A trial whose ``usage`` or ``usage.cost_usd`` is missing or null counts
-    as unknown; the caller charges each one the per-trial ceiling.
-    """
-    known = 0.0
-    unknown = 0
-    for row in rows:
-        cost = _num(_dict(row.get("usage")).get("cost_usd"))
-        if cost is None:
-            unknown += 1
-        else:
-            known += cost
-    return known, unknown
-
-
 def _cost(run_dir: Path, records: list[Record], unknown_trial_usd: float) -> list[str]:
     """Render total spend (builds, crashed builds, reviews) and usage per arm.
+
+    The numbers come from ``run_spend`` in ``scripts/uplift-spend.py``, the
+    same definition the run-ab-suite and review-pairs budget caps use, so the
+    total here equals that run's share of the campaign total.
 
     Args:
         run_dir: Run directory holding the optional ``spend.jsonl`` and
             ``records.crashed.jsonl``.
-        records: Trial records.
+        records: Trial records (for builder usage per arm).
         unknown_trial_usd: Ceiling charged for a trial with unknown cost.
 
     Returns:
         Report lines for the Cost section.
 
     Raises:
-        ValueError: If a JSONL line is not an object.
+        ValueError: If a spend file is malformed.
 
     Time complexity:
         O(N + C + L), over records, crashed trials, and ledger rows.
@@ -911,27 +899,25 @@ def _cost(run_dir: Path, records: list[Record], unknown_trial_usd: float) -> lis
         O(C + L).
     """
     lines = ["## Cost", ""]
-    ledger = _read_jsonl(run_dir / "spend.jsonl")
-    crashed = _read_jsonl(run_dir / "records.crashed.jsonl")
+    spend = _spend.run_spend(run_dir, unknown_trial_usd)
     confirmed: dict[str, float] = defaultdict(float)
     estimated: dict[str, float] = defaultdict(float)
     builds = (
-        ("build (trial records)", records),
-        ("build (crashed trials)", crashed),
+        ("build (trial records)", spend["builds_usd"], spend["builds_unknown"]),
+        ("build (crashed trials)", spend["crashed_usd"], spend["crashed_unknown"]),
     )
     unknown_total = 0
-    for stage, rows in builds:
-        known, unknown = _trial_costs(rows)
-        confirmed[stage] += known
+    for stage, amount, unknown in builds:
         estimated[stage] += unknown * unknown_trial_usd
+        confirmed[stage] += amount - unknown * unknown_trial_usd
         unknown_total += unknown
-    for row in ledger:
-        amount = _num(row.get("cost_usd")) or 0.0
-        bucket = estimated if row.get("estimated") is True else confirmed
-        bucket[_str(row.get("stage"), "unknown")] += amount
+    for stage, amount in spend["ledger_confirmed"].items():
+        confirmed[stage] += amount
+    for stage, amount in spend["ledger_estimated"].items():
+        estimated[stage] += amount
     lines += ["| Stage | Spend |", "| --- | --- |"]
-    order = [stage for stage, _ in builds] + sorted(
-        (set(confirmed) | set(estimated)) - {stage for stage, _ in builds}
+    order = [stage for stage, _, _ in builds] + sorted(
+        (set(confirmed) | set(estimated)) - {stage for stage, _, _ in builds}
     )
     for stage in order:
         if estimated[stage] and confirmed[stage]:
@@ -942,18 +928,23 @@ def _cost(run_dir: Path, records: list[Record], unknown_trial_usd: float) -> lis
         else:
             cell = _money(confirmed[stage])
         lines.append(f"| {stage} | {cell} |")
-    total = sum(confirmed.values()) + sum(estimated.values())
     est_total = sum(estimated.values())
     note = f" (includes {_money(est_total)} estimated)" if est_total else ""
     lines += [
         "",
-        f"Total spend: {_money(total)}{note}.",
+        f"Total spend: {_money(spend['total_usd'])}{note}.",
         "",
         f"{unknown_total} trial(s) with unknown cost counted at "
         f"{_money(unknown_trial_usd)} each (`--unknown-trial-usd`).",
         "",
     ]
-    if not ledger:
+    if spend["ignored_build_rows"]:
+        lines += [
+            f"{spend['ignored_build_rows']} `build` row(s) in `spend.jsonl` "
+            "ignored: builds are counted from the trial records only.",
+            "",
+        ]
+    if not (run_dir / "spend.jsonl").is_file():
         lines += ["No review spend ledger (`spend.jsonl`) found.", ""]
     lines += ["Builder usage per arm (from trial records):", ""]
     lines += ["| Arm | Trials | Input tokens | Output tokens | Calls | Cost |"]

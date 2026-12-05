@@ -77,6 +77,7 @@ DEV_ONLY_SCRIPTS: frozenset[str] = frozenset(
         "run-ab-suite.py",
         "run-eval.py",
         "run-trial.py",
+        "uplift-spend.py",
     }
 )
 
