@@ -220,7 +220,8 @@ returns everything it printed. Output must be identical for identical input.
 Every order submitted by a command has owner `0`.
 
 **Lines.** `script` is split on `\n`. If a line ends with `\r`, that one `\r`
-is removed. Lines are numbered from `1`, and every line counts, including blank
+is removed; any other `\r` is an ordinary character, so a line of `\r\r` is
+neither blank nor valid. Lines are numbered from `1`, and every line counts, including blank
 ones. A line that holds only spaces and tabs (or nothing) is skipped and
 produces no output.
 
@@ -242,7 +243,8 @@ exact number of tokens:
 - `<price>` and `<quantity>` are an optional leading `-` followed by one or
   more decimal digits, with a value that fits in `std::int64_t`. A `+` sign or
   any other character is not allowed.
-- Leading zeros are allowed in every number, and `-0` is the value `0`.
+- Leading zeros are allowed in every number. `-0` is the value `0` for
+  `<price>` and `<quantity>`; an `<id>` never has a sign.
 
 **Output.** Every output line ends with `\n`. An empty script returns `""`.
 
