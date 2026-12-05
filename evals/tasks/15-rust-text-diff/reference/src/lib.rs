@@ -9,7 +9,7 @@
 //! [`run`] ties them together and maps every failure to a [`CliError`].
 
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -39,12 +39,44 @@ pub enum CliError {
     Usage,
     /// A `-U` value that is not 0..=1_000_000 written in ASCII digits.
     InvalidContext(String),
-    /// A file could not be read.
-    CannotRead(String),
+    /// A file could not be read (the path exactly as given).
+    CannotRead(OsString),
     /// A file is not valid UTF-8; `line` is 1-based.
-    InvalidUtf8 { path: String, line: usize },
+    InvalidUtf8 { path: OsString, line: usize },
     /// Writing the diff to stdout failed.
     Write(io::Error),
+}
+
+impl CliError {
+    /// The error line (without its LF) as raw bytes, so paths that are not
+    /// valid UTF-8 are printed exactly as given.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use textdiff::CliError;
+    ///
+    /// let err = CliError::CannotRead("a.txt".into());
+    /// assert_eq!(err.message(), b"textdiff: a.txt: cannot read file");
+    /// ```
+    #[must_use]
+    pub fn message(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match self {
+            Self::CannotRead(path) => {
+                out.extend_from_slice(b"textdiff: ");
+                out.extend_from_slice(path.as_encoded_bytes());
+                out.extend_from_slice(b": cannot read file");
+            }
+            Self::InvalidUtf8 { path, line } => {
+                out.extend_from_slice(b"textdiff: ");
+                out.extend_from_slice(path.as_encoded_bytes());
+                out.extend_from_slice(format!(": invalid UTF-8 on line {line}").as_bytes());
+            }
+            other => out.extend_from_slice(other.to_string().as_bytes()),
+        }
+        out
+    }
 }
 
 impl fmt::Display for CliError {
@@ -54,10 +86,14 @@ impl fmt::Display for CliError {
             Self::InvalidContext(value) => {
                 write!(f, "textdiff: invalid context length: {value}")
             }
-            Self::CannotRead(path) => write!(f, "textdiff: {path}: cannot read file"),
-            Self::InvalidUtf8 { path, line } => {
-                write!(f, "textdiff: {path}: invalid UTF-8 on line {line}")
+            Self::CannotRead(path) => {
+                write!(f, "textdiff: {}: cannot read file", path.to_string_lossy())
             }
+            Self::InvalidUtf8 { path, line } => write!(
+                f,
+                "textdiff: {}: invalid UTF-8 on line {line}",
+                path.to_string_lossy()
+            ),
             Self::Write(err) => write!(f, "textdiff: write error: {err}"),
         }
     }
@@ -141,8 +177,8 @@ fn parse_context(value: &str) -> Option<usize> {
 }
 
 /// Reads a file and checks it is UTF-8, returning its raw bytes.
-fn load(path: &PathBuf) -> Result<Vec<u8>, CliError> {
-    let shown = path.to_string_lossy().into_owned();
+fn load(path: &OsStr) -> Result<Vec<u8>, CliError> {
+    let shown = path.to_os_string();
     let bytes = std::fs::read(path).map_err(|_| CliError::CannotRead(shown.clone()))?;
     if let Err(err) = std::str::from_utf8(&bytes) {
         let bad_at = err.valid_up_to();
@@ -179,14 +215,15 @@ where
     W: Write,
 {
     let config = parse_args(args)?;
-    let old = load(&config.old)?;
-    let new = load(&config.new)?;
+    let old = load(config.old.as_os_str())?;
+    let new = load(config.new.as_os_str())?;
     if old == new {
         return Ok(0);
     }
     let a = split_lines(&old);
     let b = split_lines(&new);
     let ops = diff_lines(&a, &b);
+    // Paths are printed byte for byte, even when they are not UTF-8.
     let old_name = config.old.as_os_str().as_encoded_bytes();
     let new_name = config.new.as_os_str().as_encoded_bytes();
     write_unified(out, old_name, new_name, &a, &b, &ops, config.context)
@@ -299,6 +336,9 @@ impl Search<'_> {
 
     /// Returns a point `(x, y)` on a minimal edit path of the sub-problem,
     /// found where the forward and backward searches meet.
+    ///
+    /// Uses O(N + M) memory: only the furthest x reached on each diagonal is
+    /// kept, for the forward and the backward search.
     fn middle_snake(
         &mut self,
         a_lo: usize,
@@ -306,63 +346,65 @@ impl Search<'_> {
         b_lo: usize,
         b_hi: usize,
     ) -> (usize, usize) {
-        let n = to_isize(a_hi - a_lo);
-        let m = to_isize(b_hi - b_lo);
-        let delta = n - m;
+        let a = &self.a[a_lo..a_hi];
+        let b = &self.b[b_lo..b_hi];
+        let (n, m) = (a.len(), b.len());
+        let delta = to_isize(n) - to_isize(m);
         let odd = delta % 2 != 0;
-        let max = (n + m + 1) / 2;
-        // Diagonal k lives at index k + offset.
+        let max = to_isize(n + m).div_euclid(2) + 1;
+        // Diagonal k lives at index k + offset, which is never negative: the
+        // search only visits -max-1 <= k <= max+1. Diagonals are visited
+        // millions of times, so the hot loops use plain casts.
         let offset = max + 1;
-        let at = |k: isize| to_usize(k + offset);
-        self.forward[at(1)] = 0;
-        self.backward[at(1)] = 0;
+        let fwd = &mut self.forward;
+        let bwd = &mut self.backward;
+        fwd[to_usize(offset + 1)] = 0;
+        bwd[to_usize(offset + 1)] = 0;
         for d in 0..=max {
             let mut k = -d;
             while k <= d {
-                let mut x =
-                    if k == -d || (k != d && self.forward[at(k - 1)] < self.forward[at(k + 1)]) {
-                        self.forward[at(k + 1)]
-                    } else {
-                        self.forward[at(k - 1)] + 1
-                    };
-                let mut y = to_usize(to_isize(x) - k);
-                while x < to_usize(n) && y < to_usize(m) && self.a[a_lo + x] == self.b[b_lo + y] {
+                let i = (k + offset) as usize;
+                let mut x = if k == -d || (k != d && fwd[i - 1] < fwd[i + 1]) {
+                    fwd[i + 1]
+                } else {
+                    fwd[i - 1] + 1
+                };
+                // y = x - k is never negative on a reachable diagonal.
+                let mut y = (x as isize - k) as usize;
+                while x < n && y < m && a[x] == b[y] {
                     x += 1;
                     y += 1;
                 }
-                self.forward[at(k)] = x;
+                fwd[i] = x;
                 let c = delta - k;
-                if odd && c > -d && c < d && x + self.backward[at(c)] >= to_usize(n) {
+                if odd && c > -d && c < d && x + bwd[(c + offset) as usize] >= n {
                     return (a_lo + x, b_lo + y);
                 }
                 k += 2;
             }
             let mut k = -d;
             while k <= d {
-                let mut x =
-                    if k == -d || (k != d && self.backward[at(k - 1)] < self.backward[at(k + 1)]) {
-                        self.backward[at(k + 1)]
-                    } else {
-                        self.backward[at(k - 1)] + 1
-                    };
-                let mut y = to_usize(to_isize(x) - k);
-                while x < to_usize(n)
-                    && y < to_usize(m)
-                    && self.a[a_hi - 1 - x] == self.b[b_hi - 1 - y]
-                {
+                let i = (k + offset) as usize;
+                let mut x = if k == -d || (k != d && bwd[i - 1] < bwd[i + 1]) {
+                    bwd[i + 1]
+                } else {
+                    bwd[i - 1] + 1
+                };
+                let mut y = (x as isize - k) as usize;
+                while x < n && y < m && a[n - 1 - x] == b[m - 1 - y] {
                     x += 1;
                     y += 1;
                 }
-                self.backward[at(k)] = x;
+                bwd[i] = x;
                 let c = delta - k;
-                if !odd && c >= -d && c <= d && x + self.forward[at(c)] >= to_usize(n) {
+                if !odd && c >= -d && c <= d && x + fwd[(c + offset) as usize] >= n {
                     return (a_hi - x, b_hi - y);
                 }
                 k += 2;
             }
         }
         // Unreachable for valid input: the searches always meet by `max`.
-        (a_lo + to_usize(n), b_lo + to_usize(m))
+        (a_hi, b_hi)
     }
 }
 
@@ -562,6 +604,21 @@ mod tests {
         assert_eq!(merged.matches("@@ -").count(), 1);
         let split = render("1\n2\n3\n4\n5\n", "x\n2\n3\n4\ny\n", 1);
         assert_eq!(split.matches("@@ -").count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn error_message_keeps_non_utf8_path_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::OsStr::from_bytes(b"x\xff.txt").to_os_string();
+        assert_eq!(
+            CliError::CannotRead(path.clone()).message(),
+            b"textdiff: x\xff.txt: cannot read file"
+        );
+        assert_eq!(
+            CliError::InvalidUtf8 { path, line: 4 }.message(),
+            b"textdiff: x\xff.txt: invalid UTF-8 on line 4"
+        );
     }
 
     #[test]

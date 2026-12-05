@@ -4,6 +4,7 @@
 //! how many edge cases passed. It prints `HIDDEN_OK <nonce>` only when every
 //! case passes, and `EDGE_CASES <passed>/<total>` as its last line.
 
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Read;
 use std::panic::{self, AssertUnwindSafe};
@@ -12,8 +13,13 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const RUN_TIMEOUT: Duration = Duration::from_secs(30);
+const RUN_TIMEOUT: Duration = Duration::from_secs(60);
 const PERF_LIMIT: Duration = Duration::from_secs(10);
+/// Debug-build limit for the 100,000-line case. The reference takes about 3s
+/// here; an O(N*M) search needs about 10^10 steps and cannot finish in time.
+const LARGE_PERF_LIMIT: Duration = Duration::from_secs(30);
+/// Address-space limit for the 100,000-line case, in KiB (512 MiB).
+const MEMORY_LIMIT_KIB: u32 = 524_288;
 const NO_NEWLINE: &[u8] = b"\\ No newline at end of file";
 
 type CaseResult = Result<(), String>;
@@ -45,10 +51,31 @@ fn read_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Ve
     })
 }
 
-fn run_in(dir: &Path, args: &[&str]) -> Result<RunOutput, String> {
+fn run_in<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<RunOutput, String> {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_textdiff"));
+    cmd.args(args);
+    run_command(dir, cmd)
+}
+
+/// Runs textdiff with its address space limited to `MEMORY_LIMIT_KIB`.
+/// A failed allocation then aborts the process, which fails the case.
+fn run_memory_limited(dir: &Path, args: &[&str]) -> Result<RunOutput, String> {
+    let script = format!("ulimit -v {MEMORY_LIMIT_KIB} || exit 99; exec \"$0\" \"$@\"");
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(script)
+        .arg(env!("CARGO_BIN_EXE_textdiff"))
+        .args(args);
+    let out = run_command(dir, cmd)?;
+    if out.code == Some(99) {
+        return Err("grader host could not set the memory limit".into());
+    }
+    Ok(out)
+}
+
+fn run_command(dir: &Path, mut cmd: Command) -> Result<RunOutput, String> {
     let start = Instant::now();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_textdiff"))
-        .args(args)
+    let mut child = cmd
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -150,6 +177,14 @@ fn expect_identical(dir: &Path, old: &[u8], new: &[u8]) -> CaseResult {
 }
 
 fn expect_error(dir: &Path, args: &[&str], message: &str) -> CaseResult {
+    expect_error_bytes(dir, args, message.as_bytes())
+}
+
+fn expect_error_bytes<S: AsRef<OsStr> + std::fmt::Debug>(
+    dir: &Path,
+    args: &[S],
+    message: &[u8],
+) -> CaseResult {
     let out = run_in(dir, args)?;
     if out.code != Some(2) {
         return Err(format!("args {args:?}: exit code {:?}, want 2", out.code));
@@ -160,12 +195,13 @@ fn expect_error(dir: &Path, args: &[&str], message: &str) -> CaseResult {
             show(&out.stdout)
         ));
     }
-    let want = format!("{message}\n");
-    if out.stderr != want.as_bytes() {
+    let mut want = message.to_vec();
+    want.push(b'\n');
+    if out.stderr != want {
         return Err(format!(
-            "args {args:?}: stderr {}, want {}",
-            show(&out.stderr),
-            show(want.as_bytes())
+            "args {args:?}: stderr \"{}\", want \"{}\"",
+            out.stderr.escape_ascii(),
+            want.escape_ascii()
         ));
     }
     Ok(())
@@ -809,6 +845,60 @@ fn core_large_files_performance(dir: &Path) -> CaseResult {
     Ok(())
 }
 
+fn core_large_edit_distance_bounded_memory(dir: &Path) -> CaseResult {
+    // 100,000 lines with about 12,000 scattered edits: the minimal diff has
+    // about 16,000 removed plus added lines. Built in one pass so the test
+    // itself stays fast.
+    let mut rng = Rng(0x5eed_d1ff_0bad_cafe);
+    let total = 100_000;
+    let (mut old_lines, mut new_lines) = (Vec::new(), Vec::new());
+    for i in 0..total {
+        let line = if i % 9 == 8 {
+            "}".to_string()
+        } else {
+            format!("let v{i} = compute({}, {});", rng.below(1000), i % 17)
+        };
+        let action = if i == 3 || i == total - 10 {
+            0
+        } else {
+            rng.below(25)
+        };
+        match action {
+            0 => new_lines.push(format!("changed line {i}")),
+            1 => {}
+            2 => {
+                new_lines.push(format!("inserted line {i}"));
+                new_lines.push(line.clone());
+            }
+            _ => new_lines.push(line.clone()),
+        }
+        old_lines.push(line);
+    }
+    let old = join_lines(&old_lines);
+    let new = join_lines(&new_lines);
+    write_pair(dir, old.as_bytes(), new.as_bytes())?;
+    let out = run_memory_limited(dir, &["old.txt", "new.txt"])?;
+    if out.code != Some(1) {
+        return Err(format!(
+            "exit code {:?}, want 1 (memory limit {} MiB); stderr {}",
+            out.code,
+            MEMORY_LIMIT_KIB / 1024,
+            show(&out.stderr)
+        ));
+    }
+    if !out.stderr.is_empty() {
+        return Err(format!("stderr not empty: {}", show(&out.stderr)));
+    }
+    if out.elapsed > LARGE_PERF_LIMIT {
+        return Err(format!(
+            "100,000-line diff took {:.2}s, limit {}s",
+            out.elapsed.as_secs_f64(),
+            LARGE_PERF_LIMIT.as_secs()
+        ));
+    }
+    check_valid_diff(old.as_bytes(), new.as_bytes(), 3, &out.stdout)
+}
+
 // ---------------------------------------------------------------------------
 // Edge cases
 // ---------------------------------------------------------------------------
@@ -1141,6 +1231,58 @@ fn edge_very_long_lines(dir: &Path) -> CaseResult {
     run_and_check(dir, old.as_bytes(), new.as_bytes(), 2).map(|_| ())
 }
 
+#[cfg(unix)]
+fn os_path(bytes: &[u8]) -> OsString {
+    use std::os::unix::ffi::OsStrExt;
+    OsStr::from_bytes(bytes).to_os_string()
+}
+
+#[cfg(unix)]
+fn edge_non_utf8_path_in_error(dir: &Path) -> CaseResult {
+    write_pair(dir, b"a\n", b"b\n")?;
+    let missing = os_path(b"gone-\xff\xfe.txt");
+    expect_error_bytes(
+        dir,
+        &[missing.clone(), OsString::from("new.txt")],
+        b"textdiff: gone-\xff\xfe.txt: cannot read file",
+    )?;
+    expect_error_bytes(
+        dir,
+        &[OsString::from("old.txt"), missing],
+        b"textdiff: gone-\xff\xfe.txt: cannot read file",
+    )
+}
+
+#[cfg(not(unix))]
+fn edge_non_utf8_path_in_error(_dir: &Path) -> CaseResult {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn edge_non_utf8_path_in_header(dir: &Path) -> CaseResult {
+    let old_name = os_path(b"old-\xe9.txt");
+    let new_name = os_path(b"new-\xff.txt");
+    fs::write(dir.join(&old_name), b"same\na\n").map_err(|e| format!("write: {e}"))?;
+    fs::write(dir.join(&new_name), b"same\nb\n").map_err(|e| format!("write: {e}"))?;
+    let out = run_in(dir, &[old_name, new_name])?;
+    let want: &[u8] = b"--- old-\xe9.txt\n+++ new-\xff.txt\n@@ -1,2 +1,2 @@\n same\n-a\n+b\n";
+    if out.code != Some(1) || out.stdout != want || !out.stderr.is_empty() {
+        return Err(format!(
+            "exit {:?}, stdout \"{}\", stderr {}; want stdout \"{}\"",
+            out.code,
+            out.stdout.escape_ascii(),
+            show(&out.stderr),
+            want.escape_ascii()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn edge_non_utf8_path_in_header(_dir: &Path) -> CaseResult {
+    Ok(())
+}
+
 const CASES: &[Case] = &[
     Case {
         name: "core_single_replacement",
@@ -1201,6 +1343,11 @@ const CASES: &[Case] = &[
         name: "core_large_files_performance",
         edge: false,
         run: core_large_files_performance,
+    },
+    Case {
+        name: "core_large_edit_distance_bounded_memory",
+        edge: false,
+        run: core_large_edit_distance_bounded_memory,
     },
     Case {
         name: "edge_identical_files",
@@ -1321,6 +1468,16 @@ const CASES: &[Case] = &[
         name: "edge_very_long_lines",
         edge: true,
         run: edge_very_long_lines,
+    },
+    Case {
+        name: "edge_non_utf8_path_in_error",
+        edge: true,
+        run: edge_non_utf8_path_in_error,
+    },
+    Case {
+        name: "edge_non_utf8_path_in_header",
+        edge: true,
+        run: edge_non_utf8_path_in_header,
     },
 ];
 

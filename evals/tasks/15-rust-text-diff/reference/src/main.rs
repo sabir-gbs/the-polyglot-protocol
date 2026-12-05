@@ -14,7 +14,9 @@ fn main() -> ExitCode {
         Err(err) => {
             // Best effort: if stderr itself is closed there is nowhere left
             // to report, and the exit code still signals the failure.
-            let _ = writeln!(io::stderr(), "{err}");
+            let mut line = err.message();
+            line.push(b'\n');
+            let _ = io::stderr().write_all(&line);
             ExitCode::from(2)
         }
     }

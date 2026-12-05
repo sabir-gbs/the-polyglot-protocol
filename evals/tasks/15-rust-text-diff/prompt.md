@@ -54,7 +54,11 @@ first error:
    number of the first line that holds an invalid byte sequence.
 5. The same two checks for `NEW` (read, then UTF-8).
 
-`<OLD>` and `<NEW>` are printed exactly as given on the command line.
+`<OLD>` and `<NEW>` are printed exactly as given on the command line, byte
+for byte. A path does not have to be valid UTF-8 (on Linux a file name may hold
+any byte except `/` and NUL); print its bytes unchanged, here and in the `---`
+and `+++` header lines.
+
 Nothing may be written to stdout when the exit code is `2`. All error checks
 happen before the files are compared, so two identical files that are not
 valid UTF-8 still give exit code `2`.
@@ -74,10 +78,10 @@ valid UTF-8 still give exit code `2`.
 ### The Diff
 
 The diff must be minimal: the number of removed lines plus added lines must be
-the smallest possible (the edit distance found by the Myers algorithm). When
-more than one minimal diff exists, any of them is accepted, as long as all
-output rules below hold. Inside each run of consecutive changed lines (no
-unchanged line in between), print all removed lines before all added lines.
+the smallest possible. When more than one minimal diff exists, any of them is
+accepted, as long as all output rules below hold. Inside each run of
+consecutive changed lines (no unchanged line in between), print all removed
+lines before all added lines.
 
 Output layout:
 
@@ -88,7 +92,8 @@ Output layout:
 <hunk lines>
 ```
 
-- The two header lines use the paths exactly as given, with no timestamp.
+- The two header lines use the paths exactly as given (byte for byte), with no
+  timestamp.
 - Hunk lines: ` ` (space) plus the line for an unchanged context line, `-` plus
   the line for a removed line, `+` plus the line for an added line. Each is
   followed by `\n`.
@@ -135,9 +140,13 @@ added for the new side):
 The two changes are separated by 2 unchanged lines (`c`, `d`), which is at most
 `2*1`, so they share one hunk.
 
-### Performance
+### Performance and Memory
 
-Two files of 20,000 lines each with a few hundred changed lines must be diffed
-in well under a second in a release build and within 10 seconds in a debug
-build. An `O(N*M)` table (for example a full LCS matrix) is too slow and uses
-too much memory; use an `O((N+M)*D)` method such as Myers.
+The limits below are for a debug build (`cargo build`, without `--release`).
+
+- Two files of 20,000 lines each with a few hundred changed lines: within 10
+  seconds.
+- Two files of 100,000 lines each (lines of under 100 bytes) whose minimal diff
+  has up to 20,000 removed plus added lines: within 30 seconds, while the
+  process runs with its address space limited to 512 MiB (as set by
+  `ulimit -v 524288`). If an allocation fails under that limit, the run fails.
