@@ -19,7 +19,21 @@ def fail(msg: str) -> int:
 
 def run_psql(url: str, sql: str, *, allow_fail: bool = False) -> subprocess.CompletedProcess[str]:
     proc = subprocess.run(
-        ["psql", url, "-v", "ON_ERROR_STOP=1", "-t", "-A", "-c", sql],
+        # -q and SHOW_ALL_RESULTS=off keep multi-statement output to the last
+        # statement's rows (psql >= 15 otherwise prints "SET", "PREPARE", ...).
+        [
+            "psql",
+            url,
+            "-q",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-v",
+            "SHOW_ALL_RESULTS=off",
+            "-t",
+            "-A",
+            "-c",
+            sql,
+        ],
         text=True,
         capture_output=True,
         check=False,
