@@ -1,0 +1,436 @@
+"""Tests for ``scripts/build-uplift-report.py`` using a small fixture run directory."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from conftest import load_script
+
+report_mod = load_script("build-uplift-report.py")
+
+SHA = "a" * 40
+CRITERIA = (
+    "correctness",
+    "edge_cases",
+    "errors",
+    "performance",
+    "memory",
+    "safety",
+    "clarity",
+    "tests",
+    "scope",
+    "maintainability",
+)
+TASKS = ("t1", "t2")
+SEEDS = (1, 2)
+
+
+def _write_jsonl(path: Path, rows: list[dict[str, object]]) -> None:
+    """Write ``rows`` as JSON Lines to ``path``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+
+def _record(
+    task: str,
+    seed: int,
+    arm: str,
+    *,
+    status: str = "PASS",
+    edge: tuple[int, int] | None = None,
+) -> dict[str, object]:
+    """Build one trial record with the fields the report reads."""
+    return {
+        "task_id": task,
+        "seed": seed,
+        "arm": arm,
+        "pair_id": f"{task}-s{seed}",
+        "model_id": "model-x",
+        "protocol_git_sha": SHA,
+        "task_manifest_sha256": "b" * 64,
+        "overall_status": status,
+        "initial_attempt_passed": status == "PASS",
+        "edge_cases": None if edge is None else {"passed": edge[0], "total": edge[1]},
+        "usage": {
+            "cost_usd": 0.5,
+            "input_tokens": 100,
+            "output_tokens": 50,
+            "duration_ms": 1000,
+            "calls": 2,
+        },
+        "gates": {},
+    }
+
+
+def _base_records() -> list[dict[str, object]]:
+    """Baseline passes 1 of 4 and treatment 3 of 4."""
+    rows: list[dict[str, object]] = []
+    for task in TASKS:
+        for seed in SEEDS:
+            base_pass = (task, seed) == ("t1", 1)
+            treat_pass = (task, seed) != ("t2", 2)
+            rows.append(
+                _record(task, seed, "baseline", status="PASS" if base_pass else "FAIL")
+            )
+            rows.append(
+                _record(
+                    task, seed, "treatment", status="PASS" if treat_pass else "FAIL"
+                )
+            )
+    return rows
+
+
+def _measurement(
+    task: str, seed: int, arm: str, cpu: float, rss: float, kpi: float
+) -> dict[str, object]:
+    """Build one OK measurement row."""
+    return {
+        "task_id": task,
+        "pair_id": f"{task}-s{seed}",
+        "arm": arm,
+        "seed": seed,
+        "model_id": "model-x",
+        "name": "bench",
+        "status": "OK",
+        "repeats": 5,
+        "wall_s": {"median": cpu + 1, "min": cpu, "max": cpu + 2},
+        "cpu_s": {"median": cpu, "min": cpu, "max": cpu},
+        "max_rss_kib": {"median": rss, "min": rss, "max": rss},
+        "gpu_mem_mib": None,
+        "kpis": {"lines_per_s": {"median": kpi, "unit": "lines/s"}},
+        "error": None,
+    }
+
+
+def _review(
+    pair: str,
+    role: str,
+    scores: dict[str, dict[str, int]] | None,
+    *,
+    status: str = "OK",
+    guess: dict[str, object] | None = None,
+    findings: list[dict[str, str]] | None = None,
+    judged: list[dict[str, str]] | None = None,
+) -> dict[str, object]:
+    """Build one review record for task ``t1`` seed 1."""
+    return {
+        "pair_id": pair,
+        "task_id": pair.split("-")[0],
+        "seed": int(pair.rsplit("s", 1)[1]),
+        "model_id": "model-x",
+        "role": role,
+        "status": status,
+        "attempts": 1 if status == "OK" else 2,
+        "scores": scores,
+        "findings": findings or [],
+        "guess": guess,
+        "judged": judged or [],
+        "insights": [],
+        "cost_usd": 0.1,
+        "tokens": {"input": 10, "output": 5},
+        "raw_path": f"reviews/{pair}-{role}.txt",
+    }
+
+
+def _make_run(tmp_path: Path, records: list[dict[str, object]] | None = None) -> Path:
+    """Create a run directory; side A is the treatment in every pair."""
+    run = tmp_path / "run"
+    _write_jsonl(run / "records.jsonl", records or _base_records())
+    for task in TASKS:
+        for seed in SEEDS:
+            pair = f"{task}-s{seed}"
+            mapping = {
+                "pair_id": pair,
+                "seed": seed,
+                "A": "treatment",
+                "B": "baseline",
+                "leaks": {"A": [], "B": []},
+            }
+            blind = run / "blind" / pair
+            blind.mkdir(parents=True)
+            (blind / "sealed-mapping.json").write_text(json.dumps(mapping))
+    return run
+
+
+def _build(run: Path) -> str:
+    """Build the report and return its text."""
+    text: str = report_mod.build_report(run)
+    return text
+
+
+def test_headline_full_pass_rates_and_uplift(tmp_path: Path) -> None:
+    text = _build(_make_run(tmp_path))
+    assert "25.0%" in text
+    assert "75.0%" in text
+    assert "+0.50" in text
+    assert "95% CI" in text
+    assert "sign test p = 0.5000" in text
+
+
+def test_edge_case_rate_per_arm(tmp_path: Path) -> None:
+    rows = _base_records()
+    for row in rows:
+        row["edge_cases"] = {
+            "passed": 5 if row["arm"] == "baseline" else 9,
+            "total": 10,
+        }
+    text = _build(_make_run(tmp_path, rows))
+    assert "50.0% (20/40)" in text
+    assert "90.0% (36/40)" in text
+
+
+def test_runtime_section_uses_medians_and_paired_differences(tmp_path: Path) -> None:
+    run = _make_run(tmp_path)
+    rows = []
+    for seed, (b_cpu, t_cpu) in {1: (10.0, 8.0), 2: (20.0, 12.0)}.items():
+        rows.append(_measurement("t1", seed, "baseline", b_cpu, 1000, 100.0))
+        rows.append(_measurement("t1", seed, "treatment", t_cpu, 900, 120.0))
+    bad = _measurement("t2", 1, "baseline", 1.0, 1.0, 1.0)
+    bad["status"] = "FAILED"
+    bad["cpu_s"] = None
+    bad["error"] = "timeout"
+    rows.append(bad)
+    _write_jsonl(run / "measurements.jsonl", rows)
+    text = _build(run)
+    # Medians of per-pair medians: baseline 15.00, treatment 10.00; paired diff -5.00.
+    assert "15.00" in text
+    assert "10.00" in text
+    assert "-5.00" in text
+    assert "lines_per_s" in text
+    assert "FAILED" in text
+    assert "timeout" in text
+
+
+def test_rubric_means_per_arm_per_auditor_after_unblinding(tmp_path: Path) -> None:
+    run = _make_run(tmp_path)  # A is treatment in every pair
+    scores = {"A": dict.fromkeys(CRITERIA, 4), "B": dict.fromkeys(CRITERIA, 2)}
+    _write_jsonl(
+        run / "reviews.jsonl",
+        [_review("t1-s1", "auditor_a", scores), _review("t1-s1", "auditor_b", scores)],
+    )
+    text = _build(run)
+    assert "| auditor_a | correctness | 2.00 | 4.00 |" in text
+    assert "| auditor_b | maintainability | 2.00 | 4.00 |" in text
+
+
+def test_guess_accuracy_is_reported(tmp_path: Path) -> None:
+    run = _make_run(tmp_path)  # A is treatment
+    reviews = [
+        _review("t1-s1", "auditor_a", None, guess={"side": "A", "confidence": 80}),
+        _review("t1-s2", "auditor_a", None, guess={"side": "B", "confidence": 60}),
+        _review("t2-s1", "auditor_b", None, guess={"side": "A", "confidence": 70}),
+        _review("t2-s2", "auditor_b", None, guess={"side": "A", "confidence": 90}),
+    ]
+    _write_jsonl(run / "reviews.jsonl", reviews)
+    text = _build(run)
+    assert "75.0% (3/4)" in text
+
+
+def test_findings_counted_by_severity_and_top_findings_listed(tmp_path: Path) -> None:
+    run = _make_run(tmp_path)  # A is treatment, B is baseline
+    judged = [
+        {
+            "severity": "HIGH",
+            "side": "B",
+            "location": "src/high.rs:10",
+            "agreement": "both",
+            "description": "high thing",
+        },
+        {
+            "severity": "CRITICAL",
+            "side": "A",
+            "location": "src/crit.rs:3",
+            "agreement": "both",
+            "description": "critical thing",
+        },
+    ]
+    base = {"evidence": "e", "description": "d"}
+    findings = [
+        {"severity": "CRITICAL", "side": "A", "location": "x", **base},
+        {"severity": "HIGH", "side": "B", "location": "y", **base},
+        {"severity": "HIGH", "side": "B", "location": "z", **base},
+    ]
+    _write_jsonl(
+        run / "reviews.jsonl",
+        [
+            _review("t1-s1", "auditor_a", None, findings=findings),
+            _review("t1-s1", "judge", None, judged=judged),
+        ],
+    )
+    text = _build(run)
+    assert "| CRITICAL | 0 | 1 |" in text
+    assert "| HIGH | 2 | 0 |" in text
+    assert text.index("critical thing") < text.index("high thing")
+    assert "src/crit.rs:3" in text
+    line = next(ln for ln in text.splitlines() if "critical thing" in ln)
+    assert "t1" in line
+    assert "treatment" in line
+    assert "seed 1" in line
+
+
+def test_blocked_and_unbuilt_pairs_are_reported(tmp_path: Path) -> None:
+    rows = _base_records()
+    for row in rows:
+        if row["pair_id"] == "t2-s2" and row["arm"] == "treatment":
+            row["overall_status"] = "BLOCKED"
+            row["gates"] = {
+                "G1_build": {
+                    "status": "BLOCKED",
+                    "command": "cargo build",
+                    "exit_code": None,
+                    "evidence": "toolchain missing",
+                }
+            }
+        if row["pair_id"] == "t1-s2" and row["arm"] == "baseline":
+            row["gates"] = {
+                "G1_build": {
+                    "status": "FAIL",
+                    "command": "cargo build",
+                    "exit_code": 101,
+                    "evidence": "does not compile",
+                }
+            }
+    rows = [
+        r for r in rows if not (r["pair_id"] == "t2-s1" and r["arm"] == "treatment")
+    ]
+    text = _build(_make_run(tmp_path, rows))
+    assert "t2-s2" in text
+    assert "toolchain missing" in text
+    assert "excluded from the uplift" in text
+    assert "t2-s1" in text
+    assert "missing treatment" in text
+    # A failed build stays in the uplift and is reported, not dropped.
+    assert "t1-s2" in text
+    assert "does not compile" in text
+    assert "2 paired" in text
+
+
+def test_mixed_protocol_sha_is_flagged(tmp_path: Path) -> None:
+    rows = _base_records()
+    rows[0]["protocol_git_sha"] = "c" * 40
+    text = _build(_make_run(tmp_path, rows))
+    assert "WARNING" in text
+    assert "mixed protocol" in text.lower()
+
+
+def test_single_protocol_sha_is_not_flagged(tmp_path: Path) -> None:
+    text = _build(_make_run(tmp_path))
+    assert "mixed protocol" not in text.lower()
+    assert SHA in text
+
+
+def test_cost_section_sums_spend_ledger_and_marks_estimates(tmp_path: Path) -> None:
+    run = _make_run(tmp_path)
+    _write_jsonl(
+        run / "spend.jsonl",
+        [
+            {
+                "stage": "build",
+                "role": "builder",
+                "model_id": "m",
+                "cost_usd": 1.25,
+                "estimated": False,
+            },
+            {
+                "stage": "review",
+                "role": "auditor_a",
+                "model_id": "m",
+                "cost_usd": 0.75,
+                "estimated": True,
+            },
+            {
+                "stage": "judge",
+                "role": "judge",
+                "model_id": "m",
+                "cost_usd": 2.0,
+                "estimated": False,
+            },
+        ],
+    )
+    text = _build(run)
+    assert "$4.00" in text
+    assert "$0.75 (estimated)" in text
+    assert "$1.25" in text
+
+
+def test_invalid_reviews_are_listed_in_limits(tmp_path: Path) -> None:
+    run = _make_run(tmp_path)
+    _write_jsonl(
+        run / "reviews.jsonl", [_review("t1-s1", "auditor_b", None, status="INVALID")]
+    )
+    text = _build(run)
+    assert "INVALID" in text
+    assert "t1-s1" in text
+
+
+def test_report_is_identical_when_rebuilt(tmp_path: Path) -> None:
+    run = _make_run(tmp_path)
+    first = _build(run)
+    assert _build(run) == first
+
+
+def test_cli_writes_report_and_prints_path(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run = _make_run(tmp_path)
+    code = report_mod.main(["--run-dir", str(run)])
+    assert code == 0
+    assert capsys.readouterr().out.strip() == str(run / "report.md")
+    assert (run / "report.md").read_text(encoding="utf-8").startswith("# ")
+
+
+def test_null_edge_cases_count_as_zero_of_known_total(tmp_path: Path) -> None:
+    rows = _base_records()
+    for row in rows:
+        row["edge_cases"] = {"passed": 9, "total": 10}
+    # A treatment trial that never produced counts: 0 of the task's known 10.
+    rows[1]["edge_cases"] = None
+    text = _build(_make_run(tmp_path, rows))
+    assert "67.5% (27/40)" in text
+    assert "edge-case count unknown" not in text
+
+
+def test_null_edge_cases_without_known_total_is_listed(tmp_path: Path) -> None:
+    rows = _base_records()
+    for row in rows:
+        if row["task_id"] == "t1":
+            row["edge_cases"] = None
+        else:
+            row["edge_cases"] = {"passed": 5, "total": 10}
+    text = _build(_make_run(tmp_path, rows))
+    assert "edge-case count unknown" in text
+    assert "t1-s1 baseline" in text
+
+
+def test_duplicate_records_keep_first_and_are_listed(tmp_path: Path) -> None:
+    rows = _base_records()
+    dup = dict(rows[0])
+    dup["overall_status"] = "FAIL" if rows[0]["overall_status"] == "PASS" else "PASS"
+    rows.append(dup)
+    text = _build(_make_run(tmp_path, rows))
+    assert "duplicate record" in text
+    assert "25.0%" in text  # the first record wins, headline unchanged
+
+
+def test_review_without_sealed_mapping_is_listed(tmp_path: Path) -> None:
+    run = _make_run(tmp_path)
+    _write_jsonl(
+        run / "reviews.jsonl",
+        [_review("t9-s1", "auditor_a", {"A": dict.fromkeys(CRITERIA, 3)})],
+    )
+    text = _build(run)
+    assert "review without sealed mapping" in text
+    assert "t9-s1 auditor_a" in text
+
+
+def test_headline_states_excluded_pair_count(tmp_path: Path) -> None:
+    rows = [
+        r
+        for r in _base_records()
+        if not (r["pair_id"] == "t2-s1" and r["arm"] == "treatment")
+    ]
+    text = _build(_make_run(tmp_path, rows))
+    assert "1 excluded" in text
+    assert "Method and limits" in text.split("## Edge cases")[0]
