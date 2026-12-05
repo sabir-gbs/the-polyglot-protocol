@@ -231,6 +231,19 @@ def _is_blocked(record: Record) -> bool:
     return _str(record.get("overall_status")) == "BLOCKED"
 
 
+def _first_attempt_passed(record: Record) -> bool:
+    """Return whether every applicable gate passed on the first attempt.
+
+    ``initial_attempt_passed`` is the gate count passed on attempt 0, as in
+    ``scripts/analyze-results.py``; it is compared with ``applicable_gates``.
+    """
+    passed = _num(record.get("initial_attempt_passed"))
+    applicable = _num(record.get("applicable_gates"))
+    if passed is None or applicable is None:
+        return False
+    return passed >= max(1.0, applicable)
+
+
 def _headline(
     eligible: dict[PairKey, dict[str, Record]], excluded_count: int
 ) -> list[str]:
@@ -252,7 +265,7 @@ def _headline(
         for arm in ARMS:
             recs = [arms[arm] for arms in pairs.values()]
             full = sum(1 for r in recs if _str(r.get("overall_status")) == "PASS")
-            first = sum(1 for r in recs if r.get("initial_attempt_passed") is True)
+            first = sum(1 for r in recs if _first_attempt_passed(r))
             lines.append(
                 f"| {arm} | {_pct(full, len(recs))} | {_pct(first, len(recs))} |"
             )

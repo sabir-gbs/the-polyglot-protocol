@@ -51,7 +51,8 @@ def _record(
         "protocol_git_sha": SHA,
         "task_manifest_sha256": "b" * 64,
         "overall_status": status,
-        "initial_attempt_passed": status == "PASS",
+        "applicable_gates": 6,
+        "initial_attempt_passed": 6 if status == "PASS" else 5,
         "edge_cases": None if edge is None else {"passed": edge[0], "total": edge[1]},
         "usage": {
             "cost_usd": 0.5,
@@ -617,3 +618,15 @@ def test_judged_none_counts_zero_findings_not_auditor_fallback(
     top = text.split("Top 10 findings")[1].split("##")[0]
     assert "auditor-only nit" not in top
     assert "No findings recorded." in top
+
+
+def test_first_attempt_uses_the_gate_count_like_the_analyzer(tmp_path: Path) -> None:
+    # Real records hold initial_attempt_passed as gates passed on attempt 0.
+    rows = _base_records()
+    for row in rows:
+        row["applicable_gates"] = 6
+        row["initial_attempt_passed"] = 6 if row["overall_status"] == "PASS" else 4
+    rows[0]["initial_attempt_passed"] = 5  # t1-s1 baseline: passed after repair
+    text = _build(_make_run(tmp_path, rows))
+    assert "| baseline | 25.0% (1/4) | 0.0% (0/4) |" in text
+    assert "| treatment | 75.0% (3/4) | 75.0% (3/4) |" in text
