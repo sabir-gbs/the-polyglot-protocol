@@ -14,11 +14,13 @@
     "10b-sql-postgres-ledger",
     "11-python-cron-window",
     "12-rust-kv-wal",
-    "13-ts-rate-limiter"
+    "13-ts-rate-limiter",
+    "17-cpp-order-book"
   ],
   "held_out_tasks": [
     "11-python-cron-window",
     "12-rust-kv-wal",
-    "13-ts-rate-limiter"
+    "13-ts-rate-limiter",
+    "17-cpp-order-book"
   ]
 }
