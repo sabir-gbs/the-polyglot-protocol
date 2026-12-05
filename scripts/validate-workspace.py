@@ -27,6 +27,7 @@ IGNORED_DIRS: frozenset[str] = frozenset(
         ".venv",
         # Agent state and agent worktrees, which hold other checkouts.
         ".claude",
+        ".superpowers",
         "__pycache__",
         ".pytest_cache",
         ".mypy_cache",
