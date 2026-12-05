@@ -11,6 +11,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     RUSTUP_HOME=/opt/rustup \
     DOTNET_ROOT=/opt/dotnet \
     DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+    UV_PYTHON_INSTALL_DIR=/opt/uv-python \
     PATH="/opt/venv/bin:/opt/cargo/bin:/opt/dotnet:/usr/local/go/bin:${PATH}"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -32,7 +33,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-14 100 \
     && rm -rf /var/lib/apt/lists/*
 
-# Python 3.14 + pinned dev tools via uv
+# Python 3.14 + pinned dev tools via uv (interpreter under /opt so the
+# non-root evaluser can run the venv)
 RUN curl -LsSf https://astral.sh/uv/install.sh | sh \
     && /root/.local/bin/uv python install 3.14 \
     && /root/.local/bin/uv venv /opt/venv --python 3.14
@@ -48,7 +50,7 @@ RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
 
 # Rust 1.88.0 (clippy + rustfmt)
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-    | sh -s -- -y --default-toolchain 1.88.0 --component clippy rustfmt
+    | sh -s -- -y --default-toolchain 1.88.0 --component clippy,rustfmt
 
 # Go 1.24.3 (multi-arch)
 RUN ARCH="$(dpkg --print-architecture)" \
