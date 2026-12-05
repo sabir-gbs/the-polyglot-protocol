@@ -1,0 +1,1708 @@
+"""Blind dual-auditor review and judge for protocol uplift benchmark pairs.
+
+For each pair in a run directory (one ``baseline`` and one ``treatment``
+submission of the same task and seed), this script:
+
+1. blinds the pair into folders ``A/`` and ``B/`` with ``blind_pair`` from
+   ``scripts/blind-pair.py`` (the arm mapping stays in a sealed file);
+2. runs both auditors in parallel, each in its own private copy of the blinded
+   folders, with a prompt that holds the task, both sides' gate results,
+   edge-case counts, and measurements, labelled ``A`` and ``B`` only;
+3. runs the judge on both auditor reviews;
+4. parses every answer against its line contract, retries a broken answer
+   once, and records the result in ``reviews.jsonl`` (``OK``, ``INVALID``, or
+   ``ERROR``); raw answers go under ``reviews/``;
+5. appends the cost of every model call to ``spend.jsonl`` and refuses the
+   next call once the ledger total reaches ``--budget-usd``. A call whose
+   cost cannot be determined (timeout, unparsed output) is charged
+   ``--unknown-call-usd`` (estimated). Codex reports tokens only, so its
+   per-Mtok prices are required outside ``--dry-run``.
+
+A pair whose blinded copies still reveal their arm (protocol markers that
+``blind_pair`` reported, or a ``CLAUDE.md`` or ``SKILL.md`` at any depth) is
+never sent to a reviewer: it gets one ``LEAK`` record with the leak lists.
+The judge never sees the auditors' ``GUESS`` lines.
+
+The contracts are defined in ``evals/review/auditor-prompt.md`` and
+``evals/review/judge-prompt.md``. Reviewer commands and models come from the
+profile (``profiles/uplift-benchmark.md``); the judge uses the profile's
+``orchestrator`` role.
+
+A rerun reuses finished reviews from ``reviews.jsonl``, so a run stopped at the
+budget cap can resume after the cap is raised.
+
+Exit codes: 0 done, 1 some reviews invalid or failed, 2 bad input,
+3 budget reached.
+"""
+
+# No ``from __future__ import annotations``: Python 3.14 already defers
+# annotations, and string annotations make ``dataclass`` look this module up
+# in ``sys.modules``, which fails when tests load the script by file path.
+import argparse
+import contextlib
+import importlib.util
+import json
+import math
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import date
+from pathlib import Path
+from threading import Lock
+from types import ModuleType
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_PROFILE = ROOT / "profiles" / "uplift-benchmark.md"
+DEFAULT_TASKS_DIR = ROOT / "evals" / "tasks"
+TEMPLATE_DIR = ROOT / "evals" / "review"
+
+CRITERIA: tuple[str, ...] = (
+    "correctness",
+    "edge_cases",
+    "errors",
+    "performance",
+    "memory",
+    "safety",
+    "clarity",
+    "tests",
+    "scope",
+    "maintainability",
+)
+SIDES: tuple[str, ...] = ("A", "B")
+ARMS: tuple[str, ...] = ("baseline", "treatment")
+AUDITOR_ROLES: tuple[str, ...] = ("auditor_a", "auditor_b")
+JUDGE_ROLE = "judge"
+# The judge is the profile's orchestrator; the auditors keep their own names.
+PROFILE_ROLE_FOR: dict[str, str] = {
+    "auditor_a": "auditor_a",
+    "auditor_b": "auditor_b",
+    JUDGE_ROLE: "orchestrator",
+}
+MAX_ATTEMPTS = 2
+MAX_INSIGHTS = 10
+MAX_GATE_EVIDENCE_CHARS = 1500
+# Charged to the spend ledger for a call whose cost cannot be determined.
+DEFAULT_UNKNOWN_CALL_USD = 3.00
+# Spend totals are float sums; this keeps 49.9 + 0.1 counting as 50.0.
+BUDGET_EPSILON = 1e-9
+
+# A line whose first word, after only marks or a list number, is a contract
+# keyword counts as a contract line and must parse exactly. This rejects
+# decorated lines such as "**SCORE A correctness: 7**" instead of skipping
+# them, so a broken contract is never read as a shorter valid one.
+AUDITOR_KEYWORD_RE = re.compile(r"^(?:[\W_]|\d+[.)])*(?:SCORE|FINDING|GUESS)\b")
+JUDGE_KEYWORD_RE = re.compile(r"^(?:[\W_]|\d+[.)])*(?:JUDGED|INSIGHT)\b")
+SCORE_RE = re.compile(r"^SCORE (?P<side>A|B) (?P<criterion>\S+): (?P<value>\d+)$")
+FINDING_RE = re.compile(
+    r"^FINDING (?P<severity>CRITICAL|HIGH|MEDIUM|LOW) (?P<side>A|B) "
+    r"(?P<location>\S+:\d+) (?P<evidence>test:\S+|measure:\S+|code) "
+    r":: (?P<description>\S.*)$"
+)
+GUESS_RE = re.compile(r"^GUESS (?P<side>A|B) (?P<confidence>\d+)$")
+JUDGED_RE = re.compile(
+    r"^JUDGED (?P<severity>CRITICAL|HIGH|MEDIUM|LOW) (?P<side>A|B) "
+    r"(?P<location>\S+:\d+) (?P<agreement>agreed|sol-only|opus-only) "
+    r":: (?P<description>\S.*)$"
+)
+INSIGHT_RE = re.compile(r"^INSIGHT (?P<rank>\d+) :: (?P<text>\S.*)$")
+# Arm names and the protocol's name must never reach a reviewer. Substring
+# match on purpose: it also catches "baseline-retry", workspace paths such as
+# ".../treatment/src", and ".polyglot-context" in gate evidence.
+ARM_WORD_RE = re.compile(r"baseline|treatment|polyglot", re.IGNORECASE)
+REDACTED = "[redacted]"
+# Instruction files a reviewer CLI may load on its own (Claude Code reads a
+# nested CLAUDE.md); a blinded side holding one is refused as a leak.
+INSTRUCTION_FILE_NAMES: frozenset[str] = frozenset({"claude.md", "skill.md"})
+# Words of a profile command, with shell quotes dropped (for uses_codex).
+COMMAND_WORD_RE = re.compile(r"[^\s'\"]+")
+SAFE_PAIR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
+
+BlindFn = Callable[..., dict[str, object]]
+Record = dict[str, object]
+
+
+class ContractError(ValueError):
+    """Raised when a reviewer answer breaks its line contract."""
+
+
+class BudgetReachedError(RuntimeError):
+    """Raised before a model call when the spend ledger has reached the cap."""
+
+
+@dataclass(frozen=True)
+class AuditorResult:
+    """A parsed auditor answer: rubric scores, findings, and the arm guess."""
+
+    scores: dict[str, dict[str, int]]
+    findings: list[dict[str, str]]
+    guess: dict[str, object]
+
+
+@dataclass(frozen=True)
+class JudgeResult:
+    """A parsed judge answer: merged findings and ranked insights."""
+
+    judged: list[dict[str, str]]
+    insights: list[dict[str, object]]
+
+
+@dataclass(frozen=True)
+class RoleSpec:
+    """The harness command and model that play one review role."""
+
+    role: str
+    harness: str
+    model: str
+    command: str
+
+
+@dataclass(frozen=True)
+class CallUsage:
+    """Cost and token use of one model call; ``cost_usd`` is None if unknown."""
+
+    cost_usd: float | None
+    tokens: dict[str, int] | None
+    estimated: bool
+
+
+@dataclass(frozen=True)
+class CallResult:
+    """Answer text, usage, and error (None on a clean exit) of one call."""
+
+    text: str
+    usage: CallUsage
+    error: str | None
+
+
+@dataclass(frozen=True)
+class Pair:
+    """One task and seed with a record and a kept workspace for both arms."""
+
+    task_id: str
+    pair_id: str
+    seed: int | None
+    records: dict[str, Record]
+    workspaces: dict[str, Path]
+
+
+# --------------------------------------------------------------------------- #
+# Contract parsing
+# --------------------------------------------------------------------------- #
+
+
+def is_guess_contract_line(line: str) -> bool:
+    """Return True when ``parse_auditor_output`` reads ``line`` as a GUESS line.
+
+    This is the parser's own test (contract keyword after stripping, then a
+    ``GUESS `` prefix), shared so the judge-prompt filter cannot drift from it.
+    A FINDING whose description holds the word GUESS is not a GUESS line.
+    """
+    stripped = line.strip()
+    return bool(AUDITOR_KEYWORD_RE.match(stripped)) and stripped.startswith("GUESS ")
+
+
+def _contract_lines(text: str, keyword_re: re.Pattern[str]) -> Iterator[str]:
+    """Yield stripped lines that start with a contract keyword."""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if keyword_re.match(line):
+            yield line
+
+
+def _parse_score(line: str, scores: dict[str, dict[str, int]]) -> None:
+    """Add one ``SCORE`` line to ``scores`` or raise ``ContractError``."""
+    match = SCORE_RE.match(line)
+    if match is None:
+        msg = f"malformed SCORE line: {line!r}"
+        raise ContractError(msg)
+    side, criterion = match["side"], match["criterion"]
+    value = int(match["value"])
+    if criterion not in CRITERIA:
+        msg = f"unknown criterion {criterion!r} in: {line!r}"
+        raise ContractError(msg)
+    if not 0 <= value <= 10:
+        msg = f"score out of range 0-10: {line!r}"
+        raise ContractError(msg)
+    if criterion in scores[side]:
+        msg = f"duplicate score for {side} {criterion}: {line!r}"
+        raise ContractError(msg)
+    scores[side][criterion] = value
+
+
+def _parse_finding(line: str) -> dict[str, str]:
+    """Return one ``FINDING`` line as a dict or raise ``ContractError``."""
+    match = FINDING_RE.match(line)
+    if match is None:
+        msg = f"malformed FINDING line: {line!r}"
+        raise ContractError(msg)
+    return {
+        key: match[key]
+        for key in ("severity", "side", "location", "evidence", "description")
+    }
+
+
+def _parse_guess(line: str) -> dict[str, object]:
+    """Return one ``GUESS`` line as a dict or raise ``ContractError``."""
+    match = GUESS_RE.match(line)
+    if match is None:
+        msg = f"malformed GUESS line: {line!r}"
+        raise ContractError(msg)
+    confidence = int(match["confidence"])
+    if not 0 <= confidence <= 100:
+        msg = f"guess confidence out of range 0-100: {line!r}"
+        raise ContractError(msg)
+    return {"side": match["side"], "confidence": confidence}
+
+
+def parse_auditor_output(text: str) -> AuditorResult:
+    """Parse an auditor answer against the auditor line contract.
+
+    Contract: exactly 20 ``SCORE`` lines (every criterion for ``A`` and ``B``),
+    any number of ``FINDING`` lines, and exactly one ``GUESS`` line. Other
+    lines are ignored unless they start with a contract keyword, in which case
+    they must parse.
+
+    Args:
+        text: The auditor's final answer.
+
+    Returns:
+        Parsed scores (criteria in rubric order), findings, and guess.
+
+    Raises:
+        ContractError: On any malformed, duplicate, missing, or out-of-range
+            contract line.
+
+    Time complexity:
+        O(L), where L is the answer length.
+
+    Space complexity:
+        O(F) for F findings.
+    """
+    scores: dict[str, dict[str, int]] = {side: {} for side in SIDES}
+    findings: list[dict[str, str]] = []
+    guesses: list[dict[str, object]] = []
+    for line in _contract_lines(text, AUDITOR_KEYWORD_RE):
+        if line.startswith("SCORE "):
+            _parse_score(line, scores)
+        elif line.startswith("FINDING "):
+            findings.append(_parse_finding(line))
+        elif is_guess_contract_line(line):
+            guesses.append(_parse_guess(line))
+        else:
+            msg = f"malformed contract line: {line!r}"
+            raise ContractError(msg)
+    count = sum(len(side_scores) for side_scores in scores.values())
+    if count != len(CRITERIA) * len(SIDES):
+        msg = f"expected {len(CRITERIA) * len(SIDES)} SCORE lines, got {count}"
+        raise ContractError(msg)
+    if len(guesses) != 1:
+        msg = f"expected exactly one GUESS line, got {len(guesses)}"
+        raise ContractError(msg)
+    ordered = {side: {name: scores[side][name] for name in CRITERIA} for side in SIDES}
+    return AuditorResult(scores=ordered, findings=findings, guess=guesses[0])
+
+
+def _parse_judged(line: str) -> dict[str, str]:
+    """Return one ``JUDGED`` line as a dict or raise ``ContractError``."""
+    match = JUDGED_RE.match(line)
+    if match is None:
+        msg = f"malformed JUDGED line: {line!r}"
+        raise ContractError(msg)
+    return {
+        key: match[key]
+        for key in ("severity", "side", "location", "agreement", "description")
+    }
+
+
+def _parse_insight(line: str, expected_rank: int) -> dict[str, object]:
+    """Return one ``INSIGHT`` line as a dict or raise ``ContractError``."""
+    match = INSIGHT_RE.match(line)
+    if match is None:
+        msg = f"malformed INSIGHT line: {line!r}"
+        raise ContractError(msg)
+    rank = int(match["rank"])
+    if rank != expected_rank:
+        msg = f"INSIGHT rank {rank} out of order; expected {expected_rank}"
+        raise ContractError(msg)
+    return {"rank": rank, "text": match["text"]}
+
+
+def parse_judge_output(text: str) -> JudgeResult:
+    """Parse a judge answer against the judge line contract.
+
+    Contract: one or more ``JUDGED`` lines and 1 to 10 ``INSIGHT`` lines whose
+    ranks run ``1..n`` in order. Other lines are ignored unless they start
+    with a contract keyword, in which case they must parse.
+
+    Args:
+        text: The judge's final answer.
+
+    Returns:
+        Parsed judged findings and insights.
+
+    Raises:
+        ContractError: On any malformed contract line, no ``JUDGED`` line, or
+            a wrong number or order of ``INSIGHT`` lines.
+
+    Time complexity:
+        O(L), where L is the answer length.
+
+    Space complexity:
+        O(J + I) for J judged findings and I insights.
+    """
+    judged: list[dict[str, str]] = []
+    insights: list[dict[str, object]] = []
+    for line in _contract_lines(text, JUDGE_KEYWORD_RE):
+        if line.startswith("JUDGED "):
+            judged.append(_parse_judged(line))
+        elif line.startswith("INSIGHT "):
+            insights.append(_parse_insight(line, len(insights) + 1))
+        else:
+            msg = f"malformed contract line: {line!r}"
+            raise ContractError(msg)
+    if not judged:
+        msg = "expected at least one JUDGED line"
+        raise ContractError(msg)
+    if not 1 <= len(insights) <= MAX_INSIGHTS:
+        msg = f"expected 1 to {MAX_INSIGHTS} INSIGHT lines, got {len(insights)}"
+        raise ContractError(msg)
+    return JudgeResult(judged=judged, insights=insights)
+
+
+# --------------------------------------------------------------------------- #
+# Profile, sibling scripts, and run-directory inputs
+# --------------------------------------------------------------------------- #
+
+
+def _load_sibling(script_name: str, root: Path = ROOT) -> ModuleType:
+    """Dynamically load a sibling stdlib script under ``scripts/``."""
+    path = root / "scripts" / script_name
+    spec = importlib.util.spec_from_file_location(
+        script_name.removesuffix(".py").replace("-", "_"), path
+    )
+    if spec is None or spec.loader is None:
+        msg = f"cannot load sibling script: {path}"
+        raise RuntimeError(msg)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def load_profile(path: Path) -> dict[str, RoleSpec]:
+    """Load the review roles (auditors and judge) from a model profile.
+
+    The profile must pass ``validate_profile`` from
+    ``scripts/validate-workspace.py``. A role's model comes from ``pins`` when
+    it holds a harness and model for that role, else from ``fallback``.
+
+    Args:
+        path: Profile Markdown file with one fenced ``json`` block.
+
+    Returns:
+        Mapping of ``auditor_a``, ``auditor_b``, and ``judge`` to their specs.
+
+    Raises:
+        ValueError: If the profile is missing, invalid, or names an unknown
+            harness.
+
+    Time complexity:
+        O(B), where B is the profile size.
+
+    Space complexity:
+        O(B).
+    """
+    validator = _load_sibling("validate-workspace.py")
+    try:
+        data = validator.extract_profile_json(path.read_text(encoding="utf-8"))
+    except OSError as error:
+        msg = f"cannot read profile {path}: {error}"
+        raise ValueError(msg) from error
+    errors, _warnings = validator.validate_profile(data, date.today())
+    if errors:
+        msg = f"invalid profile {path}: " + "; ".join(errors)
+        raise ValueError(msg)
+    roles: dict[str, RoleSpec] = {}
+    for role, profile_role in PROFILE_ROLE_FOR.items():
+        pinned = data["pins"].get(profile_role)
+        entry = pinned if isinstance(pinned, dict) else data["fallback"][profile_role]
+        harness = str(entry["harness"])
+        command = data["harnesses"].get(harness, {}).get("command")
+        if not isinstance(command, str):
+            msg = f"profile role {profile_role} uses unknown harness {harness!r}"
+            raise ValueError(msg)
+        roles[role] = RoleSpec(role, harness, str(entry["model"]), command)
+    return roles
+
+
+def read_jsonl(path: Path) -> list[Record]:
+    """Read a JSON Lines file of objects; a missing file gives an empty list.
+
+    Args:
+        path: File to read.
+
+    Returns:
+        One dict per non-blank line.
+
+    Raises:
+        ValueError: If a line is not a JSON object.
+
+    Time complexity:
+        O(B), where B is the file size.
+
+    Space complexity:
+        O(B).
+    """
+    if not path.is_file():
+        return []
+    rows: list[Record] = []
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as error:
+            msg = f"{path}:{number}: invalid JSON: {error}"
+            raise ValueError(msg) from error
+        if not isinstance(row, dict):
+            msg = f"{path}:{number}: expected a JSON object"
+            raise ValueError(msg)
+        rows.append(row)
+    return rows
+
+
+def _pair_problem(pair_id: str, records: dict[str, Record], run_dir: Path) -> str:
+    """Return why a pair cannot be reviewed, or an empty string."""
+    if not SAFE_PAIR_RE.match(pair_id) or ".." in pair_id:
+        return "unsafe pair_id"
+    missing = [arm for arm in ARMS if arm not in records]
+    if missing:
+        return f"no record for arm(s) {', '.join(missing)}"
+    task_id = str(records[ARMS[0]].get("task_id"))
+    for arm in ARMS:
+        if not (run_dir / "workspaces" / task_id / pair_id / arm).is_dir():
+            return f"no kept workspace for arm {arm}"
+    return ""
+
+
+def find_pairs(run_dir: Path) -> tuple[list[Pair], list[str]]:
+    """Group ``records.jsonl`` into reviewable pairs.
+
+    A pair needs a record and a kept workspace
+    (``workspaces/<task_id>/<pair_id>/<arm>/``) for both ``baseline`` and
+    ``treatment``. When an arm has several records, the last one wins.
+
+    Args:
+        run_dir: Run directory holding ``records.jsonl`` and ``workspaces/``.
+
+    Returns:
+        ``(pairs, skipped)``: reviewable pairs sorted by ``pair_id``, and one
+        note per pair that cannot be reviewed, with the reason.
+
+    Raises:
+        ValueError: If ``records.jsonl`` holds a malformed line.
+
+    Time complexity:
+        O(R log R) for R records.
+
+    Space complexity:
+        O(R).
+    """
+    grouped: dict[str, dict[str, Record]] = {}
+    for record in read_jsonl(run_dir / "records.jsonl"):
+        pair_id = record.get("pair_id")
+        arm = record.get("arm")
+        if isinstance(pair_id, str) and arm in ARMS:
+            grouped.setdefault(pair_id, {})[str(arm)] = record
+    pairs: list[Pair] = []
+    skipped: list[str] = []
+    for pair_id in sorted(grouped):
+        records = grouped[pair_id]
+        problem = _pair_problem(pair_id, records, run_dir)
+        if problem:
+            skipped.append(f"{pair_id}: {problem}")
+            continue
+        task_id = str(records[ARMS[0]]["task_id"])
+        seed = records[ARMS[0]].get("seed")
+        pairs.append(
+            Pair(
+                task_id=task_id,
+                pair_id=pair_id,
+                seed=seed if isinstance(seed, int) else None,
+                records=records,
+                workspaces={
+                    arm: run_dir / "workspaces" / task_id / pair_id / arm
+                    for arm in ARMS
+                },
+            )
+        )
+    return pairs, skipped
+
+
+# --------------------------------------------------------------------------- #
+# Prompt rendering
+# --------------------------------------------------------------------------- #
+
+
+def redact_arms(text: str) -> str:
+    """Replace arm names and the protocol name so they cannot reach a reviewer."""
+    return ARM_WORD_RE.sub(REDACTED, text)
+
+
+def _format_stats(name: str, stats: object) -> str:
+    """Format a ``{"median","min","max"}`` block as one phrase."""
+    if not isinstance(stats, dict):
+        return ""
+    return (
+        f"{name} median {stats.get('median')} "
+        f"(min {stats.get('min')}, max {stats.get('max')})"
+    )
+
+
+def _format_measurement(row: Record) -> str:
+    """Format one measurement record as a Markdown bullet."""
+    head = f"  - `{row.get('name')}`: {row.get('status')}"
+    if row.get("status") != "OK":
+        return f"{head}: {row.get('error')}"
+    parts = [f"{row.get('repeats')} repeats"]
+    for metric in ("wall_s", "cpu_s", "max_rss_kib", "gpu_mem_mib"):
+        phrase = _format_stats(metric, row.get(metric))
+        if phrase:
+            parts.append(phrase)
+    kpis = row.get("kpis")
+    if isinstance(kpis, dict):
+        for kpi_name, kpi in sorted(kpis.items()):
+            if isinstance(kpi, dict):
+                parts.append(
+                    f"KPI {kpi_name} median {kpi.get('median')} {kpi.get('unit')}"
+                )
+    if row.get("error"):
+        parts.append(f"note: {row.get('error')}")
+    return f"{head}; " + "; ".join(parts)
+
+
+def _format_gates(record: Record) -> list[str]:
+    """Format a record's gate results; failed gates keep clipped evidence."""
+    gates = record.get("gates")
+    if not isinstance(gates, dict):
+        return ["- Gates: not recorded"]
+    lines = ["- Gates:"]
+    for gate_name in sorted(gates):
+        gate = gates[gate_name]
+        if not isinstance(gate, dict):
+            continue
+        status = gate.get("status")
+        lines.append(f"  - `{gate_name}`: {status} (exit {gate.get('exit_code')})")
+        evidence = str(gate.get("evidence") or "").strip()
+        if status in ("FAIL", "BLOCKED") and evidence:
+            clipped = evidence[-MAX_GATE_EVIDENCE_CHARS:]
+            lines.extend(f"    > {part}" for part in clipped.splitlines())
+    return lines
+
+
+def render_side(side: str, record: Record, measurements: list[Record]) -> str:
+    """Render one version's gate results, edge-case count, and measurements.
+
+    Args:
+        side: ``A`` or ``B``.
+        record: The arm's trial record.
+        measurements: Measurement records for that arm of the pair.
+
+    Returns:
+        A Markdown section headed ``### Version <side>``.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(G + M) for G gates and M measurements.
+
+    Space complexity:
+        O(G + M).
+    """
+    lines = [
+        f"### Version {side}",
+        "",
+        f"- Overall grade: {record.get('overall_status')} "
+        f"({record.get('passed_gates')}/{record.get('applicable_gates')} "
+        "applicable gates passed)",
+    ]
+    edge = record.get("edge_cases")
+    if isinstance(edge, dict):
+        lines.append(
+            f"- Hidden edge-case tests passed: {edge.get('passed')}/{edge.get('total')}"
+        )
+    else:
+        lines.append("- Hidden edge-case tests passed: not reported")
+    lines.extend(_format_gates(record))
+    if measurements:
+        lines.append("- Measurements:")
+        lines.extend(_format_measurement(row) for row in measurements)
+    else:
+        lines.append("- Measurements: none recorded")
+    return "\n".join(lines)
+
+
+def render_evidence(
+    pair: Pair, mapping: dict[str, object], measurements: list[Record]
+) -> str:
+    """Render both sides' results in ``A``, ``B`` order through the mapping.
+
+    Args:
+        pair: The pair under review.
+        mapping: Sealed mapping with ``A`` and ``B`` set to arm names.
+        measurements: All measurement records of the run.
+
+    Returns:
+        Markdown with one section per side, arm names redacted.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(M + G) for M measurement records and G gates.
+
+    Space complexity:
+        O(M + G).
+    """
+    sections = []
+    for side in SIDES:
+        arm = str(mapping[side])
+        rows = [
+            row
+            for row in measurements
+            if row.get("pair_id") == pair.pair_id and row.get("arm") == arm
+        ]
+        sections.append(render_side(side, pair.records[arm], rows))
+    return redact_arms("\n\n".join(sections))
+
+
+def render_prompt(template: str, values: dict[str, str]) -> str:
+    """Fill ``{{name}}`` placeholders in a template, then redact arm names.
+
+    Args:
+        template: Prompt template text.
+        values: Placeholder name to replacement text.
+
+    Returns:
+        The rendered prompt with every arm name replaced.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(T * V), for template size T and V values.
+
+    Space complexity:
+        O(T + sum of value sizes).
+    """
+    rendered = template
+    for name, value in values.items():
+        rendered = rendered.replace("{{" + name + "}}", value.strip())
+    return redact_arms(rendered)
+
+
+# --------------------------------------------------------------------------- #
+# Running a harness command and reading its usage
+# --------------------------------------------------------------------------- #
+
+
+def _int(value: object) -> int:
+    """Return ``value`` as an int when it is a plain int, else 0."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _as_float(value: object) -> float | None:
+    """Return a finite int or float (not a bool) as a float, else None."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value) if math.isfinite(value) else None
+
+
+def _usage_dicts(node: object) -> Iterator[dict[str, object]]:
+    """Yield every dict under ``node`` that holds input and output token counts."""
+    if isinstance(node, dict):
+        if isinstance(node.get("input_tokens"), int) and isinstance(
+            node.get("output_tokens"), int
+        ):
+            yield node
+        for value in node.values():
+            yield from _usage_dicts(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _usage_dicts(value)
+
+
+def find_token_usage(stdout: str) -> dict[str, int] | None:
+    """Find token totals in a JSON Lines event stream (Codex ``--json``).
+
+    The last event object holding ``input_tokens`` and ``output_tokens`` wins.
+    Reasoning tokens are added to output tokens when ``total_tokens`` shows
+    they were counted separately, or when no total is given (so a budget
+    estimate errs high, not low). Cached input is billed as plain input, for
+    the same reason.
+
+    Args:
+        stdout: The CLI's standard output.
+
+    Returns:
+        ``{"input": int, "output": int}``, or None when no usage was found.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(B), where B is the output size.
+
+    Space complexity:
+        O(E) for the largest event E.
+    """
+    usage: dict[str, object] | None = None
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        for found in _usage_dicts(event):
+            usage = found
+    if usage is None:
+        return None
+    input_tokens = _int(usage.get("input_tokens"))
+    output_tokens = _int(usage.get("output_tokens"))
+    reasoning = _int(usage.get("reasoning_output_tokens"))
+    total = usage.get("total_tokens")
+    if not isinstance(total, int) or total >= input_tokens + output_tokens + reasoning:
+        output_tokens += reasoning
+    return {"input": input_tokens, "output": output_tokens}
+
+
+def _claude_json(stdout: str) -> dict[str, object] | None:
+    """Return Claude Code's ``--output-format json`` object, or None.
+
+    The object is recognised by ``type == "result"`` or by a
+    ``total_cost_usd`` key, never by ``result``: error results (for example
+    subtype ``error_max_turns``) carry cost and usage but no ``result``, and
+    their cost must still reach the spend ledger.
+    """
+    try:
+        data = json.loads(stdout.strip())
+    except json.JSONDecodeError:
+        return None
+    if isinstance(data, dict) and (
+        data.get("type") == "result" or "total_cost_usd" in data
+    ):
+        return data
+    return None
+
+
+def parse_call_usage(
+    stdout: str, rates: tuple[float, float] | None
+) -> tuple[str | None, CallUsage]:
+    """Read answer text and usage from a reviewer CLI's standard output.
+
+    Claude Code JSON gives the answer in ``result`` (empty for an error
+    result) and the real cost in ``total_cost_usd``. Otherwise the output is
+    read as a Codex event stream: tokens come from its usage object and the
+    cost is estimated from ``rates`` (USD per million input and output
+    tokens), or unknown without them.
+
+    Args:
+        stdout: The CLI's standard output.
+        rates: ``(usd_per_mtok_in, usd_per_mtok_out)`` or None.
+
+    Returns:
+        ``(answer_text_or_None, usage)``; the text is None when the answer is
+        not in standard output (Codex writes it to ``{output_file}``).
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(B), where B is the output size.
+
+    Space complexity:
+        O(B).
+    """
+    claude = _claude_json(stdout)
+    if claude is not None:
+        cost = claude.get("total_cost_usd")
+        raw_usage = claude.get("usage")
+        tokens = None
+        if isinstance(raw_usage, dict):
+            tokens = {
+                "input": _int(raw_usage.get("input_tokens"))
+                + _int(raw_usage.get("cache_creation_input_tokens"))
+                + _int(raw_usage.get("cache_read_input_tokens")),
+                "output": _int(raw_usage.get("output_tokens")),
+            }
+        known = _as_float(cost)
+        return str(claude.get("result") or ""), CallUsage(known, tokens, known is None)
+    tokens = find_token_usage(stdout)
+    if tokens is not None and rates is not None:
+        cost_usd = (tokens["input"] * rates[0] + tokens["output"] * rates[1]) / 1e6
+        return None, CallUsage(cost_usd, tokens, estimated=True)
+    return None, CallUsage(None, tokens, estimated=True)
+
+
+def render_command(spec: RoleSpec, **paths: Path) -> str:
+    """Fill a profile command's placeholders with shell-quoted values.
+
+    Args:
+        spec: Role spec whose command template is filled.
+        **paths: ``workdir``, ``prompt_file``, and ``output_file`` paths.
+
+    Returns:
+        A shell command string.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(C), where C is the command length.
+
+    Space complexity:
+        O(C).
+    """
+    command = spec.command.replace("{model}", shlex.quote(spec.model))
+    for name, value in paths.items():
+        command = command.replace("{" + name + "}", shlex.quote(str(value)))
+    return command
+
+
+def run_harness(
+    spec: RoleSpec,
+    *,
+    workdir: Path,
+    prompt_file: Path,
+    output_file: Path,
+    timeout_seconds: int,
+    rates: tuple[float, float] | None,
+) -> CallResult:
+    """Run one reviewer command and collect its answer and usage.
+
+    The command runs through the shell (profile commands use ``<``
+    redirection) with ``workdir`` as its working directory. Standard output
+    and error are kept next to ``output_file`` as ``.stdout`` and ``.stderr``.
+
+    Args:
+        spec: Role spec with command and model.
+        workdir: Private copy of the blinded pair.
+        prompt_file: Rendered prompt, fed on standard input by the command.
+        output_file: Where the answer text is written (Codex writes it itself).
+        timeout_seconds: Wall-clock limit; the process group is killed after.
+        rates: Per-Mtok prices for token-only CLIs, or None.
+
+    Returns:
+        The call's answer, usage, and error (None on exit code 0).
+
+    Raises:
+        OSError: If the shell cannot be started.
+
+    Time complexity:
+        O(T + B) for run time T and output size B.
+
+    Space complexity:
+        O(B).
+    """
+    command = render_command(
+        spec, workdir=workdir, prompt_file=prompt_file, output_file=output_file
+    )
+    output_file.unlink(missing_ok=True)
+    proc = subprocess.Popen(  # noqa: S602 - profile commands need shell redirection
+        command,
+        shell=True,
+        cwd=workdir,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_seconds)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        stdout, stderr = proc.communicate()
+        error: str | None = f"timed out after {timeout_seconds}s"
+    else:
+        error = None if proc.returncode == 0 else f"exit {proc.returncode}"
+    output_file.with_suffix(".stdout").write_text(stdout, encoding="utf-8")
+    output_file.with_suffix(".stderr").write_text(stderr, encoding="utf-8")
+    text, usage = parse_call_usage(stdout, rates)
+    if error is not None and error.startswith("timed out"):
+        # A killed call leaves no final usage; any partial count would
+        # understate the spend, so its cost is unknown (charged the ceiling).
+        usage = CallUsage(None, None, estimated=True)
+    if text is None:
+        text = (
+            output_file.read_text(encoding="utf-8", errors="replace")
+            if output_file.is_file()
+            else stdout
+        )
+    output_file.write_text(text, encoding="utf-8")
+    return CallResult(text=text, usage=usage, error=error)
+
+
+# --------------------------------------------------------------------------- #
+# Budget and records
+# --------------------------------------------------------------------------- #
+
+
+class Budget:
+    """Thread-safe spend ledger that refuses calls once the cap is reached.
+
+    Every ledger line counts toward the cap, estimated charges included.
+    """
+
+    def __init__(
+        self,
+        ledger: Path,
+        limit_usd: float,
+        unknown_call_usd: float = DEFAULT_UNKNOWN_CALL_USD,
+    ) -> None:
+        """Load the ledger total so far.
+
+        Raises:
+            ValueError: If the ledger holds a malformed line or cost.
+        """
+        self._ledger = ledger
+        self._limit = limit_usd
+        self._unknown_call_usd = unknown_call_usd
+        self._lock = Lock()
+        self._spent = 0.0
+        for row in read_jsonl(ledger):
+            cost = _as_float(row.get("cost_usd"))
+            if cost is None:
+                msg = f"{ledger}: cost_usd must be a number: {row}"
+                raise ValueError(msg)
+            self._spent += cost
+
+    @property
+    def spent(self) -> float:
+        """Return the ledger total in USD."""
+        with self._lock:
+            return self._spent
+
+    def authorize(self) -> None:
+        """Raise ``BudgetReachedError`` if the next call must not be made."""
+        with self._lock:
+            if self._spent >= self._limit - BUDGET_EPSILON:
+                msg = (
+                    f"budget reached: spent ${self._spent:.4f} of "
+                    f"${self._limit:.2f}; no further model call is made"
+                )
+                raise BudgetReachedError(msg)
+
+    def charge(self, role: str, model_id: str, usage: CallUsage) -> None:
+        """Append one call to the ledger.
+
+        A call whose cost cannot be determined (timeout, unparsed output,
+        missing usage) is charged the unknown-call ceiling, marked estimated,
+        so the cap is never reached on an undercount.
+        """
+        stage = JUDGE_ROLE if role == JUDGE_ROLE else "review"
+        cost = usage.cost_usd
+        if cost is None:
+            cost = self._unknown_call_usd
+            print(
+                f"WARNING: cost unknown for a {role} call; charged the "
+                f"unknown-call ceiling ${cost:.2f} (estimated).",
+                file=sys.stderr,
+            )
+        entry = {
+            "stage": stage,
+            "role": role,
+            "model_id": model_id,
+            "cost_usd": cost,
+            "estimated": usage.estimated or usage.cost_usd is None,
+        }
+        with self._lock:
+            self._ledger.parent.mkdir(parents=True, exist_ok=True)
+            with self._ledger.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(entry) + "\n")
+            self._spent += cost
+
+
+def _sum_usage(usages: list[CallUsage]) -> tuple[float | None, dict[str, int] | None]:
+    """Sum cost and tokens over attempts; unknown if any attempt is unknown."""
+    if not usages:
+        return None, None
+    costs = [u.cost_usd for u in usages]
+    cost = None if any(c is None for c in costs) else sum(c or 0.0 for c in costs)
+    token_list = [u.tokens for u in usages]
+    tokens = None
+    if all(t is not None for t in token_list):
+        tokens = {
+            "input": sum(t["input"] for t in token_list if t is not None),
+            "output": sum(t["output"] for t in token_list if t is not None),
+        }
+    return cost, tokens
+
+
+@dataclass
+class ReviewOutcome:
+    """Status and parsed answer of a role after all its attempts."""
+
+    status: str = "ERROR"
+    attempts: int = 0
+    parsed: AuditorResult | JudgeResult | None = None
+    usages: list[CallUsage] = field(default_factory=list)
+    raw_path: str = ""
+
+
+def build_record(pair: Pair, spec: RoleSpec, outcome: ReviewOutcome) -> Record:
+    """Build one ``reviews.jsonl`` record.
+
+    Args:
+        pair: The reviewed pair.
+        spec: The role that reviewed it.
+        outcome: Status, attempts, parsed answer, and usage.
+
+    Returns:
+        A review record in the Shared Interfaces format.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(F) for F findings.
+
+    Space complexity:
+        O(F).
+    """
+    parsed = outcome.parsed
+    cost, tokens = _sum_usage(outcome.usages)
+    auditor = parsed if isinstance(parsed, AuditorResult) else None
+    judge = parsed if isinstance(parsed, JudgeResult) else None
+    return {
+        "pair_id": pair.pair_id,
+        "task_id": pair.task_id,
+        "seed": pair.seed,
+        "model_id": spec.model,
+        "role": spec.role,
+        "status": outcome.status,
+        "attempts": outcome.attempts,
+        "scores": auditor.scores if auditor else None,
+        "findings": auditor.findings if auditor else [],
+        "guess": auditor.guess if auditor else None,
+        "judged": judge.judged if judge else [],
+        "insights": judge.insights if judge else [],
+        "cost_usd": cost,
+        "tokens": tokens,
+        "raw_path": outcome.raw_path,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Review pipeline
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class ReviewContext:
+    """Everything a review of one pair needs."""
+
+    run_dir: Path
+    tasks_dir: Path
+    roles: dict[str, RoleSpec]
+    blind_fn: BlindFn
+    templates: dict[str, str]
+    measurements: list[Record]
+    existing: dict[tuple[str, str], Record]
+    budget: Budget | None = None
+    rates: tuple[float, float] | None = None
+    timeout_seconds: int = 1800
+    lock: Lock = field(default_factory=Lock)
+
+    def pair_dir(self, pair: Pair) -> Path:
+        """Return (and create) ``reviews/<pair_id>/`` for raw outputs."""
+        path = self.run_dir / "reviews" / pair.pair_id
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def save(self, record: Record) -> None:
+        """Append one record to ``reviews.jsonl``."""
+        with (
+            self.lock,
+            (self.run_dir / "reviews.jsonl").open("a", encoding="utf-8") as handle,
+        ):
+            handle.write(json.dumps(record) + "\n")
+
+
+def ensure_blinded(ctx: ReviewContext, pair: Pair) -> tuple[Path, dict[str, object]]:
+    """Blind a pair into ``blind/<pair_id>/`` unless that was already done.
+
+    Args:
+        ctx: Review context with the ``blind_pair`` function.
+        pair: Pair to blind.
+
+    Returns:
+        ``(blind_dir, sealed_mapping)``.
+
+    Raises:
+        RuntimeError: If blinding did not leave ``A/``, ``B/``, and a valid
+            ``sealed-mapping.json``.
+
+    Time complexity:
+        O(S), where S is the size of both submissions.
+
+    Space complexity:
+        O(S) on disk.
+    """
+    blind_dir = ctx.run_dir / "blind" / pair.pair_id
+    sealed = blind_dir / "sealed-mapping.json"
+    if not sealed.is_file():
+        blind_dir.parent.mkdir(parents=True, exist_ok=True)
+        ctx.blind_fn(
+            pair.workspaces["baseline"],
+            pair.workspaces["treatment"],
+            pair_id=pair.pair_id,
+            seed=pair.seed if pair.seed is not None else 0,
+            out_dir=blind_dir,
+        )
+    try:
+        mapping = json.loads(sealed.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        msg = f"{pair.pair_id}: blinding left no readable sealed mapping: {error}"
+        raise RuntimeError(msg) from error
+    if not isinstance(mapping, dict) or sorted(
+        str(mapping.get(side)) for side in SIDES
+    ) != list(ARMS):
+        msg = f"{pair.pair_id}: sealed mapping must map A and B to both arms"
+        raise RuntimeError(msg)
+    if not all((blind_dir / side).is_dir() for side in SIDES):
+        msg = f"{pair.pair_id}: blinding did not create A/ and B/"
+        raise RuntimeError(msg)
+    return blind_dir, mapping
+
+
+@contextlib.contextmanager
+def review_copy(blind_dir: Path) -> Iterator[Path]:
+    """Yield a private temp copy of a blinded pair's ``A/`` and ``B/``.
+
+    The copy lives in the system temp directory, outside any repository, so a
+    reviewer CLI cannot pick up project instructions (``AGENTS.md``,
+    ``CLAUDE.md``) from parent folders, and cannot see the sealed mapping.
+    """
+    with tempfile.TemporaryDirectory(prefix="blind-review-") as tmp:
+        workdir = Path(tmp)
+        for side in SIDES:
+            shutil.copytree(blind_dir / side, workdir / side, symlinks=True)
+        yield workdir
+
+
+def _check_answer(
+    call: CallResult, role: str, output_file: Path
+) -> tuple[str, AuditorResult | JudgeResult | None]:
+    """Classify one call as ``OK``, ``INVALID``, or ``ERROR``."""
+    error_file = output_file.with_suffix(".error.txt")
+    if call.error is not None:
+        error_file.write_text(call.error + "\n", encoding="utf-8")
+        return "ERROR", None
+    try:
+        if role == JUDGE_ROLE:
+            return "OK", parse_judge_output(call.text)
+        return "OK", parse_auditor_output(call.text)
+    except ContractError as error:
+        error_file.write_text(f"{error}\n", encoding="utf-8")
+        return "INVALID", None
+
+
+def run_review(
+    ctx: ReviewContext, pair: Pair, role: str, prompt: str, blind_dir: Path
+) -> Record:
+    """Run one role on one pair, retrying a broken answer once.
+
+    Args:
+        ctx: Review context.
+        pair: Pair under review.
+        role: ``auditor_a``, ``auditor_b``, or ``judge``.
+        prompt: Rendered prompt.
+        blind_dir: Blinded pair folder to copy for this review.
+
+    Returns:
+        The review record (status ``OK``, ``INVALID``, or ``ERROR``).
+
+    Raises:
+        BudgetReachedError: Before any attempt once the cap is reached; the
+            unfinished review is then not recorded.
+
+    Time complexity:
+        O(MAX_ATTEMPTS * call time).
+
+    Space complexity:
+        O(answer size).
+    """
+    spec = ctx.roles[role]
+    pair_dir = ctx.pair_dir(pair)
+    prompt_file = pair_dir / f"{role}-prompt.md"
+    prompt_file.write_text(prompt, encoding="utf-8")
+    outcome = ReviewOutcome()
+    budget = ctx.budget
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        if budget is not None:
+            budget.authorize()
+        output_file = pair_dir / f"{role}-attempt-{attempt}.txt"
+        with review_copy(blind_dir) as workdir:
+            call = run_harness(
+                spec,
+                workdir=workdir,
+                prompt_file=prompt_file,
+                output_file=output_file,
+                timeout_seconds=ctx.timeout_seconds,
+                rates=ctx.rates,
+            )
+        if budget is not None:
+            budget.charge(role, spec.model, call.usage)
+        outcome.usages.append(call.usage)
+        outcome.attempts = attempt
+        outcome.raw_path = output_file.relative_to(ctx.run_dir).as_posix()
+        outcome.status, outcome.parsed = _check_answer(call, role, output_file)
+        if outcome.status == "OK":
+            break
+    return build_record(pair, spec, outcome)
+
+
+def _run_auditors(
+    ctx: ReviewContext, pair: Pair, prompt: str, blind_dir: Path
+) -> dict[str, Record]:
+    """Run both auditors in parallel; reuse records from an earlier run.
+
+    Finished reviews are saved even when the other auditor fails or hits the
+    budget cap; the error is raised after saving, a ``BudgetReachedError``
+    first so the run stops with the budget exit code.
+    """
+    results: dict[str, Record] = {}
+    futures: dict[str, Future[Record]] = {}
+    with ThreadPoolExecutor(max_workers=len(AUDITOR_ROLES)) as pool:
+        for role in AUDITOR_ROLES:
+            earlier = ctx.existing.get((pair.pair_id, role))
+            if earlier is not None:
+                results[role] = earlier
+            else:
+                futures[role] = pool.submit(
+                    run_review, ctx, pair, role, prompt, blind_dir
+                )
+    errors: list[RuntimeError | OSError] = []
+    for role, future in futures.items():
+        try:
+            record = future.result()
+        except (RuntimeError, OSError) as error:
+            errors.append(error)
+            continue
+        ctx.save(record)
+        results[role] = record
+    if errors:
+        errors.sort(key=lambda error: not isinstance(error, BudgetReachedError))
+        raise errors[0]
+    return {role: results[role] for role in AUDITOR_ROLES}
+
+
+def strip_guess_lines(text: str) -> str:
+    """Remove the ``GUESS`` contract lines from an auditor answer.
+
+    Only lines that ``parse_auditor_output`` treats as GUESS lines are
+    removed (see ``is_guess_contract_line``); a FINDING or prose line that
+    mentions the word stays. The stored auditor record keeps its guess; only
+    the judge's copy of the answer loses it.
+
+    Args:
+        text: Auditor answer.
+
+    Returns:
+        The answer without its guess lines.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(L), where L is the answer length.
+
+    Space complexity:
+        O(L).
+    """
+    kept = [line for line in text.splitlines() if not is_guess_contract_line(line)]
+    return "\n".join(kept)
+
+
+def _auditor_text(ctx: ReviewContext, record: Record) -> str:
+    """Return an auditor's answer for the judge prompt, or a note if invalid."""
+    if record.get("status") != "OK":
+        return (
+            f"(No valid review: this auditor's answer was {record.get('status')} "
+            f"after {record.get('attempts')} attempt(s). Ignore it.)"
+        )
+    raw = (ctx.run_dir / str(record["raw_path"])).read_text(encoding="utf-8")
+    return strip_guess_lines(raw)
+
+
+def _run_judge(
+    ctx: ReviewContext,
+    pair: Pair,
+    values: dict[str, str],
+    auditors: dict[str, Record],
+    blind_dir: Path,
+) -> Record:
+    """Run the judge on both auditor reviews; skip it when neither is valid."""
+    if not any(record.get("status") == "OK" for record in auditors.values()):
+        note = ctx.pair_dir(pair) / f"{JUDGE_ROLE}-skipped.txt"
+        note.write_text(
+            "Judge not run: no auditor gave a valid review.\n", encoding="utf-8"
+        )
+        outcome = ReviewOutcome(raw_path=note.relative_to(ctx.run_dir).as_posix())
+        record = build_record(pair, ctx.roles[JUDGE_ROLE], outcome)
+    else:
+        judge_values = dict(values)
+        for role in AUDITOR_ROLES:
+            judge_values[f"{role}_output"] = _auditor_text(ctx, auditors[role])
+        prompt = render_prompt(ctx.templates[JUDGE_ROLE], judge_values)
+        record = run_review(ctx, pair, JUDGE_ROLE, prompt, blind_dir)
+    ctx.save(record)
+    return record
+
+
+def _prompt_values(
+    ctx: ReviewContext, pair: Pair, mapping: dict[str, object]
+) -> dict[str, str]:
+    """Return the shared placeholder values: task prompt and evidence."""
+    task_prompt = (ctx.tasks_dir / pair.task_id / "prompt.md").read_text(
+        encoding="utf-8"
+    )
+    return {
+        "task_prompt": task_prompt,
+        "evidence": render_evidence(pair, mapping, ctx.measurements),
+    }
+
+
+def find_leaks(blind_dir: Path, mapping: dict[str, object]) -> dict[str, list[str]]:
+    """Return the arm-revealing leaks of a blinded pair, per side.
+
+    Combines the protocol markers that ``blind_pair`` reported in the sealed
+    mapping's ``leaks`` with any instruction file (``CLAUDE.md``,
+    ``SKILL.md``, any case, any depth) left in ``A/`` or ``B/``. A mapping
+    without a ``leaks`` object counts as a leak on both sides, because the
+    pair was never scanned.
+
+    Args:
+        blind_dir: Folder holding ``A/`` and ``B/``.
+        mapping: Sealed mapping written by ``blind_pair``.
+
+    Returns:
+        ``{"A": [...], "B": [...]}``; both lists empty when the pair is clean.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(F + K) for F files in both sides and K reported leaks.
+
+    Space complexity:
+        O(K + I) for I instruction files found.
+    """
+    reported = mapping.get("leaks")
+    leaks: dict[str, list[str]] = {side: [] for side in SIDES}
+    for side in SIDES:
+        items = reported.get(side) if isinstance(reported, dict) else None
+        if not isinstance(reported, dict):
+            leaks[side].append("blind_pair reported no leak scan")
+        elif isinstance(items, list):
+            leaks[side].extend(str(item) for item in items)
+        elif items:
+            leaks[side].append(str(items))
+        root = blind_dir / side
+        leaks[side].extend(
+            f"instruction file: {path.relative_to(root).as_posix()}"
+            for path in sorted(root.rglob("*"))
+            if path.name.lower() in INSTRUCTION_FILE_NAMES
+        )
+    return leaks
+
+
+def _leak_record(ctx: ReviewContext, pair: Pair, leaks: dict[str, list[str]]) -> Record:
+    """Save and return the ``LEAK`` record that excludes a pair from review."""
+    note = ctx.pair_dir(pair) / "leak.txt"
+    note.write_text(
+        "Pair not reviewed: the blinded copies reveal their arm.\n"
+        + json.dumps(leaks, indent=2)
+        + "\n",
+        encoding="utf-8",
+    )
+    outcome = ReviewOutcome(
+        status="LEAK", raw_path=note.relative_to(ctx.run_dir).as_posix()
+    )
+    # One pair-level record under the judge role: a rerun then skips the pair.
+    record = build_record(pair, ctx.roles[JUDGE_ROLE], outcome)
+    record["leaks"] = leaks
+    ctx.save(record)
+    return record
+
+
+def review_pair(ctx: ReviewContext, pair: Pair) -> list[Record]:
+    """Blind, audit, and judge one pair; return its review records.
+
+    A pair whose blinded copies leak their arm (see ``find_leaks``) is never
+    sent to a reviewer; it gets one ``LEAK`` record with the leak lists.
+
+    Args:
+        ctx: Review context.
+        pair: Pair to review.
+
+    Returns:
+        The pair's auditor and judge records (reused ones included).
+
+    Raises:
+        BudgetReachedError: When the cap stops the next model call; finished
+            records are already saved.
+        RuntimeError: If blinding fails.
+
+    Time complexity:
+        O(S + 3 * MAX_ATTEMPTS * call time), for submission size S.
+
+    Space complexity:
+        O(S) on disk.
+    """
+    earlier_judge = ctx.existing.get((pair.pair_id, JUDGE_ROLE))
+    if earlier_judge is not None:
+        return [
+            ctx.existing[(pair.pair_id, role)]
+            for role in (*AUDITOR_ROLES, JUDGE_ROLE)
+            if (pair.pair_id, role) in ctx.existing
+        ]
+    blind_dir, mapping = ensure_blinded(ctx, pair)
+    leaks = find_leaks(blind_dir, mapping)
+    if any(leaks.values()):
+        return [_leak_record(ctx, pair, leaks)]
+    values = _prompt_values(ctx, pair, mapping)
+    auditor_prompt = render_prompt(ctx.templates["auditor"], values)
+    auditors = _run_auditors(ctx, pair, auditor_prompt, blind_dir)
+    judge = _run_judge(ctx, pair, values, auditors, blind_dir)
+    return [*auditors.values(), judge]
+
+
+def dry_run_pair(ctx: ReviewContext, pair: Pair) -> None:
+    """Blind a pair, write its rendered prompts, and print the commands.
+
+    No model is called and nothing is added to ``reviews.jsonl`` or
+    ``spend.jsonl``. The judge prompt holds placeholder auditor text.
+
+    Args:
+        ctx: Review context.
+        pair: Pair to prepare.
+
+    Returns:
+        None.
+
+    Raises:
+        RuntimeError: If blinding fails.
+
+    Time complexity:
+        O(S) for submission size S.
+
+    Space complexity:
+        O(S) on disk.
+    """
+    blind_dir, mapping = ensure_blinded(ctx, pair)
+    leaks = find_leaks(blind_dir, mapping)
+    if any(leaks.values()):
+        print(f"DRY-RUN {pair.pair_id}: LEAK, would not be reviewed: {leaks}")
+        return
+    values = _prompt_values(ctx, pair, mapping)
+    pair_dir = ctx.pair_dir(pair)
+    auditor_prompt = render_prompt(ctx.templates["auditor"], values)
+    for role in AUDITOR_ROLES:
+        (pair_dir / f"{role}-prompt.md").write_text(auditor_prompt, encoding="utf-8")
+        values[f"{role}_output"] = f"(dry run: the {role} answer goes here)"
+    judge_prompt = render_prompt(ctx.templates[JUDGE_ROLE], values)
+    (pair_dir / f"{JUDGE_ROLE}-prompt.md").write_text(judge_prompt, encoding="utf-8")
+    for role in (*AUDITOR_ROLES, JUDGE_ROLE):
+        command = render_command(
+            ctx.roles[role],
+            workdir=Path(f"<private copy of {blind_dir}>"),
+            prompt_file=pair_dir / f"{role}-prompt.md",
+            output_file=pair_dir / f"{role}-attempt-1.txt",
+        )
+        print(f"DRY-RUN {pair.pair_id} {role}: {command}")
+
+
+# --------------------------------------------------------------------------- #
+# Command line
+# --------------------------------------------------------------------------- #
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the ``review-pairs.py`` argument parser."""
+    parser = argparse.ArgumentParser(
+        description="Blind dual-auditor review and judge for benchmark pairs."
+    )
+    parser.add_argument("--run-dir", type=Path, required=True)
+    parser.add_argument("--profile", type=Path, default=DEFAULT_PROFILE)
+    parser.add_argument("--budget-usd", type=float, required=True)
+    parser.add_argument("--codex-usd-per-mtok-in", type=float, default=None)
+    parser.add_argument("--codex-usd-per-mtok-out", type=float, default=None)
+    parser.add_argument("--only-pair", default=None)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--tasks-dir", type=Path, default=DEFAULT_TASKS_DIR)
+    parser.add_argument("--timeout-seconds", type=int, default=1800)
+    parser.add_argument(
+        "--unknown-call-usd",
+        type=float,
+        default=DEFAULT_UNKNOWN_CALL_USD,
+        help="spend charged for a call whose cost cannot be determined",
+    )
+    return parser
+
+
+def uses_codex(spec: RoleSpec) -> bool:
+    """Return True when a role's command runs the Codex CLI (token-priced).
+
+    Any word of the command counts, so an ``env VAR=1`` prefix or a quoted or
+    absolute path cannot hide Codex from the price check.
+    """
+    return any(
+        Path(word).name == "codex" for word in COMMAND_WORD_RE.findall(spec.command)
+    )
+
+
+def _check_spend_inputs(args: argparse.Namespace, ctx: ReviewContext) -> None:
+    """Require Codex prices and a sane ceiling before any paid call."""
+    if not math.isfinite(args.unknown_call_usd) or args.unknown_call_usd < 0:
+        msg = "--unknown-call-usd must be a finite number >= 0"
+        raise ValueError(msg)
+    codex_roles = [role for role, spec in ctx.roles.items() if uses_codex(spec)]
+    if codex_roles and ctx.rates is None:
+        msg = (
+            f"role(s) {', '.join(codex_roles)} use the Codex CLI, which reports "
+            "tokens but no cost: pass --codex-usd-per-mtok-in and "
+            "--codex-usd-per-mtok-out"
+        )
+        raise ValueError(msg)
+
+
+def _rates(args: argparse.Namespace) -> tuple[float, float] | None:
+    """Return the per-Mtok price pair, or None when neither flag is given."""
+    rate_in, rate_out = args.codex_usd_per_mtok_in, args.codex_usd_per_mtok_out
+    if (rate_in is None) != (rate_out is None):
+        msg = "give both --codex-usd-per-mtok-in and --codex-usd-per-mtok-out"
+        raise ValueError(msg)
+    if rate_in is None or rate_out is None:
+        return None
+    return float(rate_in), float(rate_out)
+
+
+def _select_pairs(args: argparse.Namespace) -> list[Pair]:
+    """Find reviewable pairs, report skipped ones, apply ``--only-pair``."""
+    pairs, skipped = find_pairs(args.run_dir)
+    for note in skipped:
+        print(f"SKIP {note}", file=sys.stderr)
+    if args.only_pair is not None:
+        pairs = [pair for pair in pairs if pair.pair_id == args.only_pair]
+        if not pairs:
+            msg = f"no reviewable pair with pair_id {args.only_pair!r}"
+            raise ValueError(msg)
+    missing = [
+        pair.task_id
+        for pair in pairs
+        if not (args.tasks_dir / pair.task_id / "prompt.md").is_file()
+    ]
+    if missing:
+        msg = f"task prompt.md not found under {args.tasks_dir}: {sorted(set(missing))}"
+        raise ValueError(msg)
+    return pairs
+
+
+def _build_context(args: argparse.Namespace, blind_fn: BlindFn | None) -> ReviewContext:
+    """Load the profile, templates, measurements, and earlier reviews."""
+    existing = {
+        (str(row.get("pair_id")), str(row.get("role"))): row
+        for row in read_jsonl(args.run_dir / "reviews.jsonl")
+    }
+    return ReviewContext(
+        run_dir=args.run_dir,
+        tasks_dir=args.tasks_dir,
+        roles=load_profile(args.profile),
+        blind_fn=blind_fn or _load_sibling("blind-pair.py").blind_pair,
+        templates={
+            "auditor": (TEMPLATE_DIR / "auditor-prompt.md").read_text(encoding="utf-8"),
+            JUDGE_ROLE: (TEMPLATE_DIR / "judge-prompt.md").read_text(encoding="utf-8"),
+        },
+        measurements=read_jsonl(args.run_dir / "measurements.jsonl"),
+        existing=existing,
+        rates=_rates(args),
+        timeout_seconds=args.timeout_seconds,
+    )
+
+
+def _review_all(ctx: ReviewContext, pairs: list[Pair]) -> int:
+    """Review every pair and return the exit code."""
+    failed = False
+    for pair in pairs:
+        try:
+            records = review_pair(ctx, pair)
+        except BudgetReachedError as error:
+            print(f"STOP {error}", file=sys.stderr)
+            return 3
+        except (RuntimeError, OSError) as error:
+            print(f"ERROR {pair.pair_id}: {error}", file=sys.stderr)
+            failed = True
+            continue
+        bad = [r for r in records if r.get("status") != "OK"]
+        failed = failed or bool(bad)
+        print(
+            f"{pair.pair_id}: "
+            + ", ".join(f"{r.get('role')}={r.get('status')}" for r in records)
+        )
+    return 1 if failed else 0
+
+
+def main(argv: list[str] | None = None, *, blind_pair_fn: BlindFn | None = None) -> int:
+    """CLI entry point.
+
+    Args:
+        argv: Command-line arguments (defaults to ``sys.argv[1:]``).
+        blind_pair_fn: Replacement for ``blind_pair`` from
+            ``scripts/blind-pair.py``, for tests.
+
+    Returns:
+        Exit code: 0 done, 1 some reviews invalid or failed, 2 bad input,
+        3 budget reached.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(P * review time) for P pairs.
+
+    Space complexity:
+        O(P) records plus raw outputs on disk.
+    """
+    args = build_parser().parse_args(argv)
+    try:
+        ctx = _build_context(args, blind_pair_fn)
+        pairs = _select_pairs(args)
+        if not args.dry_run:
+            _check_spend_inputs(args, ctx)
+            ctx.budget = Budget(
+                args.run_dir / "spend.jsonl", args.budget_usd, args.unknown_call_usd
+            )
+    except (ValueError, OSError, RuntimeError) as error:
+        print(f"ERROR {error}", file=sys.stderr)
+        return 2
+    if args.dry_run:
+        for pair in pairs:
+            dry_run_pair(ctx, pair)
+        return 0
+    return _review_all(ctx, pairs)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
