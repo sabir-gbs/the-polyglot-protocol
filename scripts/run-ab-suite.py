@@ -106,16 +106,28 @@ class BudgetReachedError(RuntimeError):
 
 
 def _budget_dirs(
-    out_path: Path | None, budget_usd: float | None, budget_run_dirs: list[Path]
+    spend_mod: ModuleType,
+    out_path: Path | None,
+    budget_usd: float | None,
+    budget_run_dirs: list[Path],
 ) -> list[Path]:
     """Return the campaign's run dirs (the current one first), or ``[]``.
 
+    The current run dir may be new; every listed earlier run dir must exist,
+    so a mistyped path cannot silently drop its spend from the cap.
+
     Raises:
         ValueError: If a budget is set but ``out_path`` is not
-            ``<run-dir>/records.jsonl``, where the spend helper reads it.
+            ``<run-dir>/records.jsonl``, where the spend helper reads it; if
+            ``budget_run_dirs`` is given without a budget; or if a listed run
+            dir is missing or not a directory.
     """
     if budget_usd is None:
+        if budget_run_dirs:
+            msg = "error: --budget-run-dirs needs --budget-usd"
+            raise ValueError(msg)
         return []
+    spend_mod.require_run_dirs(budget_run_dirs)
     if out_path is None or out_path.name != "records.jsonl":
         msg = (
             "error: --budget-usd needs --out <run-dir>/records.jsonl so this "
@@ -234,6 +246,7 @@ def run_ab_suite(
             directory and ``budget_run_dirs``) plus ``unknown_trial_usd`` must
             not pass it. Needs ``out_path`` named ``records.jsonl``.
         budget_run_dirs: Earlier run dirs of the same campaign (tuning rounds).
+            Each must exist as a directory; only this run's own dir may be new.
         unknown_trial_usd: Ceiling for a trial with unknown cost, also used as
             the expected cost of the next trial (default from the helper).
         root: Repository root directory.
@@ -245,8 +258,11 @@ def run_ab_suite(
         RuntimeError: If a trial crashes (``TrialCrashedError``, for example a
             schema-invalid record or changed grader files). The trial's spend
             is first appended to ``crashed_trials_path(out_path)``.
-        ValueError: If ``max_repairs`` is outside 0-3, or a budget is set
-            without ``out_path`` named ``records.jsonl``.
+        ValueError: If ``max_repairs`` is outside 0-3; a budget is set
+            without ``out_path`` named ``records.jsonl``; ``budget_usd`` or
+            ``unknown_trial_usd`` is not a finite number >= 0;
+            ``budget_run_dirs`` is given without a budget; or a listed run dir
+            is missing or not a directory.
         BudgetReachedError: Before a trial that could pass ``budget_usd``;
             records already written stay intact.
         FileExistsError: If ``out_path`` already holds records and ``append``
@@ -273,11 +289,16 @@ def run_ab_suite(
     trial_mod = _load_sibling("run-trial.py", root)
     analyzer_mod = _load_sibling("analyze-results.py", root)
     spend_mod = _load_sibling("uplift-spend.py", root)
-    budget_dirs = _budget_dirs(out_path, budget_usd, list(budget_run_dirs or []))
     trial_ceiling = (
         float(spend_mod.DEFAULT_UNKNOWN_TRIAL_USD)
         if unknown_trial_usd is None
         else unknown_trial_usd
+    )
+    if budget_usd is not None:
+        spend_mod.require_finite_non_negative("--budget-usd", budget_usd)
+    spend_mod.require_finite_non_negative("--unknown-trial-usd", trial_ceiling)
+    budget_dirs = _budget_dirs(
+        spend_mod, out_path, budget_usd, list(budget_run_dirs or [])
     )
     schedule = build_schedule(tasks, arms, seeds, shuffle_seed=shuffle_seed)
     keep_dirs = _keep_dirs(schedule, keep_workspaces)
@@ -425,7 +446,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=[],
         metavar="DIR",
-        help="earlier run dirs of the campaign; this run's dir is always included",
+        help="earlier run dirs of the campaign (each must exist); this run's "
+        "dir is always included and may be new",
     )
     parser.add_argument(
         "--unknown-trial-usd",

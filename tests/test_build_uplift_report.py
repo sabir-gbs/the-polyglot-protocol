@@ -630,3 +630,44 @@ def test_first_attempt_uses_the_gate_count_like_the_analyzer(tmp_path: Path) -> 
     text = _build(_make_run(tmp_path, rows))
     assert "| baseline | 25.0% (1/4) | 0.0% (0/4) |" in text
     assert "| treatment | 75.0% (3/4) | 75.0% (3/4) |" in text
+
+
+def test_campaign_spend_line_adds_budget_run_dirs(tmp_path: Path) -> None:
+    run = _make_run(tmp_path)  # 8 trials at $0.50 each: this run spent $4.00
+    tuning = tmp_path / "tune-1"
+    _write_jsonl(
+        tuning / "spend.jsonl",
+        [{"stage": "review", "role": "auditor_a", "model_id": "m",
+          "cost_usd": 3.0, "estimated": False}],
+    )  # fmt: skip
+    code = report_mod.main(["--run-dir", str(run), "--budget-run-dirs", str(tuning)])
+    assert code == 0
+    text = (run / "report.md").read_text(encoding="utf-8")
+    assert "Total spend: $4.00" in text
+    line = next(ln for ln in text.splitlines() if ln.startswith("Campaign spend"))
+    assert "$7.00" in line
+    assert "tune-1" in line
+    # Without the flag there is no campaign line.
+    assert "Campaign spend" not in _build(run)
+
+
+def test_report_rejects_a_budget_run_dir_that_does_not_exist(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run = _make_run(tmp_path)
+    code = report_mod.main(
+        ["--run-dir", str(run), "--budget-run-dirs", str(tmp_path / "tune-l")]
+    )
+    assert code == 2
+    assert "tune-l" in capsys.readouterr().err
+    assert not (run / "report.md").exists()
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-1"])
+def test_report_rejects_an_unknown_trial_ceiling_that_is_not_finite(
+    tmp_path: Path, value: str
+) -> None:
+    run = _make_run(tmp_path)
+    code = report_mod.main(["--run-dir", str(run), "--unknown-trial-usd", value])
+    assert code == 2
+    assert not (run / "report.md").exists()

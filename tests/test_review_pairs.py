@@ -961,3 +961,22 @@ def test_build_rows_in_the_review_ledger_are_ignored(harness: Harness) -> None:
     )
     assert harness.run() == 0
     assert len(harness.calls()) == 3
+
+
+def test_missing_budget_run_dir_is_bad_input(harness: Harness, tmp_path: Path) -> None:
+    # A typo in a tuning dir would drop its spend from the cap, so it is an error.
+    assert harness.run("--budget-run-dirs", str(tmp_path / "tune-l")) == 2
+    a_file = tmp_path / "spend.jsonl"
+    a_file.write_text("", encoding="utf-8")
+    assert harness.run("--budget-run-dirs", str(a_file)) == 2
+    assert harness.calls() == []
+    assert harness.reviews() == []
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-1"])
+def test_budget_that_is_not_finite_and_non_negative_is_bad_input(
+    harness: Harness, value: str
+) -> None:
+    # A NaN cap compares false against any spend, so it would never stop.
+    assert harness.run("--budget-usd", value) == 2
+    assert harness.calls() == []

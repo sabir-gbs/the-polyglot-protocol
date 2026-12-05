@@ -611,3 +611,63 @@ def test_suite_budget_counts_earlier_run_dirs(tmp_path: Path) -> None:
     )  # fmt: skip
     assert ab_suite.main(argv) == 3
     assert not out.is_file() or out.read_text(encoding="utf-8") == ""
+
+
+def test_suite_rejects_a_budget_run_dir_that_does_not_exist(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A typo in a tuning dir would drop its spend from the cap, so it is an error.
+    out = tmp_path / "run" / "records.jsonl"
+    argv = _suite_argv(
+        _priced_agent(tmp_path, 0.6),
+        out,
+        "--budget-usd", "50", "--budget-run-dirs", str(tmp_path / "tune-l"),
+    )  # fmt: skip
+    assert ab_suite.main(argv) == 2
+    assert "tune-l" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_suite_rejects_a_budget_run_dir_that_is_a_file(tmp_path: Path) -> None:
+    a_file = tmp_path / "records.jsonl"
+    a_file.write_text("", encoding="utf-8")
+    out = tmp_path / "run" / "records.jsonl"
+    argv = _suite_argv(
+        _priced_agent(tmp_path, 0.6),
+        out,
+        "--budget-usd", "50", "--budget-run-dirs", str(a_file),
+    )  # fmt: skip
+    assert ab_suite.main(argv) == 2
+    assert not out.exists()
+
+
+def test_suite_rejects_budget_run_dirs_without_a_budget(tmp_path: Path) -> None:
+    tuning = tmp_path / "tune-1"
+    tuning.mkdir()
+    out = tmp_path / "run" / "records.jsonl"
+    argv = _suite_argv(
+        _priced_agent(tmp_path, 0.6), out, "--budget-run-dirs", str(tuning)
+    )
+    assert ab_suite.main(argv) == 2
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ("--budget-usd", "nan"),
+        ("--budget-usd", "inf"),
+        ("--budget-usd", "-1"),
+        ("--budget-usd", "50", "--unknown-trial-usd", "nan"),
+        ("--budget-usd", "50", "--unknown-trial-usd", "inf"),
+        ("--budget-usd", "50", "--unknown-trial-usd", "-0.5"),
+    ],
+)
+def test_suite_rejects_budget_numbers_that_are_not_finite_and_non_negative(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], flags: tuple[str, ...]
+) -> None:
+    out = tmp_path / "run" / "records.jsonl"
+    argv = _suite_argv(_priced_agent(tmp_path, 0.6), out, *flags)
+    assert ab_suite.main(argv) == 2
+    assert "finite number >= 0" in capsys.readouterr().err
+    assert not out.exists()

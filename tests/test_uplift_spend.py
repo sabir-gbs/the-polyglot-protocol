@@ -97,3 +97,16 @@ def test_malformed_ledger_cost_is_rejected(tmp_path: Path) -> None:
     _write_jsonl(tmp_path / "spend.jsonl", [{"stage": "review", "cost_usd": "x"}])
     with pytest.raises(ValueError, match="cost_usd"):
         spend.campaign_total([tmp_path], 1.0)
+
+
+def test_listed_run_dirs_must_exist(tmp_path: Path) -> None:
+    # A mistyped tuning dir would otherwise add $0 to the campaign total.
+    real = tmp_path / "tune-1"
+    real.mkdir()
+    spend.require_run_dirs([real])
+    with pytest.raises(ValueError, match="tune-l"):
+        spend.require_run_dirs([real, tmp_path / "tune-l"])
+    a_file = tmp_path / "records.jsonl"
+    a_file.write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="not a directory"):
+        spend.require_run_dirs([a_file])

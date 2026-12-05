@@ -14,10 +14,16 @@ per-trial ceiling, so an unknown cost never undercounts. Builds are counted
 from the records only; a ``build`` row in ``spend.jsonl`` is ignored (and
 counted as ignored) so a build is never charged twice.
 
+A missing run directory spends nothing, because the current run's own
+directory may not exist yet. Earlier run dirs named with ``--budget-run-dirs``
+must exist, so callers check them with ``require_run_dirs`` first: a typo
+there would otherwise drop that run's spend from the cap.
+
 This module is imported by the scripts above; it has no command line.
 """
 
 import json
+import math
 from pathlib import Path
 from typing import TypedDict
 
@@ -149,6 +155,62 @@ def run_spend(run_dir: Path, unknown_trial_usd: float) -> RunSpend:
         ignored_build_rows=ignored,
         total_usd=total,
     )
+
+
+def require_run_dirs(run_dirs: list[Path]) -> None:
+    """Require every listed earlier run dir to exist as a directory.
+
+    ``run_spend`` counts a missing directory as no spend, which is right for
+    the current run's own (possibly new) directory but wrong for a listed
+    earlier run: a mistyped ``--budget-run-dirs`` path would add $0 and drop
+    that run's spend from the cap. Callers pass only the listed dirs here.
+
+    Args:
+        run_dirs: Earlier run dirs named with ``--budget-run-dirs``.
+
+    Returns:
+        None.
+
+    Raises:
+        ValueError: Naming the first entry that is missing or not a directory.
+
+    Time complexity:
+        O(D) for D directories.
+
+    Space complexity:
+        O(1).
+    """
+    for run_dir in run_dirs:
+        if not run_dir.exists():
+            msg = f"--budget-run-dirs: run dir does not exist: {run_dir}"
+            raise ValueError(msg)
+        if not run_dir.is_dir():
+            msg = f"--budget-run-dirs: not a directory: {run_dir}"
+            raise ValueError(msg)
+
+
+def require_finite_non_negative(flag: str, value: float) -> None:
+    """Require a USD amount flag to be a finite number >= 0.
+
+    Args:
+        flag: The flag name, for the message (e.g. ``--budget-usd``).
+        value: The parsed value.
+
+    Returns:
+        None.
+
+    Raises:
+        ValueError: If ``value`` is NaN, infinite, or negative.
+
+    Time complexity:
+        O(1).
+
+    Space complexity:
+        O(1).
+    """
+    if not math.isfinite(value) or value < 0:
+        msg = f"{flag} must be a finite number >= 0, got {value}"
+        raise ValueError(msg)
 
 
 def campaign_total(run_dirs: list[Path], unknown_trial_usd: float) -> float:

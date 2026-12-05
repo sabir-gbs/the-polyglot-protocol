@@ -16,7 +16,8 @@ submission of the same task and seed), this script:
    next call once the campaign total reaches ``--budget-usd``. The campaign
    total (``scripts/uplift-spend.py``) covers builder spend in the records,
    crashed trials, and review spend, over this run directory and every
-   ``--budget-run-dirs`` directory, so builds and reviews share one cap. A call whose
+   ``--budget-run-dirs`` directory (each must exist), so builds and reviews
+   share one cap. A call whose
    cost cannot be determined (timeout, unparsed output) is charged
    ``--unknown-call-usd`` (estimated). Codex reports tokens only, so its
    per-Mtok prices are required outside ``--dry-run``.
@@ -1567,8 +1568,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=[],
         metavar="DIR",
-        help="other run dirs of the campaign whose spend counts toward the cap; "
-        "--run-dir is always included",
+        help="other run dirs of the campaign whose spend counts toward the cap "
+        "(each must exist); --run-dir is always included",
     )
     parser.add_argument(
         "--unknown-trial-usd",
@@ -1603,7 +1604,10 @@ def uses_codex(spec: RoleSpec) -> bool:
 
 
 def _check_spend_inputs(args: argparse.Namespace, ctx: ReviewContext) -> None:
-    """Require Codex prices and a sane ceiling before any paid call."""
+    """Require Codex prices, a sane cap, and a sane ceiling before any paid call."""
+    if not math.isfinite(args.budget_usd) or args.budget_usd < 0:
+        msg = "--budget-usd must be a finite number >= 0"
+        raise ValueError(msg)
     if not math.isfinite(args.unknown_call_usd) or args.unknown_call_usd < 0:
         msg = "--unknown-call-usd must be a finite number >= 0"
         raise ValueError(msg)
@@ -1621,7 +1625,9 @@ def _campaign_spent(args: argparse.Namespace) -> float:
     """Return the campaign spend so far over ``--run-dir`` and ``--budget-run-dirs``.
 
     Raises:
-        ValueError: If a spend file is malformed or the ceiling is invalid.
+        ValueError: If a spend file is malformed, the ceiling is invalid, or a
+            ``--budget-run-dirs`` entry is missing or not a directory (a typo
+            there would otherwise drop that run's spend from the cap).
     """
     spend_mod = _load_sibling("uplift-spend.py")
     ceiling = (
@@ -1632,6 +1638,7 @@ def _campaign_spent(args: argparse.Namespace) -> float:
     if not math.isfinite(ceiling) or ceiling < 0:
         msg = "--unknown-trial-usd must be a finite number >= 0"
         raise ValueError(msg)
+    spend_mod.require_run_dirs(args.budget_run_dirs)
     run_dirs = [args.run_dir, *args.budget_run_dirs]
     return float(spend_mod.campaign_total(run_dirs, ceiling))
 

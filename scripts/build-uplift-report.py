@@ -16,7 +16,9 @@ Runtime and KPI comparisons use only pairs where both arms passed ``G4``, and
 each measurement's median over its repeats. Total spend adds builder usage
 from ``records.jsonl`` (a trial with unknown cost is charged
 ``--unknown-trial-usd``), crashed trials from ``records.crashed.jsonl``, and
-the review ledger ``spend.jsonl``.
+the review ledger ``spend.jsonl``. With ``--budget-run-dirs`` (earlier run
+dirs of the campaign, each of which must exist) the report also states the
+campaign total that the ``--budget-usd`` caps count.
 
 Usage:
     python3 scripts/build-uplift-report.py --run-dir evals/results/<run-name>
@@ -899,18 +901,60 @@ def _insights(reviews: list[Record], mappings: dict[str, dict[str, str]]) -> lis
     ]
 
 
-def _cost(run_dir: Path, records: list[Record], unknown_trial_usd: float) -> list[str]:
+def _campaign_line(
+    run_dir: Path, budget_run_dirs: list[Path], unknown_trial_usd: float
+) -> list[str]:
+    """Return the campaign-total line over this run and ``budget_run_dirs``.
+
+    Args:
+        run_dir: This run's directory.
+        budget_run_dirs: Earlier run dirs of the campaign; empty gives no line.
+        unknown_trial_usd: Ceiling charged for a trial with unknown cost.
+
+    Returns:
+        Report lines (empty when no earlier run dir is given).
+
+    Raises:
+        ValueError: If a spend file is malformed.
+
+    Time complexity:
+        O(D * (N + C + L)) for D directories.
+
+    Space complexity:
+        O(D + N + C + L).
+    """
+    if not budget_run_dirs:
+        return []
+    campaign = _spend.campaign_total([run_dir, *budget_run_dirs], unknown_trial_usd)
+    names = ", ".join(f"`{d.name}`" for d in budget_run_dirs)
+    return [
+        f"Campaign spend: {_money(campaign)} over this run and "
+        f"{len(budget_run_dirs)} earlier run dir(s) ({names}), the total the "
+        "`--budget-usd` cap counts.",
+        "",
+    ]
+
+
+def _cost(
+    run_dir: Path,
+    records: list[Record],
+    unknown_trial_usd: float,
+    budget_run_dirs: list[Path],
+) -> list[str]:
     """Render total spend (builds, crashed builds, reviews) and usage per arm.
 
     The numbers come from ``run_spend`` in ``scripts/uplift-spend.py``, the
     same definition the run-ab-suite and review-pairs budget caps use, so the
-    total here equals that run's share of the campaign total.
+    total here equals that run's share of the campaign total. With
+    ``budget_run_dirs`` a second line states the campaign total over this run
+    and those dirs, the figure the ``--budget-usd`` cap counts.
 
     Args:
         run_dir: Run directory holding the optional ``spend.jsonl`` and
             ``records.crashed.jsonl``.
         records: Trial records (for builder usage per arm).
         unknown_trial_usd: Ceiling charged for a trial with unknown cost.
+        budget_run_dirs: Earlier run dirs of the campaign (may be empty).
 
     Returns:
         Report lines for the Cost section.
@@ -960,6 +1004,9 @@ def _cost(run_dir: Path, records: list[Record], unknown_trial_usd: float) -> lis
         "",
         f"Total spend: {_money(spend['total_usd'])}{note}.",
         "",
+    ]
+    lines += _campaign_line(run_dir, budget_run_dirs, unknown_trial_usd)
+    lines += [
         f"{unknown_total} trial(s) with unknown cost counted at "
         f"{_money(unknown_trial_usd)} each (`--unknown-trial-usd`).",
         "",
@@ -1103,6 +1150,7 @@ def build_report(
     builder_effort: str = "not recorded",
     timeout_seconds: str = "not recorded",
     unknown_trial_usd: float = DEFAULT_UNKNOWN_TRIAL_USD,
+    budget_run_dirs: list[Path] | None = None,
 ) -> str:
     """Build the full report text for ``run_dir``.
 
@@ -1112,13 +1160,17 @@ def build_report(
         timeout_seconds: Per-trial timeout to state under limits.
         unknown_trial_usd: Spend charged for a build trial whose cost is
             unknown (null ``usage`` or ``usage.cost_usd``).
+        budget_run_dirs: Earlier run dirs of the campaign; when given, the
+            Cost section also states the campaign total. Each must exist.
 
     Returns:
         Markdown report text; identical for identical inputs.
 
     Raises:
         FileNotFoundError: If ``records.jsonl`` is missing.
-        ValueError: If a JSONL line is not an object.
+        ValueError: If a JSONL line is not an object, ``unknown_trial_usd`` is
+            not a finite number >= 0, or a listed run dir is missing or not a
+            directory.
 
     Time complexity:
         O(N log N + R + M), over records, reviews, and measurements.
@@ -1129,6 +1181,9 @@ def build_report(
     if not (run_dir / "records.jsonl").is_file():
         msg = f"missing records.jsonl in {run_dir}"
         raise FileNotFoundError(msg)
+    _spend.require_finite_non_negative("--unknown-trial-usd", unknown_trial_usd)
+    earlier_dirs = list(budget_run_dirs or [])
+    _spend.require_run_dirs(earlier_dirs)
     records = _read_jsonl(run_dir / "records.jsonl")
     measurements = _read_jsonl(run_dir / "measurements.jsonl")
     reviews = _read_jsonl(run_dir / "reviews.jsonl")
@@ -1163,7 +1218,7 @@ def build_report(
         ]
     lines += _guess_section(reviewed, mappings)
     lines += _findings(reviewed, mappings)
-    lines += _cost(run_dir, records, unknown_trial_usd)
+    lines += _cost(run_dir, records, unknown_trial_usd, earlier_dirs)
     lines += _limits(
         run_dir,
         records,
@@ -1192,6 +1247,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_UNKNOWN_TRIAL_USD,
         help="spend charged for a build trial whose cost is unknown",
     )
+    parser.add_argument(
+        "--budget-run-dirs",
+        nargs="+",
+        type=Path,
+        default=[],
+        metavar="DIR",
+        help="earlier run dirs of the campaign (each must exist); the Cost "
+        "section then also states the campaign total",
+    )
     return parser
 
 
@@ -1202,7 +1266,9 @@ def main(argv: list[str] | None = None) -> int:
         argv: Optional argument list (defaults to ``sys.argv[1:]``).
 
     Returns:
-        ``0`` on success, ``2`` when the run directory has no records.
+        ``0`` on success, ``2`` when the run directory has no records or an
+        input is invalid (a bad flag value, a missing ``--budget-run-dirs``
+        entry, or a malformed JSONL file).
 
     Raises:
         None.
@@ -1221,8 +1287,9 @@ def main(argv: list[str] | None = None) -> int:
             builder_effort=args.builder_effort,
             timeout_seconds=args.timeout_seconds,
             unknown_trial_usd=args.unknown_trial_usd,
+            budget_run_dirs=args.budget_run_dirs,
         )
-    except FileNotFoundError as error:
+    except (FileNotFoundError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
     out = run_dir / "report.md"
