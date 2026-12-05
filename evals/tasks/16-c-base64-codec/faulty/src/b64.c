@@ -265,6 +265,8 @@ b64_status b64_decode_update(b64_decoder *dec, const char *in, size_t in_len,
             if (err_offset != NULL) {
                 *err_offset = dec->consumed + i;
             }
+            /* Quanta completed before the error stay written and reported. */
+            *out_len = written;
             return st;
         }
         if (dec->quad_len == 4u) {
@@ -313,6 +315,7 @@ b64_status b64_encode(const uint8_t *in, size_t in_len, unsigned flags,
         *out_len = required;
         return B64_ERR_BUFFER_TOO_SMALL;
     }
+    /* Reuse the streaming encoder: front to back, then the padded tail. */
     b64_encoder enc;
     size_t body = 0;
     size_t tail = 0;
@@ -326,7 +329,7 @@ b64_status b64_encode(const uint8_t *in, size_t in_len, unsigned flags,
     if (st != B64_OK) {
         return st;
     }
-    *out_len = body + tail;
+    *out_len = required;
     return B64_OK;
 }
 
@@ -348,6 +351,10 @@ b64_status b64_decode(const char *in, size_t in_len, unsigned flags,
         *out_len = required;
         return B64_ERR_BUFFER_TOO_SMALL;
     }
+    /*
+     * Reading starts at in[0] with no held symbols, so the write position
+     * never passes the read position: decoding in place (out == in) works.
+     */
     b64_decoder dec;
     size_t written = 0;
     b64_status st = b64_decoder_init(&dec, flags);
@@ -357,9 +364,7 @@ b64_status b64_decode(const char *in, size_t in_len, unsigned flags,
     if (st == B64_OK) {
         st = b64_decode_final(&dec, err_offset);
     }
-    if (st != B64_OK) {
-        return st;
-    }
+    /* On a data error the bytes of the quanta completed before it count. */
     *out_len = written;
-    return B64_OK;
+    return st;
 }

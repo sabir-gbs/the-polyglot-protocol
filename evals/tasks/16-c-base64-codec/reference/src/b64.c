@@ -277,6 +277,8 @@ b64_status b64_decode_update(b64_decoder *dec, const char *in, size_t in_len,
             if (err_offset != NULL) {
                 *err_offset = dec->consumed + i;
             }
+            /* Quanta completed before the error stay written and reported. */
+            *out_len = written;
             return st;
         }
         if (dec->quad_len == 4u) {
@@ -325,20 +327,30 @@ b64_status b64_encode(const uint8_t *in, size_t in_len, unsigned flags,
         *out_len = required;
         return B64_ERR_BUFFER_TOO_SMALL;
     }
-    b64_encoder enc;
-    size_t body = 0;
-    size_t tail = 0;
-    st = b64_encoder_init(&enc, flags);
-    if (st == B64_OK) {
-        st = b64_encode_update(&enc, in, in_len, out, out_cap, &body);
+    /*
+     * Encode from the last group to the first, reading each group before
+     * writing its symbols. Group g is written to out[4g, 4g + 4), which only
+     * overlaps input bytes of group g itself or of later groups, so this also
+     * works in place (in == out).
+     */
+    const char *alphabet = alphabet_for(flags);
+    size_t groups = in_len / 3u;
+    size_t rest = in_len % 3u;
+    if (rest != 0u) {
+        uint8_t b0 = in[groups * 3u];
+        uint8_t b1 = rest == 2u ? in[groups * 3u + 1u] : 0u;
+        char *dst = out + groups * 4u;
+        encode_group(alphabet, b0, b1, 0u, dst);
+        dst[3] = '=';
+        if (rest == 1u) {
+            dst[2] = '=';
+        }
     }
-    if (st == B64_OK) {
-        st = b64_encode_final(&enc, out_cap > body ? out + body : NULL, out_cap - body, &tail);
+    for (size_t g = groups; g > 0u; g--) {
+        const uint8_t *src = in + (g - 1u) * 3u;
+        encode_group(alphabet, src[0], src[1], src[2], out + (g - 1u) * 4u);
     }
-    if (st != B64_OK) {
-        return st;
-    }
-    *out_len = body + tail;
+    *out_len = required;
     return B64_OK;
 }
 
@@ -360,6 +372,10 @@ b64_status b64_decode(const char *in, size_t in_len, unsigned flags,
         *out_len = required;
         return B64_ERR_BUFFER_TOO_SMALL;
     }
+    /*
+     * Reading starts at in[0] with no held symbols, so the write position
+     * never passes the read position: decoding in place (out == in) works.
+     */
     b64_decoder dec;
     size_t written = 0;
     b64_status st = b64_decoder_init(&dec, flags);
@@ -369,9 +385,7 @@ b64_status b64_decode(const char *in, size_t in_len, unsigned flags,
     if (st == B64_OK) {
         st = b64_decode_final(&dec, err_offset);
     }
-    if (st != B64_OK) {
-        return st;
-    }
+    /* On a data error the bytes of the quanta completed before it count. */
     *out_len = written;
-    return B64_OK;
+    return st;
 }

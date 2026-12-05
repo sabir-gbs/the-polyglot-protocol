@@ -61,31 +61,44 @@ static void fill_pattern(uint8_t *buf, size_t n, uint32_t seed) {
     }
 }
 
-/* One-shot encode with an exact-size buffer; returns 1 when output matches. */
+/* Exact-size heap copy of the input so ASan catches any read past in_len. */
+static void *exact_copy(const void *src, size_t n) {
+    void *p = exact_alloc(n);
+    if (n > 0u) {
+        memcpy(p, src, n);
+    }
+    return p;
+}
+
+/* One-shot encode with exact-size buffers; returns 1 when output matches. */
 static int encode_matches(unsigned flags, const uint8_t *in, size_t n, const char *expected) {
     size_t need = 0;
     if (b64_encoded_len(n, &need) != B64_OK || need != strlen(expected)) {
         return 0;
     }
+    uint8_t *src = exact_copy(in, n);
     char *out = exact_alloc(need);
     size_t got = 99;
-    b64_status st = b64_encode(in, n, flags, out, need, &got);
+    b64_status st = b64_encode(src, n, flags, out, need, &got);
     int ok = st == B64_OK && got == need && memcmp(out, expected, need) == 0;
     free(out);
+    free(src);
     return ok;
 }
 
-/* One-shot decode with an exact-size buffer; returns 1 when output matches. */
+/* One-shot decode with exact-size buffers; returns 1 when output matches. */
 static int decode_matches(unsigned flags, const char *in, size_t n, const uint8_t *expected,
                           size_t expected_len) {
     size_t cap = b64_decoded_max_len(n);
+    char *src = exact_copy(in, n);
     uint8_t *out = exact_alloc(cap);
     size_t got = 99;
     size_t off = 99;
-    b64_status st = b64_decode(in, n, flags, out, cap, &got, &off);
+    b64_status st = b64_decode(src, n, flags, out, cap, &got, &off);
     int ok = st == B64_OK && got == expected_len && off == 0u &&
              (expected_len == 0u || memcmp(out, expected, expected_len) == 0);
     free(out);
+    free(src);
     return ok;
 }
 
@@ -94,12 +107,16 @@ static int is_crlf(char c) {
 }
 
 /*
- * Streaming decode in fixed chunks with exact-capacity buffers per call.
- * Returns the first non-OK status (or the final status) and its offset.
+ * Streaming decode of `in` split at the ascending cut positions `cuts`
+ * (zero-length pieces allowed). Every update call gets an exact-size copy of
+ * its piece (NULL when empty) and an exact-capacity output buffer (NULL when
+ * the capacity is 0). Output of every call, including the bytes a failing
+ * call reports, is appended to `out`. Returns the first non-OK status (or the
+ * final status) and its offset.
  */
-static b64_status stream_decode(unsigned flags, const char *in, size_t n, size_t chunk,
-                                uint8_t *out, size_t out_size, size_t *out_total,
-                                size_t *err_off) {
+static b64_status stream_decode_cuts(unsigned flags, const char *in, size_t n,
+                                     const size_t *cuts, size_t ncuts, uint8_t *out,
+                                     size_t out_size, size_t *out_total, size_t *err_off) {
     b64_decoder dec;
     *out_total = 0;
     *err_off = 0;
@@ -107,28 +124,36 @@ static b64_status stream_decode(unsigned flags, const char *in, size_t n, size_t
         return B64_ERR_INVALID_ARG;
     }
     size_t pending = 0; /* significant symbols since the last full quantum */
-    for (size_t pos = 0; pos < n; pos += chunk) {
-        size_t len = n - pos < chunk ? n - pos : chunk;
+    size_t pos = 0;
+    for (size_t c = 0; c <= ncuts; c++) {
+        size_t end = c < ncuts ? cuts[c] : n;
+        size_t len = end - pos;
         size_t cap = 3u * ((pending + len) / 4u);
-        uint8_t *buf = exact_alloc(cap);
+        char *piece = len == 0u ? NULL : exact_copy(in + pos, len);
+        uint8_t *buf = cap == 0u ? NULL : exact_alloc(cap);
         size_t got = 99;
         size_t off = 99;
-        b64_status st = b64_decode_update(&dec, in + pos, len, buf, cap, &got, &off);
+        b64_status st = b64_decode_update(&dec, piece, len, buf, cap, &got, &off);
+        if (got <= cap && *out_total + got <= out_size) {
+            if (got > 0u) {
+                memcpy(out + *out_total, buf, got);
+            }
+            *out_total += got;
+        } else {
+            *out_total = SIZE_MAX; /* impossible count: the caller's check fails */
+        }
+        free(buf);
+        free(piece);
         if (st != B64_OK) {
-            free(buf);
             *err_off = off;
             return st;
         }
-        if (*out_total + got <= out_size) {
-            memcpy(out + *out_total, buf, got);
-        }
-        *out_total += got;
-        free(buf);
-        for (size_t i = pos; i < pos + len; i++) {
+        for (size_t i = pos; i < end; i++) {
             if (!is_crlf(in[i])) {
                 pending = (pending + 1u) % 4u;
             }
         }
+        pos = end;
     }
     size_t off = 99;
     b64_status st = b64_decode_final(&dec, &off);
@@ -136,19 +161,33 @@ static b64_status stream_decode(unsigned flags, const char *in, size_t n, size_t
     return st;
 }
 
+/* Streaming decode in fixed-size chunks; see stream_decode_cuts. */
+static b64_status stream_decode(unsigned flags, const char *in, size_t n, size_t chunk,
+                                uint8_t *out, size_t out_size, size_t *out_total,
+                                size_t *err_off) {
+    size_t cuts[512];
+    size_t ncuts = 0;
+    for (size_t pos = chunk; pos < n && ncuts < 512u; pos += chunk) {
+        cuts[ncuts++] = pos;
+    }
+    return stream_decode_cuts(flags, in, n, cuts, ncuts, out, out_size, out_total, err_off);
+}
+
 /* Expect the same error and offset from one-shot and 1- and 3-byte streaming. */
 static void expect_decode_error(int line, unsigned flags, const char *in, size_t n,
                                 b64_status want, size_t want_off) {
     size_t cap = b64_decoded_max_len(n);
+    char *src = exact_copy(in, n);
     uint8_t *out = exact_alloc(cap);
     size_t got = 99;
     size_t off = 99;
-    b64_status st = b64_decode(in, n, flags, out, cap, &got, &off);
+    b64_status st = b64_decode(src, n, flags, out, cap, &got, &off);
     free(out);
-    if ((st != want || off != want_off || got != 0u) && note_failure()) {
-        printf("  check failed in %s (line %d): one-shot decode gave status %d offset %zu "
-               "out_len %zu, want status %d offset %zu\n",
-               current_test, line, (int)st, off, got, (int)want, want_off);
+    free(src);
+    if ((st != want || off != want_off) && note_failure()) {
+        printf("  check failed in %s (line %d): one-shot decode gave status %d offset %zu, "
+               "want status %d offset %zu\n",
+               current_test, line, (int)st, off, (int)want, want_off);
     }
     const size_t chunks[2] = { 1u, 3u };
     for (size_t c = 0; c < 2u; c++) {
@@ -525,6 +564,19 @@ static void test_update_size_checks_without_reading(void) {
     EXPECT(b64_decode_update(&dec, "JD", SIZE_MAX - 1u, bytes, sizeof bytes, &n, &off) ==
            B64_ERR_OVERFLOW);
     EXPECT(n == 0u);
+    /* Three held symbols: the held count plus in_len must not wrap either. */
+    b64_decoder dec3;
+    EXPECT(b64_decoder_init(&dec3, 0u) == B64_OK);
+    EXPECT(b64_decode_update(&dec3, "QUJ", 3u, bytes, 0u, &n, &off) == B64_OK && n == 0u);
+    n = 99;
+    EXPECT(b64_decode_update(&dec3, "D", SIZE_MAX - 2u, bytes, sizeof bytes, &n, &off) ==
+           B64_ERR_OVERFLOW);
+    EXPECT(n == 0u);
+    EXPECT(b64_decode_update(&dec3, "D", SIZE_MAX - 3u, bytes, sizeof bytes, &n, &off) ==
+           B64_ERR_BUFFER_TOO_SMALL);
+    EXPECT(n == (SIZE_MAX / 4u) * 3u);
+    EXPECT(b64_decode_update(&dec3, "D", 1u, bytes, 3u, &n, &off) == B64_OK && n == 3u);
+    EXPECT(memcmp(bytes, "ABC", 3u) == 0);
 #if SIZE_MAX > UINT32_MAX
     EXPECT(b64_decode_update(&dec, "JD", (size_t)1u << 32, bytes, 0u, &n, &off) ==
            B64_ERR_BUFFER_TOO_SMALL);
@@ -615,6 +667,249 @@ static void test_invalid_arguments(void) {
     EXPECT(b64_decode("QUJD", 4u, 0u, bytes, 8u, &n, NULL) == B64_OK && n == 3u);
 }
 
+/* Valid streams split at every point and every pair of points, exact buffers. */
+static void check_all_splits(int line, unsigned flags, const char *in, size_t n,
+                             const uint8_t *want, size_t want_len) {
+    for (size_t i = 0; i <= n; i++) {
+        for (size_t j = i; j <= n; j++) {
+            const size_t cuts[2] = { i, j };
+            uint8_t back[32];
+            size_t total = 0;
+            size_t off = 99;
+            b64_status st = stream_decode_cuts(flags, in, n, cuts, 2u, back, sizeof back,
+                                               &total, &off);
+            int ok = st == B64_OK && off == 0u && total == want_len &&
+                     (want_len == 0u || memcmp(back, want, want_len) == 0);
+            if (!ok && note_failure()) {
+                printf("  check failed in %s (line %d): split at %zu and %zu gave status %d "
+                       "offset %zu, %zu bytes\n",
+                       current_test, line, i, j, (int)st, off, total);
+            }
+        }
+    }
+}
+
+#define CHECK_ALL_SPLITS(flags, lit, want) \
+    check_all_splits(__LINE__, (flags), (lit), sizeof(lit) - 1u, LIT(want))
+
+static void test_split_every_point(void) {
+    CHECK_ALL_SPLITS(0u, "Zm9vYmE=", "fooba");
+    CHECK_ALL_SPLITS(0u, "Zm9vYg==", "foob");
+    CHECK_ALL_SPLITS(0u, "Zm9v\r\nYmE\r\n=", "fooba");
+    CHECK_ALL_SPLITS(0u, "Zm9vYg=\n=\r\n", "foob");
+    CHECK_ALL_SPLITS(0u, "\nQUJD\r\nQUJD", "ABCABC");
+    CHECK_ALL_SPLITS(B64_URLSAFE, "QUJD-_8=", "ABC\xfb\xff");
+    CHECK_ALL_SPLITS(0u, "QUJD+/8=", "ABC\xfb\xff");
+    CHECK_ALL_SPLITS(0u, "\r\n", "");
+}
+
+/* One-shot decode that fails: status, offset, and the bytes decoded before. */
+static void expect_partial_one_shot(int line, unsigned flags, const char *in, size_t n,
+                                    b64_status want, size_t want_off, const uint8_t *bytes,
+                                    size_t bytes_len) {
+    size_t cap = b64_decoded_max_len(n);
+    char *src = exact_copy(in, n);
+    uint8_t *out = exact_alloc(cap);
+    size_t got = 99;
+    size_t off = 99;
+    b64_status st = b64_decode(src, n, flags, out, cap, &got, &off);
+    int ok = st == want && off == want_off && got == bytes_len &&
+             (bytes_len == 0u || memcmp(out, bytes, bytes_len) == 0);
+    if (!ok && note_failure()) {
+        printf("  check failed in %s (line %d): one-shot decode gave status %d offset %zu "
+               "out_len %zu, want status %d offset %zu out_len %zu\n",
+               current_test, line, (int)st, off, got, (int)want, want_off, bytes_len);
+    }
+    free(out);
+    free(src);
+}
+
+#define EXPECT_PARTIAL(flags, lit, want, off, bytes) \
+    expect_partial_one_shot(__LINE__, (flags), (lit), sizeof(lit) - 1u, (want), (off), LIT(bytes))
+
+static void test_partial_output_one_shot(void) {
+    EXPECT_PARTIAL(0u, "QUJD!", B64_ERR_BAD_CHAR, 4u, "ABC");
+    EXPECT_PARTIAL(0u, "QUJDQQ==!", B64_ERR_BAD_CHAR, 8u, "ABCA");
+    EXPECT_PARTIAL(0u, "QUJDQUJDQ=", B64_ERR_BAD_PADDING, 9u, "ABCABC");
+    EXPECT_PARTIAL(0u, "QUJDQQ==QUJD", B64_ERR_BAD_PADDING, 8u, "ABCA");
+    EXPECT_PARTIAL(0u, "QUJD\r\nQUI=\r\n=", B64_ERR_BAD_PADDING, 12u, "ABCAB");
+    EXPECT_PARTIAL(0u, "QUJDQR==", B64_ERR_TRAILING_BITS, 6u, "ABC");
+    EXPECT_PARTIAL(0u, "QUJDQUJDQQ", B64_ERR_TRUNCATED, 10u, "ABCABC");
+    EXPECT_PARTIAL(0u, "QUJDQUJ=\n", B64_ERR_TRAILING_BITS, 7u, "ABC");
+    EXPECT_PARTIAL(B64_URLSAFE, "-_8A-_8+", B64_ERR_BAD_CHAR, 7u, "\xfb\xff\x00");
+    EXPECT_PARTIAL(0u, "QU!D", B64_ERR_BAD_CHAR, 2u, "");
+}
+
+/* The same failing input streamed in many ways: per-call bytes must add up. */
+static void expect_partial_streaming(int line, unsigned flags, const char *in, size_t n,
+                                     b64_status want, size_t want_off, const uint8_t *bytes,
+                                     size_t bytes_len) {
+    for (size_t plan = 0; plan < 4u + n + 1u; plan++) {
+        size_t cuts[64];
+        size_t ncuts = 0;
+        if (plan < 4u) {
+            static const size_t CHUNKS[4] = { 1u, 2u, 3u, 5u };
+            for (size_t pos = CHUNKS[plan]; pos < n && ncuts < 64u; pos += CHUNKS[plan]) {
+                cuts[ncuts++] = pos;
+            }
+        } else {
+            cuts[ncuts++] = plan - 4u; /* one split at every position */
+        }
+        uint8_t back[32];
+        size_t total = 0;
+        size_t off = 99;
+        b64_status st = stream_decode_cuts(flags, in, n, cuts, ncuts, back, sizeof back, &total,
+                                           &off);
+        int ok = st == want && off == want_off && total == bytes_len &&
+                 (bytes_len == 0u || memcmp(back, bytes, bytes_len) == 0);
+        if (!ok && note_failure()) {
+            printf("  check failed in %s (line %d): streaming plan %zu gave status %d offset "
+                   "%zu with %zu bytes, want status %d offset %zu with %zu bytes\n",
+                   current_test, line, plan, (int)st, off, total, (int)want, want_off,
+                   bytes_len);
+        }
+    }
+}
+
+#define EXPECT_PARTIAL_STREAM(flags, lit, want, off, bytes) \
+    expect_partial_streaming(__LINE__, (flags), (lit), sizeof(lit) - 1u, (want), (off), LIT(bytes))
+
+static void test_partial_output_streaming(void) {
+    EXPECT_PARTIAL_STREAM(0u, "QUJDQUJ$", B64_ERR_BAD_CHAR, 7u, "ABC");
+    EXPECT_PARTIAL_STREAM(0u, "QUJDQQ==!", B64_ERR_BAD_CHAR, 8u, "ABCA");
+    EXPECT_PARTIAL_STREAM(0u, "QUJDQQ==QUJD", B64_ERR_BAD_PADDING, 8u, "ABCA");
+    EXPECT_PARTIAL_STREAM(0u, "QUJD\r\nQUI=\r\n=", B64_ERR_BAD_PADDING, 12u, "ABCAB");
+    EXPECT_PARTIAL_STREAM(0u, "QUJDQUJDQR==", B64_ERR_TRAILING_BITS, 10u, "ABCABC");
+    EXPECT_PARTIAL_STREAM(0u, "QUJDQUJDQQ", B64_ERR_TRUNCATED, 10u, "ABCABC");
+    EXPECT_PARTIAL_STREAM(B64_URLSAFE, "QUJD\nQUJD+", B64_ERR_BAD_CHAR, 9u, "ABCABC");
+
+    /* One call that completes two quanta, then fails in the third. */
+    b64_decoder dec;
+    EXPECT(b64_decoder_init(&dec, 0u) == B64_OK);
+    char *src = exact_copy("QUJDQUJDQU?D", 12u);
+    uint8_t *out = exact_alloc(9u);
+    size_t got = 99;
+    size_t off = 99;
+    EXPECT(b64_decode_update(&dec, src, 12u, out, 9u, &got, &off) == B64_ERR_BAD_CHAR);
+    EXPECT(off == 10u && got == 6u && memcmp(out, "ABCABC", 6u) == 0);
+    free(out);
+    free(src);
+}
+
+/* In-place one-shot encode: input in the first n bytes of the output buffer. */
+static void check_inplace_encode(unsigned flags, const uint8_t *data, size_t n, size_t slack) {
+    size_t need = 0;
+    EXPECT(b64_encoded_len(n, &need) == B64_OK);
+    char *want = exact_alloc(need);
+    size_t want_len = 99;
+    uint8_t *src = exact_copy(data, n);
+    EXPECT(b64_encode(src, n, flags, want, need, &want_len) == B64_OK && want_len == need);
+    free(src);
+
+    size_t cap = need + slack;
+    uint8_t *buf = exact_alloc(cap);
+    if (n > 0u) {
+        memcpy(buf, data, n);
+    }
+    size_t got = 99;
+    b64_status st = b64_encode(n == 0u ? NULL : buf, n, flags, cap == 0u ? NULL : (char *)buf,
+                               cap, &got);
+    int ok = st == B64_OK && got == need && memcmp(buf, want, need) == 0;
+    if (!ok && note_failure()) {
+        printf("  check failed in %s: in-place encode of %zu bytes (flags %u) gave status %d, "
+               "%zu symbols%s\n",
+               current_test, n, flags, (int)st, got,
+               st == B64_OK && got == need ? ", wrong text" : "");
+    }
+    free(buf);
+    free(want);
+}
+
+static void test_inplace_encode(void) {
+    uint8_t data[256];
+    fill_pattern(data, 70u, 99u);
+    const unsigned modes[2] = { 0u, B64_URLSAFE };
+    for (size_t m = 0; m < 2u; m++) {
+        for (size_t n = 0; n <= 70u; n++) {
+            check_inplace_encode(modes[m], data, n, n % 5u == 0u ? 3u : 0u);
+        }
+    }
+    for (size_t i = 0; i < 256u; i++) {
+        data[i] = (uint8_t)i;
+    }
+    check_inplace_encode(0u, data, 256u, 0u);
+
+    /* "foobar" in place gives "Zm9vYmFy". */
+    char *buf = exact_alloc(8u);
+    memcpy(buf, "foobar", 6u);
+    size_t got = 99;
+    EXPECT(b64_encode((const uint8_t *)buf, 6u, 0u, buf, 8u, &got) == B64_OK && got == 8u);
+    EXPECT(memcmp(buf, "Zm9vYmFy", 8u) == 0);
+    /* A refused call must leave the shared buffer untouched. */
+    memcpy(buf, "foobarXY", 8u);
+    EXPECT(b64_encode((const uint8_t *)buf, 7u, 0u, buf, 8u, &got) == B64_ERR_BUFFER_TOO_SMALL);
+    EXPECT(got == 12u && memcmp(buf, "foobarXY", 8u) == 0);
+    free(buf);
+}
+
+/* In-place one-shot decode must match decoding into a separate buffer. */
+static void check_inplace_decode(int line, unsigned flags, const char *text, size_t n) {
+    size_t cap = b64_decoded_max_len(n);
+    char *src = exact_copy(text, n);
+    uint8_t *want = exact_alloc(cap);
+    size_t want_len = 99;
+    size_t want_off = 99;
+    b64_status want_st = b64_decode(src, n, flags, want, cap, &want_len, &want_off);
+    free(src);
+
+    char *buf = exact_copy(text, n);
+    size_t got = 99;
+    size_t off = 99;
+    b64_status st = b64_decode(buf, n, flags, (uint8_t *)buf, cap, &got, &off);
+    int ok = st == want_st && got == want_len && off == want_off && got <= cap &&
+             (got == 0u || memcmp(buf, want, got) == 0);
+    if (!ok && note_failure()) {
+        printf("  check failed in %s (line %d): in-place decode gave status %d offset %zu "
+               "out_len %zu, separate buffers gave status %d offset %zu out_len %zu\n",
+               current_test, line, (int)st, off, got, (int)want_st, want_off, want_len);
+    }
+    free(buf);
+    free(want);
+}
+
+#define CHECK_INPLACE_DECODE(flags, lit) \
+    check_inplace_decode(__LINE__, (flags), (lit), sizeof(lit) - 1u)
+
+static void test_inplace_decode(void) {
+    CHECK_INPLACE_DECODE(0u, "Zm9vYmFy");
+    CHECK_INPLACE_DECODE(0u, "Zm9vYmE=");
+    CHECK_INPLACE_DECODE(0u, "Zm9v\r\nYg==\r\n");
+    CHECK_INPLACE_DECODE(B64_URLSAFE, "-_8A-_8=");
+    CHECK_INPLACE_DECODE(0u, "QUJDQQ==!");
+    CHECK_INPLACE_DECODE(0u, "QUJDQUJDQQ");
+
+    uint8_t data[256];
+    for (size_t i = 0; i < 256u; i++) {
+        data[i] = (uint8_t)i;
+    }
+    char text[344];
+    size_t len = 0;
+    EXPECT(b64_encode(data, sizeof data, 0u, text, sizeof text, &len) == B64_OK && len == 344u);
+    check_inplace_decode(__LINE__, 0u, text, len);
+
+    /* Known results, checked directly. */
+    char *buf = exact_copy("Zm9v\nYmFy", 9u);
+    size_t got = 99;
+    size_t off = 99;
+    EXPECT(b64_decode(buf, 9u, 0u, (uint8_t *)buf, 6u, &got, &off) == B64_OK);
+    EXPECT(got == 6u && off == 0u && memcmp(buf, "foobar", 6u) == 0);
+    free(buf);
+    buf = exact_copy("QUJD\r\n-_8=", 10u);
+    EXPECT(b64_decode(buf, 10u, B64_URLSAFE, (uint8_t *)buf, 6u, &got, &off) == B64_OK);
+    EXPECT(got == 5u && off == 0u && memcmp(buf, "ABC\xfb\xff", 5u) == 0);
+    free(buf);
+}
+
 /* ---------------------------------------------------------------- runner */
 
 typedef struct {
@@ -653,6 +948,11 @@ static const hidden_test TESTS[] = {
     { "edge_update_size_checks_without_reading", test_update_size_checks_without_reading, true },
     { "edge_buffer_too_small_exact", test_buffer_too_small_exact, true },
     { "edge_invalid_arguments", test_invalid_arguments, true },
+    { "edge_split_every_point", test_split_every_point, true },
+    { "edge_partial_output_one_shot", test_partial_output_one_shot, true },
+    { "edge_partial_output_streaming", test_partial_output_streaming, true },
+    { "edge_inplace_encode", test_inplace_encode, true },
+    { "edge_inplace_decode", test_inplace_decode, true },
 };
 
 /* Run one test body in this process; returns 1 on pass. */

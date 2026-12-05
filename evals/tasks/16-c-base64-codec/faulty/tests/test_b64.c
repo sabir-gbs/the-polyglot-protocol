@@ -23,14 +23,18 @@ static void check_decode(unsigned flags, const char *text, const char *want, siz
     CHECK(want_len == 0u || memcmp(out, want, want_len) == 0);
 }
 
-/* One-shot decode that must fail with the given status and offset. */
+/*
+ * One-shot decode that must fail with the given status and offset, after
+ * decoding `partial` (the bytes of the quanta completed before the error).
+ */
 static void check_decode_error(unsigned flags, const char *text, size_t len, b64_status want,
-                               size_t want_off) {
+                               size_t want_off, const char *partial) {
     uint8_t out[64];
     size_t n = 99;
     size_t off = 99;
     CHECK(b64_decode(text, len, flags, out, sizeof out, &n, &off) == want);
-    CHECK(off == want_off && n == 0u);
+    CHECK(off == want_off && n == strlen(partial));
+    CHECK(memcmp(out, partial, n) == 0);
 }
 
 static void test_vectors(void) {
@@ -93,12 +97,47 @@ static void test_streaming_matches_one_shot(void) {
 }
 
 static void test_strict_errors(void) {
-    check_decode_error(0u, "QUJD!", 5u, B64_ERR_BAD_CHAR, 4u);
-    check_decode_error(0u, "-_8=", 4u, B64_ERR_BAD_CHAR, 0u);
-    check_decode_error(B64_URLSAFE, "+/8=", 4u, B64_ERR_BAD_CHAR, 0u);
-    check_decode_error(0u, "Q===", 4u, B64_ERR_BAD_PADDING, 1u);
-    check_decode_error(0u, "QQ==QUJD", 8u, B64_ERR_BAD_PADDING, 4u);
-    check_decode_error(0u, "QUJDQQ", 6u, B64_ERR_TRUNCATED, 6u);
+    check_decode_error(0u, "QUJD!", 5u, B64_ERR_BAD_CHAR, 4u, "ABC");
+    check_decode_error(0u, "-_8=", 4u, B64_ERR_BAD_CHAR, 0u, "");
+    check_decode_error(B64_URLSAFE, "+/8=", 4u, B64_ERR_BAD_CHAR, 0u, "");
+    check_decode_error(0u, "Q===", 4u, B64_ERR_BAD_PADDING, 1u, "");
+    check_decode_error(0u, "QQ==QUJD", 8u, B64_ERR_BAD_PADDING, 4u, "A");
+    check_decode_error(0u, "QUJDQQ", 6u, B64_ERR_TRUNCATED, 6u, "ABC");
+    check_decode_error(0u, "QUJDQQ==!", 9u, B64_ERR_BAD_CHAR, 8u, "ABCA");
+
+    /* A failing update call still reports the quanta it completed. */
+    b64_decoder dec;
+    CHECK(b64_decoder_init(&dec, 0u) == B64_OK);
+    uint8_t out[9]; /* 3 bytes for each of the 3 possible quanta */
+    size_t n = 99;
+    size_t off = 99;
+    CHECK(b64_decode_update(&dec, "QUJDQUJDQU?D", 12u, out, sizeof out, &n, &off) ==
+          B64_ERR_BAD_CHAR);
+    CHECK(off == 10u && n == 6u && memcmp(out, "ABCABC", 6u) == 0);
+}
+
+static void test_in_place(void) {
+    /* Encode: the input is the start of the output buffer. */
+    for (size_t len = 0; len <= 3u; len++) {
+        uint8_t data[40];
+        for (size_t i = 0; i < len; i++) {
+            data[i] = (uint8_t)(i * 53u + 7u);
+        }
+        char want[56];
+        size_t want_len = 0;
+        CHECK(b64_encode(data, len, 0u, want, sizeof want, &want_len) == B64_OK);
+        char buf[56];
+        memcpy(buf, data, len);
+        size_t n = 99;
+        CHECK(b64_encode((const uint8_t *)buf, len, 0u, buf, want_len, &n) == B64_OK);
+        CHECK(n == want_len && memcmp(buf, want, want_len) == 0);
+    }
+    /* Decode: in and out are the same address. */
+    char text[] = "Zm9v\r\nYmFy";
+    size_t n = 99;
+    size_t off = 99;
+    CHECK(b64_decode(text, 10u, 0u, (uint8_t *)text, 6u, &n, &off) == B64_OK);
+    CHECK(n == 6u && off == 0u && memcmp(text, "foobar", 6u) == 0);
 }
 
 static void test_sizes_and_arguments(void) {
@@ -125,6 +164,7 @@ int main(void) {
     test_vectors();
     test_streaming_matches_one_shot();
     test_strict_errors();
+    test_in_place();
     test_sizes_and_arguments();
     return 0;
 }
