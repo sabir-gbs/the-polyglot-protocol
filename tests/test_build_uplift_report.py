@@ -379,3 +379,58 @@ def test_cli_writes_report_and_prints_path(
     assert code == 0
     assert capsys.readouterr().out.strip() == str(run / "report.md")
     assert (run / "report.md").read_text(encoding="utf-8").startswith("# ")
+
+
+def test_null_edge_cases_count_as_zero_of_known_total(tmp_path: Path) -> None:
+    rows = _base_records()
+    for row in rows:
+        row["edge_cases"] = {"passed": 9, "total": 10}
+    # A treatment trial that never produced counts: 0 of the task's known 10.
+    rows[1]["edge_cases"] = None
+    text = _build(_make_run(tmp_path, rows))
+    assert "67.5% (27/40)" in text
+    assert "edge-case count unknown" not in text
+
+
+def test_null_edge_cases_without_known_total_is_listed(tmp_path: Path) -> None:
+    rows = _base_records()
+    for row in rows:
+        if row["task_id"] == "t1":
+            row["edge_cases"] = None
+        else:
+            row["edge_cases"] = {"passed": 5, "total": 10}
+    text = _build(_make_run(tmp_path, rows))
+    assert "edge-case count unknown" in text
+    assert "t1-s1 baseline" in text
+
+
+def test_duplicate_records_keep_first_and_are_listed(tmp_path: Path) -> None:
+    rows = _base_records()
+    dup = dict(rows[0])
+    dup["overall_status"] = "FAIL" if rows[0]["overall_status"] == "PASS" else "PASS"
+    rows.append(dup)
+    text = _build(_make_run(tmp_path, rows))
+    assert "duplicate record" in text
+    assert "25.0%" in text  # the first record wins, headline unchanged
+
+
+def test_review_without_sealed_mapping_is_listed(tmp_path: Path) -> None:
+    run = _make_run(tmp_path)
+    _write_jsonl(
+        run / "reviews.jsonl",
+        [_review("t9-s1", "auditor_a", {"A": dict.fromkeys(CRITERIA, 3)})],
+    )
+    text = _build(run)
+    assert "review without sealed mapping" in text
+    assert "t9-s1 auditor_a" in text
+
+
+def test_headline_states_excluded_pair_count(tmp_path: Path) -> None:
+    rows = [
+        r
+        for r in _base_records()
+        if not (r["pair_id"] == "t2-s1" and r["arm"] == "treatment")
+    ]
+    text = _build(_make_run(tmp_path, rows))
+    assert "1 excluded" in text
+    assert "Method and limits" in text.split("## Edge cases")[0]

@@ -195,6 +195,9 @@ def _split_pairs(
                 (f"{task} seed {record.get('seed')} ({arm})", "no pair_id; cannot pair")
             )
             continue
+        if arm in grouped[(model, task, pair_id)]:
+            excluded.append((f"{pair_id} ({model}) {arm}", "duplicate record"))
+            continue
         grouped[(model, task, pair_id)][arm] = record
     eligible: dict[PairKey, dict[str, Record]] = {}
     for key in sorted(grouped):
@@ -220,9 +223,17 @@ def _is_blocked(record: Record) -> bool:
     return _str(record.get("overall_status")) == "BLOCKED"
 
 
-def _headline(eligible: dict[PairKey, dict[str, Record]]) -> list[str]:
+def _headline(
+    eligible: dict[PairKey, dict[str, Record]], excluded_count: int
+) -> list[str]:
     """Render the headline section (full pass rate and paired uplift per model)."""
-    lines = ["## Headline", ""]
+    lines = [
+        "## Headline",
+        "",
+        f"{len(eligible)} paired trials counted; {excluded_count} excluded from "
+        "the uplift (see Method and limits).",
+        "",
+    ]
     models = sorted({key[0] for key in eligible})
     if not models:
         return [*lines, "No eligible pairs.", ""]
@@ -267,23 +278,63 @@ def _headline(eligible: dict[PairKey, dict[str, Record]]) -> list[str]:
     return lines
 
 
-def _edge_cases(eligible: dict[PairKey, dict[str, Record]]) -> list[str]:
+def _edge_totals(records: list[Record]) -> dict[str, int]:
+    """Return the known edge-case total per task, taken from any trial of it."""
+    totals: dict[str, int] = {}
+    for record in records:
+        total = _num(_dict(record.get("edge_cases")).get("total"))
+        if total is not None:
+            task = _str(record.get("task_id"))
+            totals[task] = max(totals.get(task, 0), int(total))
+    return totals
+
+
+def _edge_count(record: Record, totals: dict[str, int]) -> tuple[int, int] | None:
+    """Return ``(passed, total)`` for a trial, or ``None`` when no total is known.
+
+    A trial with no ``edge_cases`` counts as 0 passed of the task's known total,
+    so an arm that builds less often is not favoured by a smaller denominator.
+    """
+    counts = _dict(record.get("edge_cases"))
+    got, out_of = _num(counts.get("passed")), _num(counts.get("total"))
+    if got is not None and out_of is not None:
+        return int(got), int(out_of)
+    known = totals.get(_str(record.get("task_id")))
+    return None if known is None else (0, known)
+
+
+def _edge_unknown(
+    eligible: dict[PairKey, dict[str, Record]], totals: dict[str, int]
+) -> list[str]:
+    """List trials whose edge-case count is unknown and cannot be inferred."""
+    return sorted(
+        f"{key[2]} {arm}"
+        for key, arms in eligible.items()
+        for arm in ARMS
+        if _edge_count(arms[arm], totals) is None
+    )
+
+
+def _edge_cases(
+    eligible: dict[PairKey, dict[str, Record]], totals: dict[str, int]
+) -> list[str]:
     """Render the edge-case pass rate per arm from ``edge_cases`` counts."""
     lines = [
         "## Edge cases",
         "",
-        "| Arm | Edge-case tests passed | Trials with counts |",
+        "Trials with no edge-case output count as 0 passed of the task's known total.",
+        "",
+        "| Arm | Edge-case tests passed | Trials counted |",
+        "| --- | --- | --- |",
     ]
-    lines.append("| --- | --- | --- |")
     for arm in ARMS:
         passed = total = trials = 0
         for arms in eligible.values():
-            counts = _dict(arms[arm].get("edge_cases"))
-            got, out_of = _num(counts.get("passed")), _num(counts.get("total"))
-            if got is None or out_of is None:
+            count = _edge_count(arms[arm], totals)
+            if count is None:
                 continue
-            passed += int(got)
-            total += int(out_of)
+            passed += count[0]
+            total += count[1]
             trials += 1
         lines.append(f"| {arm} | {_pct(passed, total)} | {trials} |")
     return [*lines, ""]
@@ -715,6 +766,8 @@ def _limits(
     records: list[Record],
     reviews: list[Record],
     excluded: list[tuple[str, str]],
+    unknown_edge: list[str],
+    unmapped: list[str],
     builder_effort: str,
     timeout_seconds: str,
 ) -> list[str]:
@@ -770,6 +823,18 @@ def _limits(
         if _str(r.get("status")) != "OK"
     )
     lines += [f"- {entry}" for entry in bad] if bad else ["None."]
+    lines += ["", "### Edge-case count unknown", ""]
+    lines += (
+        [f"- {entry}: edge-case count unknown" for entry in unknown_edge]
+        if unknown_edge
+        else ["None."]
+    )
+    lines += ["", "### Reviews without a sealed mapping", ""]
+    lines += (
+        [f"- {entry}: review without sealed mapping" for entry in unmapped]
+        if unmapped
+        else ["None."]
+    )
     lines += ["", "### Protocol text leaks found after blinding", ""]
     leaks = _leaks(run_dir)
     lines += [f"- {entry}" for entry in leaks] if leaks else ["None."]
@@ -845,15 +910,28 @@ def build_report(
             "invalid until the run is redone at one frozen commit.",
             "",
         ]
-    lines += _headline(eligible)
-    lines += _edge_cases(eligible)
+    totals = _edge_totals(records)
+    unmapped = sorted(
+        f"{_str(r.get('pair_id'))} {_str(r.get('role'))}"
+        for r in reviews
+        if _str(r.get("pair_id")) not in mappings
+    )
+    lines += _headline(eligible, len(excluded))
+    lines += _edge_cases(eligible, totals)
     lines += _runtime(measurements)
     lines += _review_scores(reviews, mappings)
     lines += _guess_section(reviews, mappings)
     lines += _findings(reviews, mappings)
     lines += _cost(run_dir, records)
     lines += _limits(
-        run_dir, records, reviews, excluded, builder_effort, timeout_seconds
+        run_dir,
+        records,
+        reviews,
+        excluded,
+        _edge_unknown(eligible, totals),
+        unmapped,
+        builder_effort,
+        timeout_seconds,
     )
     lines += _rerun_kit(run_dir)
     return "\n".join(lines).rstrip("\n") + "\n"
