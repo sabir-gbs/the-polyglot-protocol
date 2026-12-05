@@ -1,14 +1,16 @@
 # HTML
 
-Use HTML for document structure and accessible user interface semantics. Pair it
-with CSS for presentation and JavaScript or TypeScript only for behavior that
-cannot be handled declaratively.
+Use HTML for document structure and accessible user interface semantics. Pair
+with [css.md](css.md) for presentation and [typescript.md](typescript.md) /
+[javascript.md](javascript.md) / [react.md](react.md) only for behavior that
+HTML cannot handle declaratively.
 
 ## Standards
 
 - Follow WHATWG HTML living standards and the project's browser matrix.
-- Use semantic elements before generic `div` or `span`.
-- Keep forms, buttons, labels, headings, and landmarks accessible.
+- Use semantic elements (`header`, `nav`, `main`, `section`, `article`, `footer`,
+  `button`, `a`, `dialog`) before generic `div` or `span`.
+- Keep forms, labels, heading hierarchy, and ARIA attributes accessible.
 
 ## Tooling
 
@@ -17,110 +19,117 @@ npm run lint
 npm run build
 ```
 
+Use locally pinned `html-validate` for static `.html` files and
+`eslint-plugin-jsx-a11y` for React/TSX markup.
+
 ## Generation Rules
 
-Keep heading order logical, controls keyboard-operable, images described when
-meaningful, and form errors tied to inputs. Avoid inline event handlers and
-layout tables unless the content is truly tabular.
+Keep heading order logical (`h1` -> `h2` -> `h3` without skipped levels), make
+all controls keyboard-operable, bind every `<label for="...">` (or `htmlFor` in
+JSX) to its input, and never rely on `placeholder` as a label. Avoid inline
+`onclick` handlers and non-tabular layout tables.
 
 ## Source Documentation And Comments
 
 Use HTML comments sparingly for template boundaries, server-rendered insertion
-points, accessibility rationale, and integration hooks. Do not leave large
-commented-out markup. Avoid comments that duplicate visible text or describe
-obvious element names.
+points, and accessibility rationale. Do not leave commented-out markup blocks
+or comments that restate element names.
 
-## Test-First Red Green Refactor
+## Small-Model Failure Traps
 
-For bug fixes and behavior changes, write or identify a failing test first, make
-the smallest change to pass, then refactor with tests green. If a test cannot be
-added, document the manual verification and why automated coverage is not
-practical.
+| Trap | Why It Fails | Exact Fix |
+|---|---|---|
+| `<div onclick="...">` for buttons | No keyboard focus, Enter/Space, or screen-reader role | Use `<button type="button">` |
+| `<button>` inside `<form>` without `type` | Defaults to `type="submit"` and submits unexpectedly | Always set explicit `type="button"` or `type="submit"` |
+| Missing `<label>` / placeholder-only input | Inaccessible; label vanishes on focus | Pair `<label for="id">` (`htmlFor` in JSX) with matching `id` |
+| Broken heading levels (`<h1>` -> `<h4>`) | Breaks assistive navigation outline | Nest headings sequentially (`h1`, `h2`, `h3`) |
+| `target="_blank"` without `rel` | Reverse tabnabbing / opener leak on older browsers | Add `rel="noopener noreferrer"` |
+| Redundant or wrong ARIA (`role="button"` on `<a>`) | Conflicts with native keyboard semantics | Prefer native HTML elements over ARIA patches |
 
-## Refactoring Playbook
+## Idiomatic Code Patterns
 
-- **Characterization Refactor**: capture current behavior with tests before changing legacy, risky, or poorly understood code.
-- **Extract And Isolate**: extract functions, modules, classes, or components only when it reduces duplication, isolates an external system, or clarifies a real boundary.
-- **Rename For Domain Clarity**: rename symbols when names hide intent; keep scope narrow and update tests, docs, and public references deliberately.
-- **Simplify Control Flow**: flatten nested conditionals, remove duplicated branches, and replace clever logic with direct readable logic.
-- **Dead Code And Dependency Pruning**: remove unused code, imports, flags, config, assets, and dependencies only after search and test evidence.
-- **Boundary Refactor**: move validation, serialization, authorization, persistence, and external API calls to explicit boundaries.
-- **Performance Refactor**: optimize for lower complexity, lower allocation, or better I/O only with a measured bottleneck or obvious pathological cost.
-- **Compatibility-Preserving Migration**: add compatibility first, migrate callers or data, verify both paths, then remove the old path in a separate cleanup.
-- **Concurrency Refactor**: introduce async, threads, workers, queues, GPU, or parallelism only after profiling and with cancellation, backpressure, and race tests.
-- **Architecture De-Escalation**: remove unnecessary factories, inheritance, brokers, abstractions, or frameworks when simpler code satisfies the contract.
+```html
+<!-- BAD: clickable div, missing label, implicit submit button, missing alt -->
+<div class="card">
+  <img src="/logo.png">
+  <form>
+    <input placeholder="Email">
+    <div onclick="cancel()">Cancel</div>
+    <button>Save</button>
+  </form>
+</div>
+
+<!-- GOOD: semantic landmarks, explicit labels, accessible error & button types -->
+<article class="card">
+  <img src="/logo.png" alt="Acme Portal" width="120" height="32" />
+  <form method="post" action="/subscribe">
+    <label for="subscriber-email">Email address</label>
+    <input
+      id="subscriber-email"
+      name="email"
+      type="email"
+      autocomplete="email"
+      required
+      aria-describedby="subscriber-email-error"
+    />
+    <p id="subscriber-email-error" role="alert" hidden></p>
+    <button type="button" data-action="cancel">Cancel</button>
+    <button type="submit">Save</button>
+  </form>
+</article>
+```
 
 ## Best Practice Examples
 
 - Bad: use clickable `div` elements for actions. Good: use `button`, `a`,
   labels, headings, and landmarks with accessible names.
 - Bad: place form validation only in placeholder text. Good: use labels,
-  constraints, error text, and server-side validation parity.
-- Bad: build a visual-only document outline. Good: use heading order,
-  meaningful sections, alt text, and keyboard-friendly navigation.
+  native constraints, `aria-describedby` error text, and server-side parity.
+- Bad: omit image dimensions or `alt` text. Good: set `width`/`height` to avoid
+  layout shift (CLS) and provide meaningful `alt` (or `alt=""` for decorative).
 
 ## Project Discovery And Structure
 
-Before generating HTML, inspect templates, components, routing, server-rendering
-or static-generation conventions, accessibility patterns, and browser support.
-Preserve semantic structure, naming conventions, partials/includes, and existing
-data attributes used by scripts or tests.
+Inspect templates, components, routing, SSR/SSG conventions, accessibility
+linters (`html-validate`, `eslint-plugin-jsx-a11y`), and existing `data-*` test
+hooks before editing markup.
 
 ## Design Patterns And Architecture
 
 Use semantic composition, reusable partials/components, progressive enhancement,
-and accessible landmarks. Avoid div-heavy component patterns, hidden behavior
-hooks without documentation, and markup structures that force expensive CSS or
-JavaScript work.
+and accessible landmarks. Avoid div-soup wrappers that force brittle CSS or JS.
+
 ## Algorithmic Complexity And Dynamic Programming
 
-HTML does not implement dynamic programming. Reduce runtime complexity by
-keeping markup semantic, shallow enough for maintainable styling, and compatible
-with progressive enhancement. Avoid repeated duplicate markup that forces
-quadratic JavaScript traversal or expensive CSS selectors. Use data attributes
-only when they support clear, indexed behavior.
+HTML does not implement dynamic programming. Reduce runtime cost by keeping DOM
+depth shallow, avoiding duplicated hidden markup, and using lazy loading
+(`loading="lazy"`) for offscreen media.
 
 ## Senior Architecture Decisions
 
-HTML should express document structure, not distributed architecture. Keep async
-behavior, queues, caching, and retries in the application layer. Use semantic
-markup that supports progressive enhancement, observability hooks such as stable
-data attributes, and accessible loading/error states without duplicating state
-machines in markup.
+HTML expresses document structure, not distributed state. Keep async retries,
+queues, and state machines in the application layer while exposing accessible
+loading (`role="status"`) and error (`role="alert"`) states in markup.
 
 ## Concurrency Parallelism And Hardware Acceleration
 
-HTML has no threads or GPU execution model. Design markup so browser rendering can stay efficient: semantic structure, lazy loading, responsive media, and minimal DOM depth. Use attributes that support JavaScript workers or GPU-backed rendering cleanly, but keep concurrency decisions in JavaScript/TypeScript and rendering decisions in CSS/canvas/WebGL layers.
+Keep DOM trees lean and use `width`/`height`, responsive `srcset`, and `defer`
+scripts so browser parsing, layout, and compositing run smoothly without render
+blocking.
 
+## Verification Gate
 
-## Senior Decision Checklist
+Run the project's locked local HTML/accessibility lint and build scripts (never
+fetch unpinned `npx` packages; if `GATES.md` exists, it replaces this section):
 
-- **Security Threat Modeling And Abuse Cases**: identify trust boundaries, validate all inputs, protect secrets, avoid injection and unsafe deserialization, and apply least privilege for this language surface.
-- **Data Modeling And Persistence**: define ownership, schema or shape, indexes, migrations, serialization, retention, and compatibility before changing stored data.
-- **API Contracts And Compatibility**: preserve public signatures, request/response schemas, events, error formats, pagination, and versioning unless a breaking change is explicit.
-- **Error Handling And Recovery**: separate retryable, user-correctable, and terminal failures; add timeouts, fallback behavior, cleanup, and clear error reporting.
-- **Observability And Operability**: emit useful logs, metrics, traces, correlation IDs, health signals, and runbook notes for production-relevant behavior.
-- **Testing Strategy By Risk**: match tests to risk with unit, integration, property, fuzz, race, load, snapshot, or end-to-end tests as appropriate; avoid mocks that hide contract failures.
-- **Performance Budgets And Profiling**: set budgets for latency, memory, startup, bundle size, query count, render cost, or throughput; profile before optimizing.
-- **Dependency And Supply-Chain Governance**: add dependencies only with justification, lock exact versions, check licenses and vulnerabilities, and prefer standard library or platform APIs.
-- **Configuration And Environment Strategy**: validate config at startup, keep secrets out of source, document defaults, and preserve local/stage/prod parity.
-- **Release Migration And Rollback Strategy**: plan safe rollout, backward compatibility, data backfills, feature flags, rollback paths, and cleanup after migration.
-- **Accessibility And Internationalization**: for user-facing surfaces, support keyboard access, readable text, locale-aware formatting, translation boundaries, and inclusive defaults.
-- **Privacy Compliance And Data Governance**: minimize PII, redact logs, enforce retention/deletion rules, protect consent boundaries, and document audit-sensitive data flows.
+```sh
+npm run lint
+npm run build
+```
 
+## Universal Guardrails
 
-## Final Senior Guardrails
-
-- **Code Review Checklist**: block changes that lack clear correctness, security, test, performance, compatibility, or maintainability evidence.
-- **Refactoring Rules**: refactor only with preserved behavior, small reviewable steps, characterization tests for risky code, and no unrelated churn.
-- **Generated And AI-Assisted Code Rules**: verify generated APIs, dependencies, licenses, and claims against source docs; remove hallucinated options and unused code.
-- **Platform And OS Integration**: handle filesystem, permissions, signals, services, shells, installers, encodings, and platform differences explicitly.
-- **Serialization And Wire Formats**: validate schemas, preserve backward compatibility, define encoding, version formats, and reject malformed input safely.
-- **Time Date Locale And Money**: use timezone-aware UTC internally, handle DST and locale formatting deliberately, and never use binary floats for money.
-- **Resource Lifecycle**: close files, sockets, database handles, locks, processes, and transactions deterministically; support cancellation and cleanup on failure.
-- **Build And Packaging Strategy**: keep builds reproducible, outputs minimal, metadata accurate, artifacts verifiable, and target platforms explicit.
-
-
-## LLM Coding Guardrails
-
-Apply `top-llm-coding-nuances.md` before generating code in this language. Verify APIs, flags, package names, runtime behavior, and tool output against local files or official docs before relying on them. Preserve existing project conventions, avoid speculative rewrites, and choose the shortest reliable supported path. Do not add dependencies, queues, concurrency, GPU paths, migrations, or design patterns without evidence, tests, rollback notes, and documented tradeoffs.
+On demand only (per [small-model-execution-loop.md](../workflow/small-model-execution-loop.md)):
+consult [universal-guardrails.md](universal-guardrails.md) and
+[top-llm-coding-nuances.md](top-llm-coding-nuances.md); always respect hard
+stops in [do-not-generate-policy.md](do-not-generate-policy.md).

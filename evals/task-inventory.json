@@ -1,0 +1,24 @@
+{
+  "tasks": [
+    "01-python-ledger-cli",
+    "02-ts-node-bounded-worker",
+    "03-react-accessible-directory",
+    "04-js-safe-config-merger",
+    "05-rust-log-aggregator",
+    "06-c-tlv-parser",
+    "07-cpp-ring-buffer",
+    "08-go-worker-pool",
+    "09a-java-money-service",
+    "09b-csharp-money-service",
+    "10a-sql-sqlite-ledger",
+    "10b-sql-postgres-ledger",
+    "11-python-cron-window",
+    "12-rust-kv-wal",
+    "13-ts-rate-limiter"
+  ],
+  "held_out_tasks": [
+    "11-python-cron-window",
+    "12-rust-kv-wal",
+    "13-ts-rate-limiter"
+  ]
+}

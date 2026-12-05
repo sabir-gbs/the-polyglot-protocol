@@ -2,55 +2,96 @@
 
 ## Shortest Reliable Path First
 
-Before adding infrastructure, configuring extra services, or debugging a complex path, deeply search for the simplest supported solution. Prefer direct, built-in capabilities when they meet the goal. Example: for RustDesk over Tailscale, enable TCP direct connection on each machine and connect with the literal Tailscale IP before building or troubleshooting a RustDesk ID/relay server path.
+Before adding infrastructure, configuring extra services, or debugging a
+complex path, search for the simplest supported solution. Prefer direct,
+built-in capabilities when they meet the goal. Example: prefer Python's
+standard library (`pathlib`, `argparse`, `subprocess`, `json`) before adding
+third-party CLI or utility dependencies.
 
 ## Project Structure & Module Organization
 
-This is a documentation workspace. Keep the folder organized at all times: group related files, remove temporary files, and give new directories clear names and purpose.
+Keep the repository organized at all times: group related files, remove
+temporary files, and give new directories a clear name and purpose.
 
-Root guides:
+Key directories and guides:
 
-- `docs/languages/python/python.md`: Python runtime, portability, security, and testing guidance.
-- `docs/languages/typescript/typescript.md`: TypeScript and JavaScript runtime, tooling, style, and testing guidance.
-- `language-guidelines.md`: Language selection, default toolchains, and cross-language code generation rules.
-- `docs/languages/`: Individual guidance files for Bash, C, C#, C++, CSS, Dart, Go, HTML, Java, JavaScript, Kotlin, Lua, PHP, Python, R, Ruby, Rust, Shopify Liquid, SQL, Swift, TypeScript, and Zig.
-- `docs/workflow/dev-workflow.md`: Required workflow for add, change, and update requests.
-- `AGENTS.md`: Contributor-facing repository guide and index of rules.
-
-There are no source, test, asset, package, or build directories. If code is added later, use top-level directories such as `src/`, `tests/`, `docs/`, and `assets/`.
+- `SKILL.md`: Portable skill entrypoint.
+- `AGENTS.md`: Root contributor and agent entrypoint.
+- `docs/language-guidelines.md`: Language selection, default toolchains, and
+  cross-language code generation rules.
+- `docs/languages/`: Individualized guidance for 22 languages, matching
+  human-readable `<language>/readme.md` guides, shared
+  `docs/languages/universal-guardrails.md`, operational governance files, and
+  deep guides (`docs/languages/python/python.md`,
+  `docs/languages/typescript/typescript.md`).
+- `docs/workflow/dev-workflow.md`: Operating workflow for add, change, and
+  update requests.
+- `adapters/`: Lightweight entrypoints and READMEs for Codex, Claude Code, and
+  OpenCode.
+- `scripts/`: Zero-dependency Python validation and installation CLIs.
+- `tests/`: Automated `pytest` test suite for repository scripts.
+- `assets/`: Repository documentation visuals.
 
 ## Guidance Documents & Rules
 
-Check guidance before changing files. Use `docs/workflow/dev-workflow.md` for the operating process, `language-guidelines.md` for language choice and default toolchains, the relevant file under `docs/languages/` before generating language-specific code, `docs/languages/python/python.md` for Python code and scripts, and `docs/languages/typescript/typescript.md` only when TypeScript or JavaScript is required. When adding rule documents, reference them here.
+Check guidance before changing files. Use `docs/workflow/dev-workflow.md` for
+the operating process, `docs/language-guidelines.md` for language choice and
+default toolchains, `docs/languages/universal-guardrails.md` for shared
+standards, the relevant file under `docs/languages/` before generating
+language-specific code, `docs/languages/python/python.md` for Python code and
+scripts, and `docs/languages/typescript/typescript.md` when TypeScript or
+JavaScript is required. When adding rule documents, reference them here and in
+`docs/languages/index.md`.
 
 ## Build, Test, and Development Commands
 
-No project build system is configured. Use documentation checks before submitting changes:
+Run local validation and tests before submitting changes:
 
 ```sh
 python scripts/validate-workspace.py
-find . -maxdepth 2 -type f | sort
-python -m pip --version
+python -m pytest tests/ -v
 ```
 
-Use `python scripts/validate-workspace.py` as the primary local validation command. Use `find` to confirm contents. Use runtime checks when relevant: `python --version`, `node --version`, or `npm --version`.
+When `ruff` and `mypy` are installed in the project `.venv`, also run:
+
+```sh
+python -m ruff format --check scripts tests
+python -m ruff check scripts tests
+python -m mypy --strict scripts tests
+```
 
 ## Coding Style & Naming Conventions
 
-Write Markdown with concise headings, direct instructions, and fenced command blocks. Use kebab-case for new filenames, such as `agent-notes.md` or `build-script.py`; never put dates in filenames. Prefer ASCII punctuation and avoid machine-specific absolute paths.
+Write Markdown with concise headings, direct instructions, and fenced command
+blocks. Use kebab-case for documentation and script filenames, such as
+`agent-notes.md` or `validate-workspace.py`; never put dates in filenames. Use
+standard Python `snake_case` (`test_<module>.py`, `conftest.py`) under
+`tests/`. Prefer ASCII punctuation and avoid machine-specific absolute paths.
 
-Use Python as the default language for repository scripts. Script work must follow `docs/languages/python/python.md`, `language-guidelines.md`, and `docs/workflow/dev-workflow.md`. Use platform-native languages for platform code such as WordPress PHP or Shopify Liquid, but keep operational automation in Python unless existing repo tooling clearly provides a better path.
+Use Python as the default language for repository scripts. Script work must
+follow `docs/languages/python/python.md`, `docs/language-guidelines.md`, and
+`docs/workflow/dev-workflow.md`. Use platform-native languages for platform
+code such as WordPress PHP or Shopify Liquid, while keeping operational
+automation in Python unless existing repo tooling clearly provides a better
+path.
 
 ## Testing Guidelines
 
-There is no automated test suite. For documentation-only changes, verify Markdown structure, links, headings, commands, and file references. If code is introduced, add tests beside the code or under `tests/`, use descriptive kebab-case filenames, and document the test command here.
+Add or update `pytest` tests under `tests/` whenever changing behavior in
+`scripts/`. For documentation-only changes, run
+`python scripts/validate-workspace.py` to verify structure, headings, naming,
+and internal Markdown link integrity.
 
 ## Commit & Pull Request Guidelines
 
-This directory has no Git history, so no repository-specific commit convention can be inferred. Use short, imperative commit subjects when Git is initialized, such as `Add repository contributor guide`.
-
-Pull requests should include a summary, reason for the change, files touched, and verification performed. Link related issues when available. Include screenshots only for rendered documentation or future user interfaces.
+Use short, imperative commit subjects (for example, `Harden skill installer
+path validation`). Pull requests should include a summary, reason for the
+change, files touched, validation output, and any intentional `N/A` decisions.
+Include screenshots only for rendered documentation or user interfaces.
 
 ## Agent-Specific Instructions
 
-Read `docs/workflow/dev-workflow.md` before making add, change, script, or update requests in this workspace. Treat unsupported workflow steps as explicit `N/A` items with evidence rather than inventing build, deployment, or Git actions.
+Read `SKILL.md` and `docs/workflow/dev-workflow.md` before making add, change,
+script, or update requests in this workspace. Treat unsupported workflow steps
+as explicit `N/A` items with evidence rather than inventing build, deployment,
+or browser checks.

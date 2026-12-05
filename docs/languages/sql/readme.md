@@ -2,7 +2,7 @@
 
 Purpose: Schemas, migrations, queries, views, indexes, and persistence contracts.
 
-Use this README as the human-readable summary for `sql.md`. The full rules live in `../sql.md`.
+Use this README as the human-readable summary for `../sql.md`.
 
 ## Quality Controls
 
@@ -29,4 +29,5 @@ Use this README as the human-readable summary for `sql.md`. The full rules live 
 - Full language guide: `../sql.md`
 - Decision matrix: `../decision-matrix.md`
 - Hard stops: `../do-not-generate-policy.md`
+- Universal guardrails: `../universal-guardrails.md`
 - LLM guardrails: `../top-llm-coding-nuances.md`

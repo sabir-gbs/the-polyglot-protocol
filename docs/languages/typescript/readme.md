@@ -2,7 +2,7 @@
 
 Purpose: Preferred JavaScript-family product code, services, packages, and frontend apps.
 
-Use this README as the human-readable summary for `typescript.md`. The full rules live in `../typescript.md`.
+Use this README as the human-readable summary for `../typescript.md`.
 
 ## Quality Controls
 
@@ -29,4 +29,5 @@ Use this README as the human-readable summary for `typescript.md`. The full rule
 - Full language guide: `../typescript.md`
 - Decision matrix: `../decision-matrix.md`
 - Hard stops: `../do-not-generate-policy.md`
+- Universal guardrails: `../universal-guardrails.md`
 - LLM guardrails: `../top-llm-coding-nuances.md`

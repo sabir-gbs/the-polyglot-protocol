@@ -2,7 +2,7 @@
 
 Purpose: Services, CLIs, networking tools, and simple concurrent systems.
 
-Use this README as the human-readable summary for `go.md`. The full rules live in `../go.md`.
+Use this README as the human-readable summary for `../go.md`.
 
 ## Quality Controls
 
@@ -29,4 +29,5 @@ Use this README as the human-readable summary for `go.md`. The full rules live i
 - Full language guide: `../go.md`
 - Decision matrix: `../decision-matrix.md`
 - Hard stops: `../do-not-generate-policy.md`
+- Universal guardrails: `../universal-guardrails.md`
 - LLM guardrails: `../top-llm-coding-nuances.md`

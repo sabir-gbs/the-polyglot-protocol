@@ -2,7 +2,7 @@
 
 Purpose: Low-level systems, embedded, ABI, and resource-constrained code.
 
-Use this README as the human-readable summary for `c.md`. The full rules live in `../c.md`.
+Use this README as the human-readable summary for `../c.md`.
 
 ## Quality Controls
 
@@ -29,4 +29,5 @@ Use this README as the human-readable summary for `c.md`. The full rules live in
 - Full language guide: `../c.md`
 - Decision matrix: `../decision-matrix.md`
 - Hard stops: `../do-not-generate-policy.md`
+- Universal guardrails: `../universal-guardrails.md`
 - LLM guardrails: `../top-llm-coding-nuances.md`

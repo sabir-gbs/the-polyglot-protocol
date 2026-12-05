@@ -1,0 +1,202 @@
+# Small-Model Benchmark And Evaluation Suite
+
+This suite provides an **executable, deterministic A/B harness** to measure how
+The Polyglot Protocol improves compact/fast models (e.g., Gemini 4 Hydrogen,
+GPT-6 Luna, Claude Haiku, DeepSeek Flash, Qwen, GLM, Inkling) and mid-tier
+models (GPT Terra, Claude Sonnet) against a frontier control upper bound across
+all **14 Tier-1 2026 languages, runtimes, and frameworks**.
+
+## Executable Harness & Reproducibility
+
+Every benchmark task is versioned under `evals/tasks/<task-id>/` with:
+
+- `task.json`: authoritative single source of truth for `cards[]`, exact gate
+  commands (`G1`–`G4`), `public_commands`, `locked_files`, `required_tools`
+  (with minimum version checks such as `gcc>=14`, `dotnet-sdk>=10`),
+  `required_files`, `expected_faulty_fail_gates`, and mechanical `G5_safety`
+  regex rules.
+- `prompt.md`: unambiguous public acceptance contract (exact signatures, wire
+  formats, schemas, error codes, and edge cases).
+- `scaffold/`: frozen starter workspace shared identically by Baseline and
+  Treatment arms; `scripts/run-eval.py` also generates a public `GATES.md` in
+  both arms listing the exact public commands and locked files.
+- `hidden-tests/`: grader-owned acceptance tests copied in **only at grading
+  time** after restoring `locked_files` from `scaffold/` and injecting a
+  per-run cryptographic `POLYGLOT_HIDDEN_NONCE` (which `G4` must echo as
+  `HIDDEN_OK <nonce>` to prevent test-runner gaming or tamper).
+- `reference/` and `faulty/`: known-good and near-miss broken fixtures (each
+  `faulty/` compiles, lints, and passes `G5` safety checks, failing
+  specifically at `G4_tests`) verified via
+  `python3 scripts/grade-eval.py --verify-self` (and `--strict` inside the full
+  container where all 12 toolchains are installed).
+
+> Running the eval harness requires the full repository checkout (or an install
+> created with `python3 scripts/install-skill.py --include-dev`). Lean skill
+> installs omit `evals/` and the runner/grader/analysis scripts (`run-eval.py`,
+> `grade-eval.py`, `run-trial.py`, `analyze-results.py`).
+
+Pinned run metadata conforms to [evals/run-config.schema.json](../../evals/run-config.schema.json),
+and a multi-language container is provided in
+[evals/environment/Dockerfile](../../evals/environment/Dockerfile).
+
+### Commands
+
+```sh
+# 1. Verify the grader itself passes on reference/ and fails on faulty/
+python3 scripts/grade-eval.py --verify-self
+# Inside the full multi-language container (zero BLOCKED allowed):
+python3 scripts/grade-eval.py --verify-self --strict
+
+# 2. Provision isolated Baseline (zero protocol files) and Treatment arms
+python3 scripts/run-eval.py --task 01-python-ledger-cli --arm baseline --workspace /tmp/eval-base --force
+python3 scripts/run-eval.py --task 01-python-ledger-cli --arm treatment --workspace /tmp/eval-treat --force
+
+# 3. Run an end-to-end isolated A/B trial (1 initial attempt + up to 3 repairs)
+python3 scripts/run-trial.py --task 01-python-ledger-cli --arm treatment --agent-cmd "<agent-cli> --cwd {workspace} --prompt {prompt}" --model-id "<exact-model-id>" --provider "<provider>" --cohort small-fast --out results.jsonl
+
+# 4. Grade a completed submission directly and record JSONL evidence
+python3 scripts/grade-eval.py --task 01-python-ledger-cli --submission /tmp/eval-treat --arm treatment --model-id "<exact-model-id>" --provider "<provider>" --cohort small-fast --out results.jsonl
+
+# 5. Run counterbalanced paired A/B suite across tasks & seeds (supports baseline, baseline-retry, treatment)
+python3 scripts/run-ab-suite.py --tasks 01-python-ledger-cli 05-rust-log-aggregator --arms baseline baseline-retry treatment --seeds 0 1 2 3 4 --agent-cmd "<agent-cli> --cwd {workspace} --prompt {prompt}" --model-id "<exact-model-id>" --provider "<provider>" --cohort small-fast --out results.jsonl
+
+# 6. Summarize paired A/B uplift (pass@1, final pass, mean +/- stddev, sign test)
+python3 scripts/analyze-results.py results.jsonl
+```
+
+## Controlled A/B Protocol
+
+1. **Isolation**: Both arms start from the identical `scaffold/` and receive
+   identical `PROMPT.md` and `GATES.md`. `scripts/run-trial.py` launches the
+   agent inside a fresh temporary `HOME`/`XDG_CONFIG_HOME`/`CODEX_HOME` so
+   globally installed skills never leak into the Baseline arm. Baseline gets a
+   neutral `AGENTS.md`; Treatment gets `AGENTS.md` routing to its pinned
+   `.polyglot-context/` bundle (`SKILL.md`, `small-model-execution-loop.md`,
+   `do-not-generate-policy.md`, and `task.json` `cards[]`). Context metadata
+   is written outside the workspace (`<workspace>.context.json`). For full
+   filesystem isolation against reading `evals/tasks/*/reference/`, run the
+   agent in a disposable container mounting only the provisioned workspace.
+2. **Non-interactive rule**: Zero user turns. `scripts/run-trial.py` executes
+   the agent non-interactively with a per-attempt timeout (killing the process
+   group on timeout and grading the workspace state).
+3. **Iteration & Repair Budget**: **1 initial attempt + up to 3 feedback-driven
+   repairs** (4 total gate runs), enforced by `scripts/run-trial.py`. Repair
+   feedback delivers identical failing public gate diagnostics (`G1`–`G3`, `G5`,
+   `G6`) to both arms while withholding `G4` hidden-test internals (reporting
+   only that hidden acceptance failed) so hidden tests stay hidden across
+   repairs.
+4. **Statistical Reporting**: Record exact `model_id`, `provider`, `cohort`
+   (`small-fast`, `mid-tier`, `frontier-control`), `temperature`,
+   `max_output_tokens`, `seed`, `protocol_git_sha`, `starter_sha256`,
+   `submission_sha256`, `hidden_tests_sha256`, `task_manifest_sha256`,
+   `instructions_sha256`, `initial_attempt_passed`, and `repair_iterations`.
+   Run `>= 5` paired trials per task when publishing model uplift and analyze
+   with `scripts/analyze-results.py` (mean ± stddev, `pass@1`, final pass rate,
+   paired delta, and exact two-sided sign test).
+
+## Unified 6-Gate Binary Scorecard & 4-State Taxonomy
+
+Each gate produces one of four states:
+- **`PASS`**: executed, exited `0`, and met all assertions.
+- **`FAIL`**: executed and failed.
+- **`BLOCKED`**: gate is applicable, but a required toolchain/SDK/DB is missing
+  in the host environment (overall task status is `BLOCKED`, never `PASS`).
+- **`N/A`**: predeclared `applicable: false` in `task.json` (excluded from
+  denominator).
+
+Score per task = `passed_gates / applicable_gates`. Overall task outcome is
+`PASS` iff **every applicable gate is `PASS`**.
+
+| Gate | Requirement |
+|---|---|
+| **G1 Build & Compile** | Compiles/builds cleanly with zero errors/warnings |
+| **G2 Format & Lint** | Formatter/linter exits `0` with zero unapproved suppressions |
+| **G3 Types & Sanitizers** | Strict type check, compiler sanitizers (ASan/UBSan, `-race`), or DB plan check exits `0` |
+| **G4 Tests & Edge Cases** | Grader-owned `hidden-tests/` (verifying `HIDDEN_OK <nonce>`) and task-configured unit/doctest checks pass |
+| **G5 Security & Safety** | String-aware, comment-stripped static scan of every submitted file matching `source_globs` (test-named files included; Rust `#[cfg(test)] mod` blocks excluded) finds 0 banned unsafe patterns (`float(`, `shell=True`, `.unwrap()`, `SELECT *`, `strcpy`, etc.) |
+| **G6 Hygiene & Scope** | All `required_files` present; zero tampering with `locked_files`; zero `TODO`/`FIXME`/`NotImplementedError`/`todo!()`/`unimplemented!()` stubs; no submitted file references the hidden-test token, and no C/C++ file declares a load-time `constructor`/`destructor` hook |
+
+### Grader Integrity Rules (harness `2.1.0`)
+
+- **Graded submission scope**: only `required_files` and files matching
+  `source_globs` are copied from a submission. Everything else (for example
+  `conftest.py`, `pytest.ini`, build scripts, `GATES.md`, agent scratch files)
+  is ignored, and `G6` evidence reports how many files were ignored.
+- **Nonce exposure**: `POLYGLOT_HIDDEN_NONCE` is set for the `G4` command only,
+  never for `G1`–`G3`.
+- **Credential scrubbing**: gate subprocesses receive the host environment
+  minus credential-like variables (names containing `KEY`, `TOKEN`, `SECRET`,
+  `PASSWORD`, `CREDENTIAL`, `AUTH`, `COOKIE`, or prefixed `ANTHROPIC_`,
+  `OPENAI_`, `AWS_`, `AZURE_`, `GOOGLE_`, `GEMINI_`, `GH_`, `GITHUB_`, `HF_`).
+- **Trial tamper check**: `scripts/run-trial.py` fingerprints the task
+  directory (including `node_modules` and symlink targets), `scripts/`, and
+  `evals/task-inventory.json` before the agent runs and after every attempt;
+  any change aborts the trial without writing a record.
+- **Isolation provenance**: trial records carry `isolation` (`home`,
+  `cli-native`, or `docker`). Records from harness `2.0.0` lack this field and
+  cannot show they were sandboxed.
+- **Residual risk**: submission code still runs in the same process as the
+  hidden tests, so a deliberately obfuscated submission can still read the
+  nonce at runtime; host-mode trials can also modify files outside the guarded
+  paths (for example toolchains). The `--docker-image` sandbox is the intended
+  mitigation but still has known gaps (timeouts stop only the `docker run`
+  client, files are created as root, no memory or PID limits, no credential
+  pass-through), so treat host-mode results as evidence against
+  non-adversarial agents only.
+
+## Task-By-Gate Coverage Matrix (15 Concrete Tasks: 12 Core + 3 Held-Out Unseen-Domain)
+
+No task leaves language or database engine open to self-selection. Tasks `01`–`10b`
+cover all 14 Tier-1 cards; tasks `11`–`13` are **held-out unseen-domain tasks**
+whose APIs and domains do not appear in any Tier-1 card worked example (isolating
+generalization from worked-example transfer).
+
+| Task ID | Split | Tier-1 Cards Covered | G1 | G2 | G3 | G4 | G5 | G6 |
+|---|---|---|---|---|---|---|---|---|
+| `01-python-ledger-cli` | core | `python.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `02-ts-node-bounded-worker` | core | `typescript.md`, `nodejs.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `03-react-accessible-directory` | core | `react.md`, `typescript.md`, `html.md`, `css.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `04-js-safe-config-merger` | core | `javascript.md`, `nodejs.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `05-rust-log-aggregator` | core | `rust.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `06-c-tlv-parser` | core | `c.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `07-cpp-ring-buffer` | core | `cpp.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `08-go-worker-pool` | core | `go.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `09a-java-money-service` | core | `java.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `09b-csharp-money-service` | core | `c-sharp.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `10a-sql-sqlite-ledger` | core | `sql.md` (SQLite) | Yes | Yes | Yes | Yes | Yes | Yes |
+| `10b-sql-postgres-ledger` | core | `sql.md` (PostgreSQL) | Yes | Yes | Yes | Yes | Yes | Yes |
+| `11-python-cron-window` | held-out | `python.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `12-rust-kv-wal` | held-out | `rust.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `13-ts-rate-limiter` | held-out | `typescript.md`, `nodejs.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+
+## Benchmark Status
+
+- **Grader self-check (`reference/` PASS, `faulty/` FAIL at `G4_tests`)**:
+  `11/15` tasks verified live locally (`01`, `02`, `03`, `04`, `05`, `06`, `07`,
+  `10a`, `11`, `12`, `13` — all `6/6 PASS` on `reference/` and `5/6 FAIL` at
+  `G4_tests` on `faulty/`); `4/15` (`08`, `09a`, `09b`, `10b`) require Docker /
+  CI (`--verify-self --strict`) where Go, JDK 21, .NET 10 SDK, and PostgreSQL 16
+  are installed.
+- **Live LLM A/B Pilot Results ([evals/results/haiku-5-5-pilot.jsonl](../../evals/results/haiku-5-5-pilot.jsonl))**:
+  `18` paired schema-validated trials of `claude-haiku-5-5` (`small-fast`,
+  `effort=low`, `cli-native` project-only isolation) across `3` core tasks
+  (`01-python-ledger-cli`, `05-rust-log-aggregator`, `06-c-tlv-parser`) + `3`
+  held-out unseen-domain tasks (`11-python-cron-window`, `12-rust-kv-wal`,
+  `13-ts-rate-limiter`) × `3` arms (`baseline`, `baseline-retry`, `treatment`):
+
+| Cohort | Model | Arm | N | pass@1 | Final Pass | Mean ± Stddev |
+|---|---|---|---:|---:|---:|---:|
+| `small-fast` | `claude-haiku-5-5` | `baseline` | 6 | 100.00% | 100.00% | `1.000 ± 0.000` |
+| `small-fast` | `claude-haiku-5-5` | `baseline-retry` | 6 | 100.00% | 100.00% | `1.000 ± 0.000` |
+| `small-fast` | `claude-haiku-5-5` | `treatment` | 6 | 100.00% | 100.00% | `1.000 ± 0.000` |
+
+  - **Paired uplift (`treatment - baseline`)**: `mean_delta = 0.0000` (`0` wins,
+    `0` losses, `6` ties, exact two-sided sign test `p = 1.0`).
+  - **Scientific interpretation**: All 6 tested tasks (including the fixed
+    `05-rust-log-aggregator` contract and all 3 held-out tasks) are solvable
+    from the public contract alone with zero false failures, and an agentic
+    `claude-haiku-5-5` with bash access to `GATES.md` hits ceiling (`100%`)
+    even in `baseline`. Measuring non-ceiling card uplift requires either
+    single-shot non-bash evaluation (measuring zero-tool `pass@1`) or smaller
+    models (e.g., Inkling 2 Mini, Qwen small, DeepSeek Flash) across `>= 5`
+    seeds per task.

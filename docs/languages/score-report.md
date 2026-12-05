@@ -1,34 +1,43 @@
-# Language Guidance Score Report
+# Language Guidance Status Report
 
 ## Current Status
 
-Score: `100/100`
+- Structural & contract validation: `PASS`
+- Executable eval grader self-check (`reference/` PASS, `faulty/` FAIL at `G4_tests`):
+  `11/15` verified live locally (`01`–`07`, `10a`, `11`–`13` all `6/6 PASS`);
+  `4/15` (`08`, `09a`, `09b`, `10b`) require `evals/environment/Dockerfile`
+  with `--verify-self --strict`
+- Live LLM A/B pilot (`evals/results/haiku-5-5-pilot.jsonl`): `18` paired
+  trials (`claude-haiku-5-5`, 3 core + 3 held-out × `baseline` /
+  `baseline-retry` / `treatment`) — `100%` pass across all 3 arms (`delta = 0.0`,
+  agentic ceiling effect; see `docs/evals/small-model-benchmarks.md`)
 
-## Validation Command
+## Validation Commands
 
 ```sh
-python scripts/validate-workspace.py
-python scripts/validate-language-guidance.py
+python3 scripts/validate-workspace.py
+python3 scripts/validate-language-guidance.py
+python3 scripts/grade-eval.py --verify-self
+python3 -m pytest tests/ -v
 ```
 
 ## Coverage
 
-- Individualized language files: `22/22`
-- Human-readable language README files: `22/22`
-- Operational language governance files: `11/11`
-- Required language sections: present
-- Test-first red-green-refactor sections: present
-- Refactoring playbook sections: present
-- Best-practice example sections: present
-- Senior decision labels: present
-- Final senior guardrail labels: present
-- LLM coding guardrails: present
-- Filename policy: kebab-case, no dates
-- Workspace validation: present
-- One-line installer: present
+- Individualized language and runtime/framework guides: `24/24` (`14` Tier-1 + `10` Tier-2)
+- Tier-1 small-model optimized cards (traps, idiomatic code patterns, executable
+  verification gates, `<= 260`-line compact limit): `14/14`
+- Human-readable language/runtime README files: `24/24`
+- Operational language governance files: `13/13`
+- Executable eval task packages (`evals/tasks/*`): `15/15` (`12` core covering all 14 Tier-1 cards + `3` held-out unseen-domain tasks)
+- Small-model execution loop (`docs/workflow/small-model-execution-loop.md`): present
+- Small-model benchmark suite (`docs/evals/small-model-benchmarks.md`): present
+- Shared universal guardrails (`docs/languages/universal-guardrails.md`): present
+- Markdown link and backtick path integrity: checked
+- Skill frontmatter and adapter entrypoints: checked
+- Automated test suite (`tests/`): present
 
 ## Notes
 
-This report is valid when the workspace validator returns `workspace validation:
-PASS` and the language validator returns `language guidance validation: PASS`.
-Update this file whenever required sections, labels, or language files change.
+Structural validation certifies contract conformance, not empirical LLM uplift.
+Publish empirical uplift scores only from recorded `results.jsonl` runs
+conforming to `evals/run-config.schema.json`.

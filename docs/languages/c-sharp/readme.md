@@ -2,7 +2,7 @@
 
 Purpose: .NET applications, services, libraries, and Unity code.
 
-Use this README as the human-readable summary for `c-sharp.md`. The full rules live in `../c-sharp.md`.
+Use this README as the human-readable summary for `../c-sharp.md`.
 
 ## Quality Controls
 
@@ -29,4 +29,5 @@ Use this README as the human-readable summary for `c-sharp.md`. The full rules l
 - Full language guide: `../c-sharp.md`
 - Decision matrix: `../decision-matrix.md`
 - Hard stops: `../do-not-generate-policy.md`
+- Universal guardrails: `../universal-guardrails.md`
 - LLM guardrails: `../top-llm-coding-nuances.md`

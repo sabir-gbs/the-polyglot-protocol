@@ -1,0 +1,16 @@
+{
+  "name": "eval-js-config-merger",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "node --check src/merge-config.js && node --check test/merge-config.test.js",
+    "lint": "eslint src/merge-config.js test/merge-config.test.js",
+    "typecheck": "tsc -p jsconfig.json --noEmit",
+    "test": "node --test test/merge-config.test.js"
+  },
+  "devDependencies": {
+    "@types/node": "22.15.3",
+    "eslint": "9.26.0",
+    "typescript": "5.8.3"
+  }
+}

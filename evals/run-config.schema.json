@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sabir-gbs/the-polyglot-protocol/evals/run-config.schema.json",
+  "title": "Polyglot Protocol Eval Run Record",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "harness_version",
+    "protocol_git_sha",
+    "starter_sha256",
+    "submission_sha256",
+    "hidden_tests_sha256",
+    "task_manifest_sha256",
+    "instructions_sha256",
+    "date",
+    "task_id",
+    "arm",
+    "model_id",
+    "provider",
+    "cohort",
+    "temperature",
+    "max_output_tokens",
+    "seed",
+    "trials",
+    "loaded_files",
+    "initial_attempt_passed",
+    "repair_iterations",
+    "overall_status",
+    "passed_gates",
+    "applicable_gates",
+    "gates"
+  ],
+  "properties": {
+    "harness_version": { "type": "string", "minLength": 1 },
+    "protocol_git_sha": { "type": "string", "pattern": "^[0-9a-f]{7,40}(?:-dirty)?$" },
+    "starter_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "submission_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "hidden_tests_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "task_manifest_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "instructions_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "date": { "type": "string", "format": "date-time" },
+    "task_id": { "type": "string", "minLength": 1 },
+    "pair_id": { "type": ["string", "null"] },
+    "isolation": {
+      "type": ["string", "null"],
+      "enum": ["home", "cli-native", "docker", null]
+    },
+    "arm": {
+      "type": "string",
+      "enum": ["baseline", "baseline-retry", "treatment", "reference", "faulty"]
+    },
+    "model_id": { "type": "string", "minLength": 1 },
+    "provider": { "type": "string", "minLength": 1 },
+    "cohort": { "type": "string", "enum": ["small-fast", "mid-tier", "frontier-control", "self-check"] },
+    "temperature": { "type": "number", "minimum": 0, "maximum": 2 },
+    "max_output_tokens": { "type": "integer", "minimum": 256 },
+    "seed": { "type": ["integer", "null"] },
+    "trials": { "type": "integer", "minimum": 1 },
+    "loaded_files": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "initial_attempt_passed": { "type": "integer", "minimum": 0, "maximum": 6 },
+    "repair_iterations": { "type": "integer", "minimum": 0, "maximum": 3 },
+    "overall_status": { "type": "string", "enum": ["PASS", "FAIL", "BLOCKED"] },
+    "passed_gates": { "type": "integer", "minimum": 0, "maximum": 6 },
+    "applicable_gates": { "type": "integer", "minimum": 1, "maximum": 6 },
+    "gates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "G1_build",
+        "G2_lint",
+        "G3_types_sanitizers",
+        "G4_tests",
+        "G5_safety",
+        "G6_hygiene"
+      ],
+      "properties": {
+        "G1_build": { "$ref": "#/$defs/gate" },
+        "G2_lint": { "$ref": "#/$defs/gate" },
+        "G3_types_sanitizers": { "$ref": "#/$defs/gate" },
+        "G4_tests": { "$ref": "#/$defs/gate" },
+        "G5_safety": { "$ref": "#/$defs/gate" },
+        "G6_hygiene": { "$ref": "#/$defs/gate" }
+      }
+    }
+  },
+  "$defs": {
+    "gate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "command", "exit_code", "evidence"],
+      "properties": {
+        "status": { "type": "string", "enum": ["PASS", "FAIL", "BLOCKED", "N/A"] },
+        "command": { "type": "string" },
+        "exit_code": { "type": ["integer", "null"] },
+        "evidence": { "type": "string" }
+      }
+    }
+  }
+}

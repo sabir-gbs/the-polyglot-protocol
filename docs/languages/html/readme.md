@@ -2,7 +2,7 @@
 
 Purpose: Semantic document structure and accessible UI foundations.
 
-Use this README as the human-readable summary for `html.md`. The full rules live in `../html.md`.
+Use this README as the human-readable summary for `../html.md`.
 
 ## Quality Controls
 
@@ -29,4 +29,5 @@ Use this README as the human-readable summary for `html.md`. The full rules live
 - Full language guide: `../html.md`
 - Decision matrix: `../decision-matrix.md`
 - Hard stops: `../do-not-generate-policy.md`
+- Universal guardrails: `../universal-guardrails.md`
 - LLM guardrails: `../top-llm-coding-nuances.md`

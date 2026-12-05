@@ -1,0 +1,73 @@
+{
+  "id": "09b-csharp-money-service",
+  "title": "C# Immutable Multi-Currency Money Service",
+  "cards": [
+    "docs/languages/c-sharp.md"
+  ],
+  "locked_files": [
+    "MoneyEval.csproj",
+    "Program.cs"
+  ],
+  "source_globs": [
+    "src/**/*.cs"
+  ],
+  "required_files": [
+    "src/Money.cs",
+    "src/CurrencyConverter.cs"
+  ],
+  "expected_faulty_fail_gates": [
+    "G4_tests"
+  ],
+  "public_commands": [
+    "dotnet build MoneyEval.csproj -warnaserror",
+    "dotnet format MoneyEval.csproj --verify-no-changes"
+  ],
+  "banned_patterns": [
+    {
+      "pattern": "\\.Result\\b",
+      "reason": "blocking .Result on Task prohibited"
+    },
+    {
+      "pattern": "\\.Wait\\s*\\(",
+      "reason": "blocking .Wait() on Task prohibited"
+    },
+    {
+      "pattern": "\\bdouble\\b",
+      "reason": "binary double prohibited for currency"
+    },
+    {
+      "pattern": "\\basync\\s+void\\b",
+      "reason": "async void prohibited"
+    }
+  ],
+  "gates": {
+    "G1_build": {
+      "applicable": true,
+      "required_tools": [
+        "dotnet-sdk>=10"
+      ],
+      "command": "dotnet build MoneyEval.csproj -warnaserror"
+    },
+    "G2_lint": {
+      "applicable": true,
+      "required_tools": [
+        "dotnet-sdk>=10"
+      ],
+      "command": "dotnet format MoneyEval.csproj --verify-no-changes"
+    },
+    "G3_types_sanitizers": {
+      "applicable": true,
+      "required_tools": [
+        "dotnet-sdk>=10"
+      ],
+      "command": "dotnet build MoneyEval.csproj -warnaserror /p:Nullable=enable /p:AnalysisLevel=latest-recommended"
+    },
+    "G4_tests": {
+      "applicable": true,
+      "required_tools": [
+        "dotnet-sdk>=10"
+      ],
+      "command": "dotnet build MoneyEval.csproj -warnaserror && dotnet run --project MoneyEval.csproj --no-build"
+    }
+  }
+}

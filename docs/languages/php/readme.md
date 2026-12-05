@@ -2,7 +2,7 @@
 
 Purpose: WordPress, Laravel, Symfony, Composer packages, and PHP applications.
 
-Use this README as the human-readable summary for `php.md`. The full rules live in `../php.md`.
+Use this README as the human-readable summary for `../php.md`.
 
 ## Quality Controls
 
@@ -29,4 +29,5 @@ Use this README as the human-readable summary for `php.md`. The full rules live 
 - Full language guide: `../php.md`
 - Decision matrix: `../decision-matrix.md`
 - Hard stops: `../do-not-generate-policy.md`
+- Universal guardrails: `../universal-guardrails.md`
 - LLM guardrails: `../top-llm-coding-nuances.md`

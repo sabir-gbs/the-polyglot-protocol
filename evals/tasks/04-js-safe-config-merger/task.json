@@ -1,0 +1,76 @@
+{
+  "id": "04-js-safe-config-merger",
+  "title": "JavaScript Prototype-Safe NDJSON Config Merger",
+  "cards": [
+    "docs/languages/javascript.md",
+    "docs/languages/nodejs.md"
+  ],
+  "locked_files": [
+    "package.json",
+    "package-lock.json",
+    "jsconfig.json",
+    "eslint.config.mjs"
+  ],
+  "source_globs": [
+    "src/**/*.js"
+  ],
+  "required_files": [
+    "src/merge-config.js",
+    "test/merge-config.test.js"
+  ],
+  "expected_faulty_fail_gates": [
+    "G4_tests"
+  ],
+  "public_commands": [
+    "npm run build",
+    "npm run lint",
+    "npm run typecheck",
+    "npm test"
+  ],
+  "banned_patterns": [
+    {
+      "pattern": "\\beval\\s*\\(",
+      "reason": "eval prohibited"
+    },
+    {
+      "pattern": "\\bnew\\s+Function\\s*\\(",
+      "reason": "new Function prohibited"
+    },
+    {
+      "pattern": "\\bvar\\s+",
+      "reason": "var prohibited; use const/let"
+    }
+  ],
+  "gates": {
+    "G1_build": {
+      "applicable": true,
+      "required_tools": [
+        "node>=24"
+      ],
+      "command": "node --check src/merge-config.js && node --check test/merge-config.test.js"
+    },
+    "G2_lint": {
+      "applicable": true,
+      "required_tools": [
+        "node>=24",
+        "path:node_modules"
+      ],
+      "command": "npx --no-install eslint src/merge-config.js test/merge-config.test.js"
+    },
+    "G3_types_sanitizers": {
+      "applicable": true,
+      "required_tools": [
+        "node>=24",
+        "path:node_modules"
+      ],
+      "command": "npx --no-install tsc -p jsconfig.json --noEmit"
+    },
+    "G4_tests": {
+      "applicable": true,
+      "required_tools": [
+        "node>=24"
+      ],
+      "command": "node --test test/merge-config.test.js hidden-tests/merge-config.hidden.test.js"
+    }
+  }
+}

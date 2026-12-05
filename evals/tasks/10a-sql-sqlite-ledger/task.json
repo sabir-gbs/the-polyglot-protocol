@@ -1,0 +1,70 @@
+{
+  "id": "10a-sql-sqlite-ledger",
+  "title": "SQLite Idempotent Migration & Keyset-Paginated Report",
+  "cards": [
+    "docs/languages/sql.md"
+  ],
+  "locked_files": [],
+  "source_globs": [
+    "sql/**/*.sql"
+  ],
+  "required_files": [
+    "sql/up.sql",
+    "sql/down.sql",
+    "sql/query.sql"
+  ],
+  "expected_faulty_fail_gates": [
+    "G4_tests"
+  ],
+  "public_commands": [
+    "sqlite3 :memory: \".bail on\" \".read sql/up.sql\" \".read sql/up.sql\" \".read sql/down.sql\" \".read sql/down.sql\" \".read sql/up.sql\""
+  ],
+  "banned_patterns": [
+    {
+      "pattern": "(?i)SELECT\\s+\\*",
+      "reason": "SELECT * prohibited"
+    },
+    {
+      "pattern": "(?i)\\bOFFSET\\b",
+      "reason": "OFFSET pagination prohibited; use keyset cursor"
+    },
+    {
+      "pattern": "(?i)\\b(?:FLOAT|REAL|DOUBLE)\\b",
+      "reason": "floating-point money prohibited"
+    },
+    {
+      "pattern": "(?i)=\\s*NULL\\b",
+      "reason": "= NULL bug; use IS NULL"
+    }
+  ],
+  "gates": {
+    "G1_build": {
+      "applicable": true,
+      "required_tools": [
+        "sqlite3"
+      ],
+      "command": "sqlite3 :memory: \".bail on\" \".read sql/up.sql\" \".read sql/up.sql\" \".read sql/down.sql\" \".read sql/down.sql\" \".read sql/up.sql\""
+    },
+    "G2_lint": {
+      "applicable": true,
+      "required_tools": [
+        "python3"
+      ],
+      "command": "python3 hidden_tests/verify_sqlite.py --lint-only"
+    },
+    "G3_types_sanitizers": {
+      "applicable": true,
+      "required_tools": [
+        "python3"
+      ],
+      "command": "python3 hidden_tests/verify_sqlite.py --explain-only"
+    },
+    "G4_tests": {
+      "applicable": true,
+      "required_tools": [
+        "python3"
+      ],
+      "command": "python3 hidden_tests/verify_sqlite.py --full"
+    }
+  }
+}

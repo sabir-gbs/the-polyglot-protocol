@@ -1,0 +1,162 @@
+"""Tests for ``scripts/validate-language-guidance.py``."""
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+import pytest
+from conftest import REPO_ROOT, load_script
+
+vlg = load_script("validate-language-guidance.py")
+
+
+@pytest.mark.parametrize(
+    ("filename", "expected"),
+    [
+        ("python.md", True),
+        ("c-sharp.md", True),
+        ("shopify-liquid.md", True),
+        ("validate-workspace.py", True),
+        ("Python.md", False),
+        ("my_lang.md", False),
+        ("my lang.md", False),
+    ],
+)
+def test_is_kebab_case(filename: str, expected: bool) -> None:
+    assert vlg.is_kebab_case(filename) is expected
+
+
+def test_repo_language_guidance_passes() -> None:
+    errors: list[str] = vlg.validate_language_guidance(REPO_ROOT)
+    assert errors == []
+
+
+def test_missing_language_file_is_reported(tmp_path: Path) -> None:
+    shutil.copytree(REPO_ROOT / "docs", tmp_path / "docs")
+    (tmp_path / "docs" / "languages" / "rust.md").unlink()
+
+    errors: list[str] = vlg.validate_language_guidance(tmp_path)
+    assert any("missing language files" in err and "rust.md" in err for err in errors)
+
+
+def test_missing_universal_guardrails_label_is_reported(tmp_path: Path) -> None:
+    shutil.copytree(REPO_ROOT / "docs", tmp_path / "docs")
+    ug_path = tmp_path / "docs" / "languages" / "universal-guardrails.md"
+    ug_text = ug_path.read_text(encoding="utf-8").replace(
+        "Characterization Refactor", ""
+    )
+    ug_path.write_text(ug_text, encoding="utf-8")
+
+    errors: list[str] = vlg.validate_language_guidance(tmp_path)
+    assert any("Characterization Refactor" in err for err in errors)
+
+
+def test_missing_universal_guardrails_reference_in_language_file(
+    tmp_path: Path,
+) -> None:
+    shutil.copytree(REPO_ROOT / "docs", tmp_path / "docs")
+    go_path = tmp_path / "docs" / "languages" / "go.md"
+    go_text = go_path.read_text(encoding="utf-8").replace(
+        "universal-guardrails.md", "missing-file.md"
+    )
+    go_path.write_text(go_text, encoding="utf-8")
+
+    errors: list[str] = vlg.validate_language_guidance(tmp_path)
+    assert any("go.md" in err and "universal-guardrails.md" in err for err in errors)
+
+
+def test_missing_index_link_is_reported(tmp_path: Path) -> None:
+    shutil.copytree(REPO_ROOT / "docs", tmp_path / "docs")
+    idx_path = tmp_path / "docs" / "languages" / "index.md"
+    idx_text = idx_path.read_text(encoding="utf-8").replace("(zig.md)", "(other.md)")
+    idx_path.write_text(idx_text, encoding="utf-8")
+
+    errors: list[str] = vlg.validate_language_guidance(tmp_path)
+    assert any("index.md: missing link to zig.md" in err for err in errors)
+
+
+def test_tier_1_rejects_comment_only_and_ellipsis_gates(tmp_path: Path) -> None:
+    shutil.copytree(REPO_ROOT / "docs", tmp_path / "docs")
+    sql_path = tmp_path / "docs" / "languages" / "sql.md"
+    sql_text = sql_path.read_text(encoding="utf-8")
+    head, tail = sql_text.split("## Verification Gate", 1)
+    _, after_gate = tail.split("## Universal Guardrails", 1)
+    comment_only = (
+        head
+        + "## Verification Gate\n\n```sh\n# just a comment\n```\n\n"
+        + "## Universal Guardrails"
+        + after_gate
+    )
+    sql_path.write_text(comment_only, encoding="utf-8")
+
+    c_path = tmp_path / "docs" / "languages" / "c.md"
+    c_text = c_path.read_text(encoding="utf-8")
+    c_path.write_text(c_text.replace("cmake --build build", "cc ..."), encoding="utf-8")
+
+    errors: list[str] = vlg.validate_language_guidance(tmp_path)
+    assert any("sql.md" in err and "only comments" in err for err in errors)
+    assert any("c.md" in err and "ellipsis" in err for err in errors)
+
+
+def test_tier_1_line_budget_is_enforced(tmp_path: Path) -> None:
+    shutil.copytree(REPO_ROOT / "docs", tmp_path / "docs")
+    py_path = tmp_path / "docs" / "languages" / "python.md"
+    bloated = py_path.read_text(encoding="utf-8") + ("\nextra line" * 200)
+    py_path.write_text(bloated, encoding="utf-8")
+
+    errors: list[str] = vlg.validate_language_guidance(tmp_path)
+    assert any("exceeds Tier-1 compact line limit" in err for err in errors)
+
+
+def test_tier_1_missing_small_model_sections_are_reported(tmp_path: Path) -> None:
+    shutil.copytree(REPO_ROOT / "docs", tmp_path / "docs")
+    react_path = tmp_path / "docs" / "languages" / "react.md"
+    stripped = (
+        react_path.read_text(encoding="utf-8")
+        .replace("| Trap |", "| Item |")
+        .replace("## Verification Gate", "## Checks")
+    )
+    react_path.write_text(stripped, encoding="utf-8")
+
+    errors: list[str] = vlg.validate_language_guidance(tmp_path)
+    assert any("| Trap |" in err for err in errors)
+    assert any("Verification Gate" in err for err in errors)
+
+
+def test_malformed_eval_manifest_is_rejected(tmp_path: Path) -> None:
+    bad_manifest: dict[str, object] = {
+        "id": "01-python-ledger-cli",
+        "cards": 123,
+        "gates": {
+            "G1_build": {"applicable": True, "command": None},
+            "G2_lint": {"applicable": "yes", "command": "echo ok"},
+            "G3_types_sanitizers": {"applicable": True, "command": "echo ..."},
+            "G4_tests": {"applicable": True, "command": ""},
+        },
+        "locked_files": ["../escape.txt"],
+        "banned_patterns": [{"pattern": "[unclosed-regex", "reason": "bad"}],
+    }
+    errors, covered = vlg._validate_eval_manifest(
+        REPO_ROOT, "01-python-ledger-cli", bad_manifest
+    )
+    assert covered == set()
+    assert any("cards must be a non-empty list" in err for err in errors)
+    assert any("G1_build" in err for err in errors)
+    assert any("G2_lint.applicable must be a boolean" in err for err in errors)
+    assert any("G3_types_sanitizers" in err for err in errors)
+    assert any("G4_tests" in err for err in errors)
+    assert any("locked_files" in err for err in errors)
+    assert any("invalid regex in banned_patterns" in err for err in errors)
+
+
+def test_unexpected_extra_eval_task_directory_is_rejected(tmp_path: Path) -> None:
+    shutil.copytree(REPO_ROOT / "docs", tmp_path / "docs")
+    shutil.copytree(REPO_ROOT / "evals", tmp_path / "evals")
+    extra = tmp_path / "evals" / "tasks" / "99-extra-unlisted"
+    extra.mkdir()
+    errors: list[str] = vlg.check_eval_suite(tmp_path)
+    assert any(
+        "unexpected eval task directories" in err and "99-extra-unlisted" in err
+        for err in errors
+    )

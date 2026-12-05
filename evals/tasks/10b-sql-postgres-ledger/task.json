@@ -1,0 +1,72 @@
+{
+  "id": "10b-sql-postgres-ledger",
+  "title": "PostgreSQL Idempotent Migration & Keyset-Paginated Report",
+  "cards": [
+    "docs/languages/sql.md"
+  ],
+  "locked_files": [],
+  "source_globs": [
+    "sql/**/*.sql"
+  ],
+  "required_files": [
+    "sql/up.sql",
+    "sql/down.sql",
+    "sql/query.sql"
+  ],
+  "expected_faulty_fail_gates": [
+    "G4_tests"
+  ],
+  "public_commands": [
+    "psql \"$TEST_DATABASE_URL\" -v ON_ERROR_STOP=1 -f sql/up.sql -f sql/up.sql"
+  ],
+  "banned_patterns": [
+    {
+      "pattern": "(?i)SELECT\\s+\\*",
+      "reason": "SELECT * prohibited"
+    },
+    {
+      "pattern": "(?i)\\bOFFSET\\b",
+      "reason": "OFFSET pagination prohibited"
+    },
+    {
+      "pattern": "(?i)\\b(?:FLOAT|DOUBLE\\s+PRECISION|REAL)\\b",
+      "reason": "floating-point money prohibited"
+    }
+  ],
+  "gates": {
+    "G1_build": {
+      "applicable": true,
+      "required_tools": [
+        "psql",
+        "python3",
+        "env:TEST_DATABASE_URL"
+      ],
+      "command": "python3 hidden_tests/verify_postgres.py --migrate-only"
+    },
+    "G2_lint": {
+      "applicable": true,
+      "required_tools": [
+        "python3"
+      ],
+      "command": "python3 hidden_tests/verify_postgres.py --lint-only"
+    },
+    "G3_types_sanitizers": {
+      "applicable": true,
+      "required_tools": [
+        "psql",
+        "python3",
+        "env:TEST_DATABASE_URL"
+      ],
+      "command": "python3 hidden_tests/verify_postgres.py --explain-only"
+    },
+    "G4_tests": {
+      "applicable": true,
+      "required_tools": [
+        "psql",
+        "python3",
+        "env:TEST_DATABASE_URL"
+      ],
+      "command": "python3 hidden_tests/verify_postgres.py --full"
+    }
+  }
+}

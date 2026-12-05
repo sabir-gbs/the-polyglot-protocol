@@ -1,0 +1,80 @@
+{
+  "id": "02-ts-node-bounded-worker",
+  "title": "TypeScript + Node.js Bounded-Concurrency Fetch Worker",
+  "cards": [
+    "docs/languages/typescript.md",
+    "docs/languages/nodejs.md"
+  ],
+  "locked_files": [
+    "package.json",
+    "package-lock.json",
+    "tsconfig.json",
+    "eslint.config.mjs"
+  ],
+  "source_globs": [
+    "src/**/*.ts"
+  ],
+  "required_files": [
+    "src/worker.ts",
+    "test/worker.test.ts"
+  ],
+  "expected_faulty_fail_gates": [
+    "G4_tests"
+  ],
+  "public_commands": [
+    "npm run build",
+    "npm run lint",
+    "npm run typecheck",
+    "npm test"
+  ],
+  "banned_patterns": [
+    {
+      "pattern": ":\\s*any\\b",
+      "reason": "explicit any prohibited"
+    },
+    {
+      "pattern": "@ts-ignore",
+      "reason": "@ts-ignore prohibited"
+    },
+    {
+      "pattern": "\\bas\\s+Promise<",
+      "reason": "unchecked JSON Promise cast prohibited"
+    },
+    {
+      "pattern": "execSync\\s*\\(",
+      "reason": "blocking execSync prohibited"
+    }
+  ],
+  "gates": {
+    "G1_build": {
+      "applicable": true,
+      "required_tools": [
+        "node>=24"
+      ],
+      "command": "node --check src/worker.ts && node --check test/worker.test.ts"
+    },
+    "G2_lint": {
+      "applicable": true,
+      "required_tools": [
+        "node>=24",
+        "path:node_modules"
+      ],
+      "command": "npx --no-install eslint src/worker.ts test/worker.test.ts"
+    },
+    "G3_types_sanitizers": {
+      "applicable": true,
+      "required_tools": [
+        "node>=24",
+        "path:node_modules"
+      ],
+      "command": "npx --no-install tsc --noEmit"
+    },
+    "G4_tests": {
+      "applicable": true,
+      "required_tools": [
+        "node>=24"
+      ],
+      "command": "node --experimental-strip-types --test test/worker.test.ts hidden-tests/worker.hidden.test.ts"
+    }
+  }
+}

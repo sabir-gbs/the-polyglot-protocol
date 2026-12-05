@@ -2,7 +2,7 @@
 
 Purpose: Systems code, cross-compilation, low-level tooling, and explicit memory work.
 
-Use this README as the human-readable summary for `zig.md`. The full rules live in `../zig.md`.
+Use this README as the human-readable summary for `../zig.md`.
 
 ## Quality Controls
 
@@ -29,4 +29,5 @@ Use this README as the human-readable summary for `zig.md`. The full rules live 
 - Full language guide: `../zig.md`
 - Decision matrix: `../decision-matrix.md`
 - Hard stops: `../do-not-generate-policy.md`
+- Universal guardrails: `../universal-guardrails.md`
 - LLM guardrails: `../top-llm-coding-nuances.md`

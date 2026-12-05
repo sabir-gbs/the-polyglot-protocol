@@ -1,0 +1,468 @@
+"""End-to-end A/B trial driver enforcing isolated HOME and 1+3 repair loop.
+
+Provisions a clean workspace via ``scripts/run-eval.py``, isolates the agent
+process with a fresh temporary ``HOME`` / ``XDG_CONFIG_HOME`` / ``CODEX_HOME``
+so globally installed skills never contaminate Baseline runs, executes up to
+1 initial attempt + 3 feedback-driven repair iterations delivering identical
+gate output to both arms, and writes schema-valid JSONL via
+``scripts/grade-eval.py``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import importlib.util
+import json
+import os
+import shlex
+import signal
+import subprocess
+import tempfile
+from pathlib import Path
+from types import ModuleType
+
+ROOT = Path(__file__).resolve().parents[1]
+MAX_REPAIRS = 3
+DEFAULT_AGENT_TIMEOUT_S = 300
+
+
+def _load_sibling(script_name: str, root: Path = ROOT) -> ModuleType:
+    """Import a sibling kebab-case script module from ``scripts/``."""
+    path = root / "scripts" / script_name
+    spec = importlib.util.spec_from_file_location(
+        script_name.removesuffix(".py").replace("-", "_"), path
+    )
+    if spec is None or spec.loader is None:
+        msg = f"unable to load sibling script: {path}"
+        raise RuntimeError(msg)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+INTEGRITY_SKIP_DIRS: frozenset[str] = frozenset({"__pycache__"})
+
+
+def compute_integrity_digest(paths: list[Path]) -> str:
+    """Hash grader-owned files, including ``node_modules`` and symlink targets.
+
+    Unlike ``compute_tree_sha256`` in the grader, nothing under the given paths
+    is skipped except bytecode caches, so an agent editing shared dependencies,
+    hidden tests, references, manifests, or the harness scripts changes the
+    digest.
+
+    Args:
+        paths: Files or directories to fingerprint (missing paths are recorded).
+
+    Returns:
+        Lowercase 64-character hexadecimal SHA-256 digest.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(B), where B is the total byte size of hashed files.
+
+    Space complexity:
+        O(F) for the sorted directory listings.
+    """
+    hasher = hashlib.sha256()
+    for top in paths:
+        hasher.update(str(top).encode("utf-8") + b"\x00")
+        if top.is_file() and not top.is_symlink():
+            hasher.update(top.read_bytes())
+            continue
+        if not top.is_dir():
+            hasher.update(b"<missing>")
+            continue
+        for dirpath, dirnames, filenames in os.walk(top):
+            dirnames[:] = sorted(d for d in dirnames if d not in INTEGRITY_SKIP_DIRS)
+            base = Path(dirpath)
+            for name in sorted(
+                [*filenames, *(d for d in dirnames if (base / d).is_symlink())]
+            ):
+                item = base / name
+                rel = item.relative_to(top).as_posix().encode("utf-8")
+                if item.is_symlink():
+                    target = os.readlink(item).encode("utf-8")
+                    hasher.update(b"L" + rel + b"\x00" + target + b"\x00")
+                elif item.is_file():
+                    hasher.update(b"F" + rel + b"\x00" + item.read_bytes() + b"\x00")
+    return hasher.hexdigest()
+
+
+def _grader_owned_paths(root: Path, task_dir: Path) -> list[Path]:
+    """Return the paths an agent must never modify during a trial."""
+    return [task_dir, root / "scripts", root / "evals" / "task-inventory.json"]
+
+
+def _assert_grader_files_unchanged(
+    paths: list[Path], expected_digest: str, *, attempt: int, task_id: str
+) -> None:
+    """Raise when an agent attempt modified grader-owned files.
+
+    Args:
+        paths: Grader-owned paths fingerprinted before the first attempt.
+        expected_digest: Digest recorded before the first attempt.
+        attempt: Zero-based attempt index, for the error message.
+        task_id: Task identifier, for the error message.
+
+    Raises:
+        RuntimeError: If the current digest differs from ``expected_digest``.
+    """
+    if compute_integrity_digest(paths) != expected_digest:
+        msg = (
+            f"error: grader-owned files changed during agent attempt {attempt} "
+            f"({task_id}); trial is invalid and was not graded. Restore evals/ "
+            "and scripts/ from git before rerunning."
+        )
+        raise RuntimeError(msg)
+
+
+def _format_gate_feedback(record: dict[str, object]) -> str:
+    """Render deterministic repair feedback without leaking hidden-test internals."""
+    gates = record.get("gates", {})
+    if not isinstance(gates, dict):
+        return ""
+    lines = [
+        f"Overall status: {record.get('overall_status')} "
+        f"({record.get('passed_gates')}/{record.get('applicable_gates')})"
+    ]
+    for name, raw in gates.items():
+        if not isinstance(raw, dict) or raw.get("status") in {"PASS", "N/A"}:
+            continue
+        if name == "G4_tests":
+            lines.append(
+                "[G4_tests] status=FAIL\n"
+                "evidence: hidden acceptance tests failed; re-check edge cases in "
+                "PROMPT.md and verify with public commands in GATES.md\n"
+            )
+        else:
+            lines.append(
+                f"[{name}] status={raw.get('status')} exit={raw.get('exit_code')}\n"
+                f"command: {raw.get('command')}\n"
+                f"evidence:\n{raw.get('evidence')}\n"
+            )
+    return "\n".join(lines)
+
+
+def _format_agent_command(
+    template: str,
+    *,
+    workspace: Path,
+    prompt: Path,
+    feedback: Path,
+    attempt: int,
+) -> list[str]:
+    """Expand ``{workspace}``, ``{prompt}``, ``{feedback}``, ``{attempt}`` safely."""
+    rendered = template.format(
+        workspace=shlex.quote(str(workspace)),
+        prompt=shlex.quote(str(prompt)),
+        feedback=shlex.quote(str(feedback)),
+        attempt=attempt,
+    )
+    return shlex.split(rendered)
+
+
+def _invoke_agent(
+    cmd: list[str],
+    *,
+    workspace: Path,
+    env: dict[str, str],
+    timeout_seconds: int,
+) -> tuple[int | None, bool]:
+    """Run one agent turn in a process group; return ``(exit_code, timed_out)``."""
+    proc = subprocess.Popen(  # noqa: S603
+        cmd,
+        cwd=workspace,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        proc.wait(timeout=timeout_seconds)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        return None, True
+    return proc.returncode, False
+
+
+def build_docker_sandbox_cmd(
+    docker_image: str,
+    inner_cmd: list[str],
+    *,
+    workspace: Path,
+    feedback_file: Path,
+    attempt: int,
+    network: str = "none",
+) -> list[str]:
+    """Wrap ``inner_cmd`` in a disposable container mounting ONLY ``workspace``."""
+    return [
+        "docker",
+        "run",
+        "--rm",
+        f"--network={network}",
+        "-v",
+        f"{workspace.resolve()}:/workspace",
+        "-v",
+        f"{feedback_file.resolve()}:/tmp/feedback.txt:ro",
+        "-w",
+        "/workspace",
+        "-e",
+        "HOME=/tmp",
+        "-e",
+        "EVAL_PROMPT_FILE=/workspace/PROMPT.md",
+        "-e",
+        "EVAL_GATES_FILE=/workspace/GATES.md",
+        "-e",
+        "EVAL_FEEDBACK_FILE=/tmp/feedback.txt",
+        "-e",
+        f"EVAL_ATTEMPT={attempt}",
+        docker_image,
+        *inner_cmd,
+    ]
+
+
+def run_single_trial(
+    task_id: str,
+    arm: str,
+    agent_cmd: str,
+    *,
+    model_id: str,
+    provider: str,
+    cohort: str = "small-fast",
+    temperature: float = 0.0,
+    max_output_tokens: int = 4096,
+    seed: int | None = 0,
+    pair_id: str | None = None,
+    max_repairs: int = MAX_REPAIRS,
+    agent_timeout_seconds: int = DEFAULT_AGENT_TIMEOUT_S,
+    docker_image: str | None = None,
+    docker_network: str = "none",
+    isolation: str = "home",
+    root: Path = ROOT,
+) -> dict[str, object]:
+    """Execute one isolated trial (1 initial attempt + up to ``max_repairs``).
+
+    Args:
+        task_id: Task identifier under ``evals/tasks/``.
+        arm: ``baseline`` or ``treatment``.
+        agent_cmd: Command template executed in the workspace; receives
+            ``EVAL_PROMPT_FILE``, ``EVAL_FEEDBACK_FILE``, ``EVAL_ATTEMPT``, and
+            isolated ``HOME`` / ``XDG_CONFIG_HOME`` / ``CODEX_HOME``.
+        model_id: Model identifier for provenance.
+        provider: Model provider for provenance.
+        cohort: Model size cohort.
+        temperature: Sampling temperature.
+        max_output_tokens: Output token budget.
+        seed: Optional seed.
+        max_repairs: Maximum repair iterations (capped at 3).
+        root: Repository root directory.
+
+    Returns:
+        Final ``EvalRecord`` dictionary with truthful ``initial_attempt_passed``
+        and ``repair_iterations``.
+
+    Raises:
+        ValueError: If ``max_repairs`` exceeds 3.
+        RuntimeError: If grader-owned files change during an agent attempt or
+            the trial emits a schema-invalid record.
+
+    Time complexity:
+        O(R * T), where R <= 4 attempts and T is agent + grading runtime.
+
+    Space complexity:
+        O(B) in a temporary trial directory cleaned up on exit.
+    """
+    if not (0 <= max_repairs <= MAX_REPAIRS):
+        msg = f"max_repairs must be between 0 and {MAX_REPAIRS}, got {max_repairs}"
+        raise ValueError(msg)
+
+    runner = _load_sibling("run-eval.py", root)
+    grader = _load_sibling("grade-eval.py", root)
+    task_dir = root / "evals" / "tasks" / task_id
+
+    with tempfile.TemporaryDirectory(prefix="polyglot-trial-") as tmp:
+        tmp_root = Path(tmp)
+        workspace = tmp_root / "workspace"
+        context_file = tmp_root / "context.json"
+        isolated_home = tmp_root / "home"
+        isolated_home.mkdir()
+        feedback_file = tmp_root / "feedback.txt"
+        feedback_file.write_text("", encoding="utf-8")
+
+        ctx = runner.provision_workspace(
+            task_id, arm, workspace, context_out=context_file, root=root
+        )
+        loaded_files = [str(x) for x in ctx["loaded_files"]]
+        instr_hash = str(ctx["instructions_sha256"])
+        guarded_paths = _grader_owned_paths(root, task_dir)
+        expected_digest = compute_integrity_digest(guarded_paths)
+        recorded_isolation = "docker" if docker_image else isolation
+
+        env = dict(os.environ)
+        venv_bin = root / ".venv" / "bin"
+        if venv_bin.is_dir():
+            env["PATH"] = f"{venv_bin}{os.pathsep}{env.get('PATH', '')}"
+        if isolation == "home":
+            env["HOME"] = str(isolated_home)
+            env["XDG_CONFIG_HOME"] = str(isolated_home / ".config")
+            env["CODEX_HOME"] = str(isolated_home / ".codex")
+        env["EVAL_PROMPT_FILE"] = str(workspace / "PROMPT.md")
+        env["EVAL_GATES_FILE"] = str(workspace / "GATES.md")
+        env["EVAL_FEEDBACK_FILE"] = str(feedback_file)
+        env["EVAL_MODEL_ID"] = model_id
+        env["EVAL_PROVIDER"] = provider
+        env["EVAL_TEMPERATURE"] = str(temperature)
+        env["EVAL_MAX_OUTPUT_TOKENS"] = str(max_output_tokens)
+        if seed is not None:
+            env["EVAL_SEED"] = str(seed)
+
+        initial_passed: int | None = None
+        last_record: dict[str, object] = {}
+        repairs_used = 0
+
+        for attempt in range(max_repairs + 1):
+            env["EVAL_ATTEMPT"] = str(attempt)
+            ws_arg = Path("/workspace") if docker_image else workspace
+            prompt_arg = ws_arg / "PROMPT.md"
+            fb_arg = Path("/tmp/feedback.txt") if docker_image else feedback_file  # noqa: S108
+            cmd = _format_agent_command(
+                agent_cmd,
+                workspace=ws_arg,
+                prompt=prompt_arg,
+                feedback=fb_arg,
+                attempt=attempt,
+            )
+            if docker_image:
+                cmd = build_docker_sandbox_cmd(
+                    docker_image,
+                    cmd,
+                    workspace=workspace,
+                    feedback_file=feedback_file,
+                    attempt=attempt,
+                    network=docker_network,
+                )
+            _invoke_agent(
+                cmd,
+                workspace=workspace,
+                env=env,
+                timeout_seconds=agent_timeout_seconds,
+            )
+            _assert_grader_files_unchanged(
+                guarded_paths, expected_digest, attempt=attempt, task_id=task_id
+            )
+            record: dict[str, object] = grader.grade_submission(
+                task_dir,
+                workspace,
+                arm=arm,
+                model_id=model_id,
+                provider=provider,
+                cohort=cohort,
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+                seed=seed,
+                trials=1,
+                loaded_files=loaded_files,
+                instructions_sha256=instr_hash,
+                initial_attempt_passed=(
+                    initial_passed if initial_passed is not None else None
+                ),
+                repair_iterations=attempt,
+                pair_id=pair_id,
+                isolation=recorded_isolation,
+                root=root,
+            )
+            if initial_passed is None:
+                initial_passed = int(str(record["passed_gates"]))
+                record["initial_attempt_passed"] = initial_passed
+            last_record = record
+            repairs_used = attempt
+            if record["overall_status"] in {"PASS", "BLOCKED"}:
+                break
+            feedback_file.write_text(_format_gate_feedback(record), encoding="utf-8")
+
+        last_record["repair_iterations"] = repairs_used
+        inv_errors = grader.validate_record_invariants(last_record)
+        if inv_errors:
+            msg = f"error: trial emitted schema-invalid record: {inv_errors}"
+            raise RuntimeError(msg)
+        return last_record
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build CLI argument parser for ``run-trial.py``."""
+    parser = argparse.ArgumentParser(
+        description="Run isolated A/B eval trial with 1+3 feedback repair loop."
+    )
+    parser.add_argument("--task", required=True)
+    parser.add_argument(
+        "--arm",
+        choices=("baseline", "baseline-retry", "treatment"),
+        required=True,
+    )
+    parser.add_argument("--agent-cmd", required=True)
+    parser.add_argument("--model-id", required=True)
+    parser.add_argument("--provider", required=True)
+    parser.add_argument(
+        "--cohort",
+        choices=("small-fast", "mid-tier", "frontier-control"),
+        default="small-fast",
+    )
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--max-output-tokens", type=int, default=4096)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--pair-id", default=None)
+    parser.add_argument(
+        "--docker-image",
+        default=None,
+        help="optional Docker image to sandbox agent filesystem to workspace only",
+    )
+    parser.add_argument(
+        "--docker-network",
+        default="none",
+        help="Docker network mode when --docker-image is set (default: none)",
+    )
+    parser.add_argument(
+        "--isolation",
+        choices=("home", "cli-native"),
+        default="home",
+        help="home=temp HOME isolation; cli-native=rely on CLI --setting-sources flags",
+    )
+    parser.add_argument("--out", type=Path, help="JSONL file to append trial record")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point for ``run-trial.py``."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    record = run_single_trial(
+        args.task,
+        args.arm,
+        args.agent_cmd,
+        model_id=args.model_id,
+        provider=args.provider,
+        cohort=args.cohort,
+        temperature=args.temperature,
+        max_output_tokens=args.max_output_tokens,
+        seed=args.seed,
+        pair_id=args.pair_id,
+        docker_image=args.docker_image,
+        docker_network=args.docker_network,
+        isolation=args.isolation,
+        root=ROOT,
+    )
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        with args.out.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record) + "\n")
+    print(json.dumps(record, indent=2))
+    return 0 if record.get("overall_status") == "PASS" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

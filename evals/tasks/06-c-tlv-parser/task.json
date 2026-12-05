@@ -1,0 +1,65 @@
+{
+  "id": "06-c-tlv-parser",
+  "title": "C23 Bounds-Checked Binary TLV Frame Parser",
+  "cards": [
+    "docs/languages/c.md"
+  ],
+  "locked_files": [
+    "include/tlv.h",
+    "include/test_check.h"
+  ],
+  "source_globs": [
+    "src/**/*.c"
+  ],
+  "required_files": [
+    "src/tlv.c",
+    "tests/test_tlv.c"
+  ],
+  "expected_faulty_fail_gates": [
+    "G4_tests"
+  ],
+  "public_commands": [
+    "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Iinclude -c src/tlv.c -o build_tlv.o",
+    "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude src/tlv.c tests/test_tlv.c -o test_tlv_san && ./test_tlv_san"
+  ],
+  "banned_patterns": [
+    {
+      "pattern": "\\b(?:strcpy|strcat|sprintf|gets)\\s*\\(",
+      "reason": "unbounded C string function prohibited"
+    },
+    {
+      "pattern": "\\*\\s*\\(\\s*(?:const\\s+)?uint(?:16|32|64)_t\\s*\\*",
+      "reason": "unaligned/aliasing pointer cast UB prohibited"
+    }
+  ],
+  "gates": {
+    "G1_build": {
+      "applicable": true,
+      "required_tools": [
+        "gcc>=14"
+      ],
+      "command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Iinclude -c src/tlv.c -o build_tlv.o"
+    },
+    "G2_lint": {
+      "applicable": true,
+      "required_tools": [
+        "gcc>=14"
+      ],
+      "command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wstrict-prototypes -Iinclude -fsyntax-only src/tlv.c"
+    },
+    "G3_types_sanitizers": {
+      "applicable": true,
+      "required_tools": [
+        "gcc>=14"
+      ],
+      "command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude src/tlv.c tests/test_tlv.c -o test_tlv_san && ./test_tlv_san"
+    },
+    "G4_tests": {
+      "applicable": true,
+      "required_tools": [
+        "gcc>=14"
+      ],
+      "command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude src/tlv.c tests/test_tlv.c -o test_tlv_san && ./test_tlv_san && gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude src/tlv.c hidden_tests/test_hidden_tlv.c -o test_tlv_hidden && ./test_tlv_hidden"
+    }
+  }
+}

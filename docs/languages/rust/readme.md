@@ -2,7 +2,7 @@
 
 Purpose: Systems software, CLIs, services, WebAssembly, and safe performance-critical code.
 
-Use this README as the human-readable summary for `rust.md`. The full rules live in `../rust.md`.
+Use this README as the human-readable summary for `../rust.md`.
 
 ## Quality Controls
 
@@ -29,4 +29,5 @@ Use this README as the human-readable summary for `rust.md`. The full rules live
 - Full language guide: `../rust.md`
 - Decision matrix: `../decision-matrix.md`
 - Hard stops: `../do-not-generate-policy.md`
+- Universal guardrails: `../universal-guardrails.md`
 - LLM guardrails: `../top-llm-coding-nuances.md`

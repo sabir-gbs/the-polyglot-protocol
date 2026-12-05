@@ -14,8 +14,8 @@ script runner.
 |---|---|
 | WordPress plugin or theme behavior | PHP |
 | Shopify storefront theme | Shopify Liquid, HTML, CSS, JavaScript |
-| Browser application | TypeScript, HTML, CSS |
-| Node.js service or package | TypeScript |
+| Browser application | TypeScript, React (when using React), HTML, CSS |
+| Node.js service, worker, or package | TypeScript + Node.js (`nodejs.md`) |
 | iOS or macOS app | Swift |
 | Android app | Kotlin |
 | Database schema/query/migration | SQL |

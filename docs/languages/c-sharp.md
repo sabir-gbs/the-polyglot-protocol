@@ -5,123 +5,147 @@ repositories that already use the .NET ecosystem.
 
 ## Runtime And Project Management
 
-- Use current .NET LTS, currently `.NET 10.0.8`, unless the project targets a
-  specific supported runtime.
-- Preserve solution layout, project files, and package management conventions.
-- Enable nullable reference types for new projects.
+- Target current .NET LTS (`.NET 10+`) for new projects; otherwise preserve the
+  project's `<TargetFramework>`.
+- Enable `<Nullable>enable</Nullable>`, `<TreatWarningsAsErrors>true</TreatWarningsAsErrors>`,
+  and `<AnalysisLevel>latest-recommended</AnalysisLevel>` on new projects.
+- Preserve solution layout, `.csproj` settings, and NuGet lockfiles.
 
 ## Tooling
 
 ```sh
 dotnet --info
 dotnet restore
-dotnet format
-dotnet test
+dotnet format --verify-no-changes
+dotnet build --no-restore -warnaserror
+dotnet test --no-build
 ```
 
 ## Generation Rules
 
-Use async APIs correctly, propagate cancellation tokens, keep public contracts
-stable, and avoid reflection-heavy or dynamic code unless justified. Use
-structured logging and dependency injection only where the project already does.
+Use `async`/`await` end-to-end, accept and propagate `CancellationToken` on all
+async boundaries, dispose `IDisposable`/`IAsyncDisposable` via `using`/`await using`,
+and prefer immutable `record`s and `decimal` for money. Never block async code
+with `.Result` or `.Wait()`.
 
 ## Source Documentation And Comments
 
-Use XML documentation comments for public classes, methods, records,
-properties, events, and library APIs. Document cancellation behavior, exceptions,
-nullability, threading, and side effects. Use inline comments for intent,
-workarounds, and non-obvious framework behavior; avoid repeating method names.
+Use XML doc comments (`///`) for public classes, records, interfaces, and
+methods (parameters, returns, exceptions, cancellation semantics, nullability).
+Keep inline comments focused on invariants and non-obvious platform behavior.
 
-## Test-First Red Green Refactor
+## Small-Model Failure Traps
 
-For bug fixes and behavior changes, write or identify a failing test first, make
-the smallest change to pass, then refactor with tests green. If a test cannot be
-added, document the manual verification and why automated coverage is not
-practical.
+| Trap | Why It Fails | Exact Fix |
+|---|---|---|
+| `.Result` or `.Wait()` on a `Task` | Thread-pool starvation & deadlocks | `await` all the way up |
+| `async void` methods (outside UI event handlers) | Uncatchable exceptions crash the process | Always return `Task` or `Task<T>` |
+| Missing `CancellationToken` on async APIs | Requests keep running after client disconnects | Accept `CancellationToken ct = default` and forward it |
+| `new HttpClient()` per request | Exhausts ephemeral sockets (`TIME_WAIT`) | Inject `IHttpClientFactory` or reuse a singleton `HttpClient` |
+| Unbounded `ReadAsStringAsync()` on HTTP response | Huge response exhausts memory | Read via stream with an explicit `maxBytes` cap before decoding |
+| Multiple enumeration of `IEnumerable<T>` | Re-runs expensive queries or throws | Materialize once (`ToList()`/`ToArray()`) or accept `IReadOnlyList<T>` |
+| `double` for currency / ignoring nullability with `!` | Precision loss / `NullReferenceException` | Use `decimal` for money; validate with `ArgumentNullException.ThrowIfNull` |
 
-## Refactoring Playbook
+## Idiomatic Code Patterns
 
-- **Characterization Refactor**: capture current behavior with tests before changing legacy, risky, or poorly understood code.
-- **Extract And Isolate**: extract functions, modules, classes, or components only when it reduces duplication, isolates an external system, or clarifies a real boundary.
-- **Rename For Domain Clarity**: rename symbols when names hide intent; keep scope narrow and update tests, docs, and public references deliberately.
-- **Simplify Control Flow**: flatten nested conditionals, remove duplicated branches, and replace clever logic with direct readable logic.
-- **Dead Code And Dependency Pruning**: remove unused code, imports, flags, config, assets, and dependencies only after search and test evidence.
-- **Boundary Refactor**: move validation, serialization, authorization, persistence, and external API calls to explicit boundaries.
-- **Performance Refactor**: optimize for lower complexity, lower allocation, or better I/O only with a measured bottleneck or obvious pathological cost.
-- **Compatibility-Preserving Migration**: add compatibility first, migrate callers or data, verify both paths, then remove the old path in a separate cleanup.
-- **Concurrency Refactor**: introduce async, threads, workers, queues, GPU, or parallelism only after profiling and with cancellation, backpressure, and race tests.
-- **Architecture De-Escalation**: remove unnecessary factories, inheritance, brokers, abstractions, or frameworks when simpler code satisfies the contract.
+```csharp
+// BAD: socket exhaustion, .Result deadlock, double money, unbounded body read
+public double BadGetPrice(string url) {
+    var client = new HttpClient();
+    return double.Parse(client.GetStringAsync(url).Result);
+}
+
+// GOOD: injected HttpClient, CancellationToken, bounded response read, decimal money
+using System.Globalization;
+using System.Text;
+
+public sealed record PriceQuote(string Symbol, decimal Amount);
+
+public sealed class PriceService(HttpClient httpClient, int maxResponseBytes = 4096) {
+    private readonly HttpClient _httpClient =
+        httpClient ?? throw new ArgumentNullException(nameof(httpClient));
+    private readonly int _maxResponseBytes =
+        maxResponseBytes > 0 && maxResponseBytes < int.MaxValue
+            ? maxResponseBytes
+            : throw new ArgumentOutOfRangeException(nameof(maxResponseBytes));
+
+    public async Task<PriceQuote> FetchPriceAsync(
+        string symbol,
+        Uri endpoint,
+        CancellationToken cancellationToken = default) {
+        ArgumentException.ThrowIfNullOrWhiteSpace(symbol);
+        ArgumentNullException.ThrowIfNull(endpoint);
+
+        using var response = await _httpClient.GetAsync(
+            endpoint, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        response.EnsureSuccessStatusCode();
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        var buffer = new byte[_maxResponseBytes + 1];
+        var read = await stream.ReadAtLeastAsync(buffer, buffer.Length, throwOnEndOfStream: false, cancellationToken);
+        if (read > _maxResponseBytes) {
+            throw new InvalidOperationException($"Response exceeded {_maxResponseBytes} bytes.");
+        }
+        var raw = Encoding.UTF8.GetString(buffer, 0, read).Trim();
+        if (!decimal.TryParse(raw, NumberStyles.Number, CultureInfo.InvariantCulture, out var amount)) {
+            throw new FormatException($"Invalid decimal price for {symbol}: {raw}");
+        }
+        return new PriceQuote(symbol, amount);
+    }
+}
+```
 
 ## Best Practice Examples
 
-- Bad: block async work with `.Result` or `.Wait()`. Good: use async all the way
-  with `CancellationToken`, timeouts, and observable failures.
-- Bad: pass raw strings for domain states. Good: use enums, records, validated
-  value objects, or discriminated patterns that make invalid states explicit.
-- Bad: hide database calls inside unrelated services. Good: isolate persistence
-  behind clear boundaries and test contracts with realistic fixtures.
+- Bad: block async work with `.Result` or `.Wait()`. Good: use `async`/`await`
+  with `CancellationToken` and explicit timeouts.
+- Bad: pass raw strings for domain states. Good: use enums, records, or
+  validated value objects that prevent invalid states.
+- Bad: hide DB calls inside unrelated services. Good: isolate persistence behind
+  explicit boundaries with parameterized queries or EF Core.
 
 ## Project Discovery And Structure
 
-Before generating C#, inspect the solution, project files, target framework,
-nullable settings, analyzers, dependency injection setup, tests, and package
-versions. Preserve namespaces, layering, async conventions, and public contracts.
+Inspect `.sln`/`.slnx`, `.csproj` files, `<TargetFramework>`, nullable settings,
+analyzers, DI registration, and xUnit/NUnit/MSTest suite before coding.
 
 ## Design Patterns And Architecture
 
-Use dependency injection, Options, Repository, Mediator, or CQRS only when the
-project already benefits from those boundaries. Prefer records, interfaces,
-small services, and async methods with cancellation. Avoid reflection-heavy,
-container-driven, or inheritance-heavy designs in simple code.
+Prefer immutable `record`s, small interfaces, primary constructors, Options
+validation (`ValidateOnStart()`), and clean service boundaries. Avoid
+reflection-heavy or speculative CQRS/Mediator layers in simple projects.
+
 ## Algorithmic Complexity And Dynamic Programming
 
-Document complexity for non-trivial LINQ, collection, and async pipelines.
-Prefer `O(n)` passes, dictionaries, hash sets, spans, streaming, and indexed
-queries over repeated enumeration. Use dynamic programming only when overlapping
-subproblems exist; define state and memory use. Avoid hidden multiple
-enumerations and allocation-heavy LINQ in hot paths.
+Document complexity for non-trivial LINQ and collection pipelines. Prefer `O(n)`
+single passes, `Dictionary<K, V>`, `HashSet<T>`, and `ReadOnlySpan<T>` over
+repeated LINQ enumeration or hidden allocations in hot paths.
 
 ## Senior Architecture Decisions
 
-Use built-in .NET hosting, background services, channels, queues, and dependency
-injection only where they create clear boundaries. Message queues need
-idempotent handlers, retry limits, poison-message handling, correlation IDs,
-metrics, and health checks. Prefer database transactions or synchronous calls
-when they are simpler and meet latency/reliability needs.
+Use `IHostedService`, `Channel<T>` (bounded), and `IHttpClientFactory` with
+resilience/timeout policies. Require idempotent consumers, dead-letter paths,
+and structured logging (`ILogger<T>`) for background queues.
 
 ## Concurrency Parallelism And Hardware Acceleration
 
-Use `async`/`await` for I/O-bound work and avoid blocking thread-pool threads. Use `Parallel`, channels, background services, or dedicated workers for measured CPU-bound work with bounded concurrency and cancellation tokens. Use GPU libraries only for large numeric, image, or ML workloads. Track queue length, latency, exceptions, cancellation, and resource saturation.
+Use `async`/`await` for I/O and bounded `System.Threading.Channels` or
+`Parallel.ForEachAsync(..., new ParallelOptions { MaxDegreeOfParallelism = ... })`
+for measured CPU work, always propagating `CancellationToken`.
 
+## Verification Gate
 
-## Senior Decision Checklist
+Run all applicable gates against the solution/project (if `GATES.md` exists,
+it replaces this section):
 
-- **Security Threat Modeling And Abuse Cases**: identify trust boundaries, validate all inputs, protect secrets, avoid injection and unsafe deserialization, and apply least privilege for this language surface.
-- **Data Modeling And Persistence**: define ownership, schema or shape, indexes, migrations, serialization, retention, and compatibility before changing stored data.
-- **API Contracts And Compatibility**: preserve public signatures, request/response schemas, events, error formats, pagination, and versioning unless a breaking change is explicit.
-- **Error Handling And Recovery**: separate retryable, user-correctable, and terminal failures; add timeouts, fallback behavior, cleanup, and clear error reporting.
-- **Observability And Operability**: emit useful logs, metrics, traces, correlation IDs, health signals, and runbook notes for production-relevant behavior.
-- **Testing Strategy By Risk**: match tests to risk with unit, integration, property, fuzz, race, load, snapshot, or end-to-end tests as appropriate; avoid mocks that hide contract failures.
-- **Performance Budgets And Profiling**: set budgets for latency, memory, startup, bundle size, query count, render cost, or throughput; profile before optimizing.
-- **Dependency And Supply-Chain Governance**: add dependencies only with justification, lock exact versions, check licenses and vulnerabilities, and prefer standard library or platform APIs.
-- **Configuration And Environment Strategy**: validate config at startup, keep secrets out of source, document defaults, and preserve local/stage/prod parity.
-- **Release Migration And Rollback Strategy**: plan safe rollout, backward compatibility, data backfills, feature flags, rollback paths, and cleanup after migration.
-- **Accessibility And Internationalization**: for user-facing surfaces, support keyboard access, readable text, locale-aware formatting, translation boundaries, and inclusive defaults.
-- **Privacy Compliance And Data Governance**: minimize PII, redact logs, enforce retention/deletion rules, protect consent boundaries, and document audit-sensitive data flows.
+```sh
+dotnet format --verify-no-changes
+dotnet build -warnaserror
+dotnet test --no-build --verbosity normal
+```
 
+## Universal Guardrails
 
-## Final Senior Guardrails
-
-- **Code Review Checklist**: block changes that lack clear correctness, security, test, performance, compatibility, or maintainability evidence.
-- **Refactoring Rules**: refactor only with preserved behavior, small reviewable steps, characterization tests for risky code, and no unrelated churn.
-- **Generated And AI-Assisted Code Rules**: verify generated APIs, dependencies, licenses, and claims against source docs; remove hallucinated options and unused code.
-- **Platform And OS Integration**: handle filesystem, permissions, signals, services, shells, installers, encodings, and platform differences explicitly.
-- **Serialization And Wire Formats**: validate schemas, preserve backward compatibility, define encoding, version formats, and reject malformed input safely.
-- **Time Date Locale And Money**: use timezone-aware UTC internally, handle DST and locale formatting deliberately, and never use binary floats for money.
-- **Resource Lifecycle**: close files, sockets, database handles, locks, processes, and transactions deterministically; support cancellation and cleanup on failure.
-- **Build And Packaging Strategy**: keep builds reproducible, outputs minimal, metadata accurate, artifacts verifiable, and target platforms explicit.
-
-
-## LLM Coding Guardrails
-
-Apply `top-llm-coding-nuances.md` before generating code in this language. Verify APIs, flags, package names, runtime behavior, and tool output against local files or official docs before relying on them. Preserve existing project conventions, avoid speculative rewrites, and choose the shortest reliable supported path. Do not add dependencies, queues, concurrency, GPU paths, migrations, or design patterns without evidence, tests, rollback notes, and documented tradeoffs.
+On demand only (per [small-model-execution-loop.md](../workflow/small-model-execution-loop.md)):
+consult [universal-guardrails.md](universal-guardrails.md) and
+[top-llm-coding-nuances.md](top-llm-coding-nuances.md); always respect hard
+stops in [do-not-generate-policy.md](do-not-generate-policy.md).

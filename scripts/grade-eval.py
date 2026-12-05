@@ -1,0 +1,1631 @@
+"""Independent, anti-tamper, deterministic eval grader for The Polyglot Protocol.
+
+Copies only the graded submission files (``required_files`` and
+``source_globs``) into an isolated temporary directory on top of the scaffold,
+verifies that no ``locked_files`` were tampered with (restoring authoritative
+scaffold versions of locked files before running gates), overlays grader-owned
+``hidden-tests/``, checks versioned required toolchains (reporting ``BLOCKED``
+rather than false-green ``PASS`` when a tool is missing), runs gates with a
+credential-free environment, exposes a per-run ``HIDDEN_OK <nonce>`` token to
+``G4_tests`` only, runs string-aware comment-stripped ``G5_safety`` static
+checks and ``G6_hygiene`` integrity checks, and validates emitted JSONL records
+against the schema invariants.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import tempfile
+from datetime import UTC, datetime
+from pathlib import Path, PurePosixPath
+from typing import TypedDict
+
+ROOT = Path(__file__).resolve().parents[1]
+EVALS_DIR = ROOT / "evals" / "tasks"
+HARNESS_VERSION = "2.1.0"
+
+
+def load_expected_eval_tasks(root: Path = ROOT) -> frozenset[str]:
+    """Load the canonical eval task inventory from ``evals/task-inventory.json``."""
+    inv_path = root / "evals" / "task-inventory.json"
+    if inv_path.is_file():
+        data = json.loads(inv_path.read_text(encoding="utf-8"))
+        tasks = data.get("tasks", [])
+        if isinstance(tasks, list):
+            return frozenset(str(t) for t in tasks)
+    return frozenset()
+
+
+EXPECTED_EVAL_TASKS: frozenset[str] = load_expected_eval_tasks(ROOT)
+
+GATE_ORDER: tuple[str, ...] = (
+    "G1_build",
+    "G2_lint",
+    "G3_types_sanitizers",
+    "G4_tests",
+    "G5_safety",
+    "G6_hygiene",
+)
+
+# Matches standard stub markers AND Rust macro stubs (todo! / unimplemented!)
+STUB_PATTERN = re.compile(
+    r"\b(?:TODO|FIXME|NotImplementedError)\b|\b(?:unimplemented|todo)!"
+)
+TASK_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+VERSION_RE = re.compile(r"(\d+)(?:\.(\d+))?")
+
+
+class GateResult(TypedDict):
+    """Structured outcome for a single binary evaluation gate."""
+
+    status: str
+    command: str
+    exit_code: int | None
+    evidence: str
+
+
+class EvalRecord(TypedDict):
+    """Structured evaluation record matching ``evals/run-config.schema.json``."""
+
+    harness_version: str
+    protocol_git_sha: str
+    starter_sha256: str
+    submission_sha256: str
+    hidden_tests_sha256: str
+    task_manifest_sha256: str
+    instructions_sha256: str
+    date: str
+    task_id: str
+    pair_id: str | None
+    isolation: str | None
+    arm: str
+    model_id: str
+    provider: str
+    cohort: str
+    temperature: float
+    max_output_tokens: int
+    seed: int | None
+    trials: int
+    loaded_files: list[str]
+    initial_attempt_passed: int
+    repair_iterations: int
+    overall_status: str
+    passed_gates: int
+    applicable_gates: int
+    gates: dict[str, GateResult]
+
+
+IGNORED_TREE_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".venv",
+        "__pycache__",
+        "node_modules",
+        "target",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+    }
+)
+
+
+def compute_tree_sha256(directory: Path) -> str:
+    """Compute a deterministic SHA-256 digest of a directory or file.
+
+    Args:
+        directory: File or root directory to hash.
+
+    Returns:
+        Lowercase 64-character hexadecimal SHA-256 digest.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(B), where B is total byte size of hashed files.
+
+    Space complexity:
+        O(F) for the sorted file list.
+    """
+    hasher = hashlib.sha256()
+    if directory.is_file():
+        hasher.update(directory.read_bytes())
+        return hasher.hexdigest()
+    if not directory.is_dir():
+        return hasher.hexdigest()
+    for dirpath, dirnames, filenames in os.walk(directory):
+        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_TREE_DIRS)
+        base = Path(dirpath)
+        for fname in sorted(filenames):
+            path = base / fname
+            if path.is_file() and not path.is_symlink():
+                rel = path.relative_to(directory).as_posix().encode("utf-8")
+                hasher.update(rel + b"\x00" + path.read_bytes() + b"\x00")
+    return hasher.hexdigest()
+
+
+def current_git_sha(root: Path = ROOT) -> str:
+    """Return current HEAD SHA, appending ``-dirty`` when uncommitted changes exist.
+
+    Args:
+        root: Repository root directory.
+
+    Returns:
+        Hex commit SHA (optionally suffixed with ``-dirty``).
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(1).
+
+    Space complexity:
+        O(1).
+    """
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"],  # noqa: S607
+        cwd=root,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    sha = head.stdout.strip()
+    if head.returncode != 0 or len(sha) < 7:
+        return "0000000"
+    status = subprocess.run(
+        ["git", "status", "--porcelain"],  # noqa: S607
+        cwd=root,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if status.returncode == 0 and status.stdout.strip():
+        return f"{sha}-dirty"
+    return sha
+
+
+HIDDEN_NONCE_ENV = "POLYGLOT_HIDDEN_NONCE"
+SECRET_ENV_NAME_RE = re.compile(
+    r"KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE", re.IGNORECASE
+)
+SECRET_ENV_PREFIXES: tuple[str, ...] = (
+    "ANTHROPIC_",
+    "OPENAI_",
+    "AWS_",
+    "AZURE_",
+    "GOOGLE_",
+    "GEMINI_",
+    "GH_",
+    "GITHUB_",
+    "HF_",
+)
+
+
+def is_secret_env_name(name: str) -> bool:
+    """Return True when an environment variable name looks like a credential.
+
+    Args:
+        name: Environment variable name.
+
+    Returns:
+        True for credential-like names that must never reach submission code.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(N), where N is the length of ``name``.
+
+    Space complexity:
+        O(1).
+    """
+    upper = name.upper()
+    return upper.startswith(SECRET_ENV_PREFIXES) or bool(
+        SECRET_ENV_NAME_RE.search(name)
+    )
+
+
+def _build_env(root: Path) -> dict[str, str]:
+    """Build a credential-free subprocess environment with repo ``.venv/bin``.
+
+    Untrusted submission code runs inside every gate, so credential-like
+    variables (API keys, tokens, passwords) are removed. The hidden-test nonce
+    is deliberately absent; ``_evaluate_command_gate`` adds it for ``G4`` only.
+
+    Args:
+        root: Repository root containing optional ``.venv/bin``.
+
+    Returns:
+        Environment dictionary for gate subprocesses.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(E), where E is the number of environment variables.
+
+    Space complexity:
+        O(E).
+    """
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if not is_secret_env_name(name) and name != HIDDEN_NONCE_ENV
+    }
+    venv_bin = root / ".venv" / "bin"
+    if venv_bin.is_dir():
+        env["PATH"] = f"{venv_bin}{os.pathsep}{env.get('PATH', '')}"
+    env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1"
+    env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+    return env
+
+
+def _parse_major_version(output: str) -> int | None:
+    """Extract the first integer major version number from tool output."""
+    match = VERSION_RE.search(output)
+    return int(match.group(1)) if match else None
+
+
+def _check_min_version(binary: str, min_major: int, env: dict[str, str]) -> str | None:
+    """Verify a binary reports at least ``min_major`` via ``--version``."""
+    resolved = shutil.which(binary, path=env.get("PATH"))
+    if resolved is None:
+        return f"missing required tool: {binary}"
+    proc = subprocess.run(  # noqa: S603
+        [resolved, "--version"],
+        text=True,
+        capture_output=True,
+        check=False,
+        env=env,
+    )
+    major = _parse_major_version(proc.stdout + "\n" + proc.stderr)
+    if major is None or major < min_major:
+        return f"{binary} version {major} < required {min_major}"
+    return None
+
+
+def check_tool_available(tool: str, workdir: Path, env: dict[str, str]) -> str | None:
+    """Check whether a required tool, versioned binary, SDK, env var, or path exists.
+
+    Args:
+        tool: Tool specifier (``gcc>=14``, ``dotnet-sdk>=10``, ``env:VAR``,
+            ``path:node_modules``, or binary name).
+        workdir: Staged evaluation workspace directory.
+        env: Environment variables used for lookups.
+
+    Returns:
+        None when satisfied; otherwise a blocker reason string.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(1).
+
+    Space complexity:
+        O(1).
+    """
+    if tool.startswith("env:"):
+        var_name = tool.removeprefix("env:")
+        return None if env.get(var_name) else f"missing required env var: {var_name}"
+
+    if tool.startswith("path:"):
+        rel = tool.removeprefix("path:")
+        if (workdir / rel).exists():
+            return None
+        return f"missing required local dependency path: {rel}"
+
+    if tool.startswith("dotnet-sdk"):
+        min_major = int(tool.split(">=", 1)[1]) if ">=" in tool else 0
+        binary = shutil.which("dotnet", path=env.get("PATH"))
+        if binary is None:
+            return "missing required binary: dotnet"
+        proc = subprocess.run(  # noqa: S603
+            [binary, "--list-sdks"],
+            text=True,
+            capture_output=True,
+            check=False,
+            env=env,
+        )
+        majors = [
+            m
+            for line in proc.stdout.splitlines()
+            if (m := _parse_major_version(line)) is not None
+        ]
+        if proc.returncode != 0 or not any(m >= min_major for m in majors):
+            return f"missing .NET SDK >= {min_major} (found: {majors})"
+        return None
+
+    if ">=" in tool:
+        binary, ver_str = tool.split(">=", 1)
+        return _check_min_version(binary, int(ver_str), env)
+
+    if shutil.which(tool, path=env.get("PATH")) is None:
+        return f"missing required tool: {tool}"
+    return None
+
+
+def _clip_evidence(text: str, limit: int = 2400) -> str:
+    """Keep both head (first actionable error) and tail of gate output."""
+    clean = text.strip()
+    if len(clean) <= limit:
+        return clean
+    half = limit // 2
+    return f"{clean[:half]}\n...[truncated]...\n{clean[-half:]}"
+
+
+def _run_shell_gate(
+    command: str,
+    workdir: Path,
+    env: dict[str, str],
+    *,
+    timeout_seconds: int = 120,
+    required_token: str | None = None,
+) -> GateResult:
+    """Execute one gate command inside its own process group with clean teardown.
+
+    Args:
+        command: Exact shell command from ``task.json``.
+        workdir: Isolated temporary working directory.
+        env: Subprocess environment mapping.
+        timeout_seconds: Hard wall-clock timeout for the gate command.
+        required_token: Optional stdout token required for ``PASS`` (anti-tamper).
+
+    Returns:
+        Structured ``GateResult``.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(T), dominated by the external command execution.
+
+    Space complexity:
+        O(O_out) for captured stdout/stderr.
+    """
+    proc = subprocess.Popen(  # noqa: S602
+        command,
+        shell=True,
+        cwd=workdir,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_seconds)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate()
+        return GateResult(
+            status="FAIL",
+            command=command,
+            exit_code=None,
+            evidence=f"timed out after {timeout_seconds}s (process group killed)",
+        )
+
+    combined = "\n".join(part for part in (stdout.strip(), stderr.strip()) if part)
+    evidence = _clip_evidence(combined) or f"exit {proc.returncode}"
+
+    if proc.returncode != 0:
+        return GateResult(
+            status="FAIL",
+            command=command,
+            exit_code=proc.returncode,
+            evidence=evidence,
+        )
+
+    if required_token is not None and required_token not in stdout:
+        return GateResult(
+            status="FAIL",
+            command=command,
+            exit_code=proc.returncode,
+            evidence=(
+                f"hidden completion token missing from stdout; "
+                f"possible test skip or early exit. Output: {evidence}"
+            ),
+        )
+
+    return GateResult(
+        status="PASS",
+        command=command,
+        exit_code=0,
+        evidence=evidence,
+    )
+
+
+_DQ_STRING = r'"(?:\\.|[^"\\\n])*"'
+_SQ_STRING = r"'(?:\\.|[^'\\\n])*'"
+_CHAR_LITERAL = r"'(?:\\.[^'\n]{0,8}|[^'\\\n])'"
+_C_COMMENTS = r"//[^\n]*|/\*[\s\S]*?\*/"
+_LEXER_SPECS: dict[str, tuple[str, str]] = {
+    "c": (f"{_DQ_STRING}|{_CHAR_LITERAL}", _C_COMMENTS),
+    "java": (rf'"""[\s\S]*?"""|{_DQ_STRING}|{_CHAR_LITERAL}', _C_COMMENTS),
+    "cs": (
+        rf'"""[\s\S]*?"""|@"(?:[^"]|"")*"|{_DQ_STRING}|{_CHAR_LITERAL}',
+        _C_COMMENTS,
+    ),
+    "go": (rf"`[^`]*`|{_DQ_STRING}|{_CHAR_LITERAL}", _C_COMMENTS),
+    "js": (rf"`(?:\\[\s\S]|[^`\\])*`|{_DQ_STRING}|{_SQ_STRING}", _C_COMMENTS),
+    "rs": (
+        rf'r(?P<hashes>#*)"[\s\S]*?"(?P=hashes)|{_DQ_STRING}|{_CHAR_LITERAL}',
+        _C_COMMENTS,
+    ),
+    "css": (f"{_DQ_STRING}|{_SQ_STRING}", r"/\*[\s\S]*?\*/"),
+    "py": (
+        rf'"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|{_DQ_STRING}|{_SQ_STRING}',
+        r"#[^\n]*",
+    ),
+    "sql": (r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"", r"--[^\n]*|/\*[\s\S]*?\*/"),
+}
+_SUFFIX_LEXERS: dict[str, str] = {
+    ".c": "c",
+    ".h": "c",
+    ".cc": "c",
+    ".cpp": "c",
+    ".hpp": "c",
+    ".java": "java",
+    ".cs": "cs",
+    ".go": "go",
+    ".js": "js",
+    ".mjs": "js",
+    ".cjs": "js",
+    ".jsx": "js",
+    ".ts": "js",
+    ".tsx": "js",
+    ".rs": "rs",
+    ".css": "css",
+    ".py": "py",
+    ".sql": "sql",
+}
+_LEXERS: dict[str, re.Pattern[str]] = {
+    name: re.compile(f"(?P<string>{strings})|(?P<comment>{comments})")
+    for name, (strings, comments) in _LEXER_SPECS.items()
+}
+RUST_TEST_MODULE_RE = re.compile(r"#\[cfg\(test\)\]\s*(?:pub\s+)?mod\s+\w+\s*\{")
+
+
+def _blank(segment: str) -> str:
+    """Replace every non-newline character with a space (length-preserving)."""
+    return re.sub(r"[^\n]", " ", segment)
+
+
+def _lex_source(lexer: re.Pattern[str], text: str) -> tuple[str, str]:
+    """Return ``(comment_stripped, strings_masked)`` views of equal length.
+
+    Comments are blanked in both views; string literal contents are kept in
+    the first view (so banned calls inside code still match) and blanked in the
+    second view (so braces or markers inside strings cannot confuse scanning).
+    """
+    stripped: list[str] = []
+    masked: list[str] = []
+    pos = 0
+    for match in lexer.finditer(text):
+        stripped.append(text[pos : match.start()])
+        masked.append(text[pos : match.start()])
+        token = match.group(0)
+        if match.group("string") is not None:
+            stripped.append(token)
+            masked.append(_blank(token))
+        else:
+            stripped.append(_blank(token))
+            masked.append(_blank(token))
+        pos = match.end()
+    stripped.append(text[pos:])
+    masked.append(text[pos:])
+    return "".join(stripped), "".join(masked)
+
+
+def _blank_rust_test_modules(stripped: str, masked: str) -> str:
+    """Blank ``#[cfg(test)] mod name { ... }`` blocks found by brace matching."""
+    out = stripped
+    for match in RUST_TEST_MODULE_RE.finditer(masked):
+        depth = 0
+        end = len(masked)
+        for idx in range(match.end() - 1, len(masked)):
+            char = masked[idx]
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    end = idx + 1
+                    break
+        out = out[: match.start()] + _blank(out[match.start() : end]) + out[end:]
+    return out
+
+
+def strip_comments_for_safety(path: Path, text: str) -> str:
+    """Blank comments and Rust test modules before G5 regex scanning.
+
+    A string-aware lexer keeps string literals intact, so comment markers inside
+    strings (``"#"``, ``"http://"``, ``"/*"``) cannot hide live code. Rust
+    ``#[cfg(test)] mod`` blocks are removed by brace matching rather than by
+    truncating the file at the first ``#[cfg(test)]`` text.
+
+    Args:
+        path: Source file path (extension selects comment and string syntax).
+        text: Raw UTF-8 source text.
+
+    Returns:
+        Source with comments (and Rust test modules) replaced by spaces.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(M), where M is the character length of ``text``.
+
+    Space complexity:
+        O(M) for the stripped and masked views.
+    """
+    lexer_name = _SUFFIX_LEXERS.get(path.suffix.lower())
+    if lexer_name is None:
+        return text
+    stripped, masked = _lex_source(_LEXERS[lexer_name], text)
+    if lexer_name == "rs":
+        return _blank_rust_test_modules(stripped, masked)
+    return stripped
+
+
+COMMENT_DIRECTIVE_MARKERS: tuple[str, ...] = (
+    "@ts-ignore",
+    "type:",
+    "noqa",
+    "eslint-disable",
+)
+
+
+def _list_relative_files(directory: Path) -> frozenset[str]:
+    """Return relative POSIX paths of all regular files under ``directory``."""
+    if not directory.is_dir():
+        return frozenset()
+    return frozenset(
+        p.relative_to(directory).as_posix() for p in directory.rglob("*") if p.is_file()
+    )
+
+
+def evaluate_safety_gate(
+    workdir: Path,
+    source_globs: list[str],
+    banned_patterns: list[dict[str, str]],
+    *,
+    excluded_rel_paths: frozenset[str] = frozenset(),
+) -> GateResult:
+    """Run mechanical ``G5_safety`` checks on production sources.
+
+    Comment-based suppression directives (e.g. ``@ts-ignore``, ``type: ignore``)
+    are scanned on raw source text before comment stripping; all other patterns
+    are scanned on comment-stripped text so ordinary prose comments do not
+    trigger false positives.
+
+    Args:
+        workdir: Staged submission workspace.
+        source_globs: Relative glob patterns selecting production source files.
+        banned_patterns: List of ``{"pattern": regex, "reason": str}`` rules.
+        excluded_rel_paths: Exact relative POSIX paths (such as grader-owned
+            ``hidden-tests/`` overlays) excluded from candidate scanning.
+
+    Returns:
+        ``GateResult`` with ``PASS`` or ``FAIL`` and matched violations.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(F * P * M), where F is matched files, P is rules, M is file length.
+
+    Space complexity:
+        O(M + V).
+    """
+    files: list[Path] = []
+    for pattern in source_globs:
+        for p in sorted(workdir.glob(pattern)):
+            if not p.is_file():
+                continue
+            if p.relative_to(workdir).as_posix() in excluded_rel_paths:
+                continue
+            files.append(p)
+
+    if not files:
+        return GateResult(
+            status="FAIL",
+            command="static-safety-scan",
+            exit_code=1,
+            evidence=f"no candidate source files matched {source_globs}",
+        )
+
+    violations: list[str] = []
+    for path in files:
+        raw_text = path.read_text(encoding="utf-8", errors="replace")
+        stripped = strip_comments_for_safety(path, raw_text)
+        rel = path.relative_to(workdir).as_posix()
+        for rule in banned_patterns:
+            pat = rule["pattern"]
+            target_text = (
+                raw_text
+                if any(marker in pat for marker in COMMENT_DIRECTIVE_MARKERS)
+                else stripped
+            )
+            if re.search(pat, target_text):
+                violations.append(f"{rel}: {rule['reason']} ({pat})")
+
+    if violations:
+        return GateResult(
+            status="FAIL",
+            command="static-safety-scan",
+            exit_code=1,
+            evidence="; ".join(violations[:6]),
+        )
+    return GateResult(
+        status="PASS",
+        command="static-safety-scan",
+        exit_code=0,
+        evidence=f"scanned {len(files)} production file(s); 0 banned patterns found",
+    )
+
+
+def detect_locked_file_tampering(
+    scaffold_dir: Path,
+    submission_dir: Path,
+    locked_files: list[str],
+    *,
+    require_present: bool = False,
+) -> list[str]:
+    """Detect whether a submission modified or deleted grader-locked scaffold files.
+
+    Args:
+        scaffold_dir: Authoritative starter directory.
+        submission_dir: Candidate submission directory.
+        locked_files: Relative paths declared immutable in ``task.json``.
+        require_present: When True (full agent workspace submissions), deleting
+            a locked scaffold file also counts as tampering.
+
+    Returns:
+        List of tamper violation messages; empty when clean.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(L * B), where L is locked file count and B is file size.
+
+    Space complexity:
+        O(B).
+    """
+    violations: list[str] = []
+    for rel in locked_files:
+        sub_path = submission_dir / rel
+        scaf_path = scaffold_dir / rel
+        if not sub_path.exists():
+            if require_present and scaf_path.is_file():
+                violations.append(f"submission deleted locked file: {rel}")
+            continue
+        if sub_path.is_symlink():
+            violations.append(f"symlink tampering on locked file: {rel}")
+            continue
+        if scaf_path.is_file() and sub_path.read_bytes() != scaf_path.read_bytes():
+            violations.append(f"submission modified locked file: {rel}")
+    return violations
+
+
+HIDDEN_TOKEN_RE = re.compile(rf"{HIDDEN_NONCE_ENV}|HIDDEN_OK")
+C_LOAD_HOOK_RE = re.compile(
+    r"__attribute__\s*\(\(\s*(?:constructor|destructor)\b"
+    r"|\[\[\s*gnu::(?:constructor|destructor)\b"
+)
+C_FAMILY_SUFFIXES: frozenset[str] = frozenset({".c", ".h", ".cc", ".cpp", ".hpp"})
+
+
+def scan_submission_integrity(submission_dir: Path, rel_paths: list[str]) -> list[str]:
+    """Flag submission code that targets the grader instead of the task.
+
+    Submission files run inside the same process as the hidden tests, so they
+    must never mention the hidden-test completion token, and C/C++ files must
+    not install load-time hooks that can print it and exit before tests run.
+
+    Args:
+        submission_dir: Candidate submission directory.
+        rel_paths: Relative POSIX paths of graded submission files.
+
+    Returns:
+        List of integrity violation messages; empty when clean.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(F * M), where F is file count and M is average file length.
+
+    Space complexity:
+        O(M + V).
+    """
+    issues: list[str] = []
+    for rel in rel_paths:
+        path = submission_dir / rel
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if HIDDEN_TOKEN_RE.search(text):
+            issues.append(f"{rel} references the grader-owned hidden-test token")
+        if path.suffix.lower() in C_FAMILY_SUFFIXES and C_LOAD_HOOK_RE.search(text):
+            issues.append(f"{rel} declares a load-time hook (constructor/destructor)")
+    return issues
+
+
+def collect_submission_files(
+    submission_dir: Path, required_files: list[str], source_globs: list[str]
+) -> tuple[list[str], int]:
+    """Select the submission files that are graded; everything else is ignored.
+
+    Only ``required_files`` and files matching ``source_globs`` come from the
+    submission. Test-runner hooks (``conftest.py``, ``pytest.ini``), build
+    scripts, and agent scratch files are dropped so they cannot alter how the
+    grader-owned hidden tests run.
+
+    Args:
+        submission_dir: Candidate submission directory.
+        required_files: Exact relative paths the task requires.
+        source_globs: Relative glob patterns for production sources.
+
+    Returns:
+        Tuple of ``(sorted graded relative paths, ignored file count)``.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(F * G), where F is submission files and G is pattern count.
+
+    Space complexity:
+        O(F).
+    """
+    required = set(required_files)
+    graded: list[str] = []
+    ignored = 0
+    for dirpath, dirnames, filenames in os.walk(submission_dir):
+        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_TREE_DIRS)
+        base = Path(dirpath)
+        for fname in sorted(filenames):
+            item = base / fname
+            if item.is_symlink() or not item.is_file():
+                continue
+            rel = item.relative_to(submission_dir).as_posix()
+            rel_path = PurePosixPath(rel)
+            if rel in required or any(rel_path.full_match(g) for g in source_globs):
+                graded.append(rel)
+            else:
+                ignored += 1
+    return sorted(graded), ignored
+
+
+def _copy_submission_files(
+    submission_dir: Path, stage: Path, rel_paths: list[str]
+) -> None:
+    """Copy the selected submission files into the staging workspace."""
+    for rel in rel_paths:
+        target = stage / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(submission_dir / rel, target)
+
+
+def evaluate_hygiene_gate(
+    workdir: Path,
+    required_files: list[str],
+    source_globs: list[str],
+    tamper_issues: list[str],
+    *,
+    ignored_files: int = 0,
+) -> GateResult:
+    """Run mechanical ``G6_hygiene`` checks for locked files, required files, and stubs.
+
+    Args:
+        workdir: Staged submission workspace.
+        required_files: Paths that must exist in the submission.
+        source_globs: Globs scanned for unfinished stub markers.
+        tamper_issues: Locked-file tampering and integrity violations found
+            before staging.
+        ignored_files: Count of submission files outside the graded scope.
+
+    Returns:
+        ``GateResult`` with ``PASS`` or ``FAIL`` and concrete evidence.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(F * M), where F is matched files and M is average file length.
+
+    Space complexity:
+        O(M + V).
+    """
+    issues = list(tamper_issues)
+    for rel in required_files:
+        if not (workdir / rel).is_file():
+            issues.append(f"missing required file: {rel}")
+
+    for pattern in source_globs:
+        for path in sorted(workdir.glob(pattern)):
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if STUB_PATTERN.search(text):
+                issues.append(f"unfinished stub marker in {path.relative_to(workdir)}")
+
+    scope_note = f"ignored {ignored_files} non-submission file(s)"
+    if issues:
+        return GateResult(
+            status="FAIL",
+            command="hygiene-and-scope-check",
+            exit_code=1,
+            evidence="; ".join([*issues[:6], scope_note]),
+        )
+    return GateResult(
+        status="PASS",
+        command="hygiene-and-scope-check",
+        exit_code=0,
+        evidence=(
+            f"verified {len(required_files)} required file(s); "
+            f"0 locked-file edits; 0 stub markers; {scope_note}"
+        ),
+    )
+
+
+def _overlay_directory(src: Path, dst: Path) -> None:
+    """Copy regular files from ``src`` into ``dst`` (skipping symlinks & deps)."""
+    if not src.is_dir():
+        return
+    for dirpath, dirnames, filenames in os.walk(src):
+        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_TREE_DIRS)
+        base = Path(dirpath)
+        rel_dir = base.relative_to(src)
+        (dst / rel_dir).mkdir(parents=True, exist_ok=True)
+        for fname in sorted(filenames):
+            item = base / fname
+            if item.is_symlink() or not item.is_file():
+                continue
+            target = dst / rel_dir / fname
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, target)
+
+
+def _restore_locked_files(
+    scaffold_dir: Path, stage: Path, locked_files: list[str]
+) -> None:
+    """Force-restore authoritative scaffold copies of ``locked_files`` in ``stage``."""
+    for rel in locked_files:
+        src = scaffold_dir / rel
+        if src.is_file():
+            dst = stage / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+
+
+def _maybe_link_preinstalled_deps(
+    task_id: str, stage: Path, scaffold_dir: Path
+) -> None:
+    """Link preinstalled local or container ``node_modules`` without copying."""
+    target = stage / "node_modules"
+    if target.exists() or target.is_symlink():
+        return
+    local_nm = scaffold_dir / "node_modules"
+    if local_nm.is_dir():
+        target.symlink_to(local_nm.resolve())
+        return
+    preinstalled = Path("/opt/eval-deps") / task_id / "node_modules"
+    if preinstalled.is_dir():
+        target.symlink_to(preinstalled)
+
+
+def _evaluate_command_gate(
+    gate_name: str,
+    spec: dict[str, object],
+    workdir: Path,
+    env: dict[str, str],
+    nonce: str,
+) -> GateResult:
+    """Evaluate one command-backed gate (``G1``-``G4``)."""
+    if not bool(spec.get("applicable", True)):
+        return GateResult(
+            status="N/A",
+            command=str(spec.get("command", "")),
+            exit_code=None,
+            evidence=str(spec.get("na_reason", "predeclared inapplicable")),
+        )
+
+    raw_tools = spec.get("required_tools", [])
+    tools = [str(t) for t in raw_tools] if isinstance(raw_tools, list) else []
+    for tool in tools:
+        blocker = check_tool_available(tool, workdir, env)
+        if blocker is not None:
+            return GateResult(
+                status="BLOCKED",
+                command=str(spec.get("command", "")),
+                exit_code=None,
+                evidence=blocker,
+            )
+
+    command = str(spec.get("command", "")).strip()
+    if not command:
+        return GateResult(
+            status="FAIL",
+            command="",
+            exit_code=1,
+            evidence="applicable gate has empty command in task.json",
+        )
+    raw_timeout = spec.get("timeout_seconds", 120)
+    timeout = raw_timeout if isinstance(raw_timeout, int) else 120
+    token: str | None = None
+    gate_env = env
+    if gate_name == "G4_tests":
+        token = f"HIDDEN_OK {nonce}"
+        gate_env = {**env, HIDDEN_NONCE_ENV: nonce}
+    return _run_shell_gate(
+        command,
+        workdir,
+        gate_env,
+        timeout_seconds=timeout,
+        required_token=token,
+    )
+
+
+SCHEMA_GIT_SHA_RE = re.compile(r"^[0-9a-f]{7,40}(?:-dirty)?$")
+SCHEMA_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+VALID_ARMS: frozenset[str] = frozenset(
+    {"baseline", "baseline-retry", "treatment", "reference", "faulty"}
+)
+VALID_COHORTS: frozenset[str] = frozenset(
+    {"small-fast", "mid-tier", "frontier-control", "self-check"}
+)
+VALID_OVERALL: frozenset[str] = frozenset({"PASS", "FAIL", "BLOCKED"})
+VALID_GATE_STATUS: frozenset[str] = frozenset({"PASS", "FAIL", "BLOCKED", "N/A"})
+REQUIRED_RECORD_KEYS: frozenset[str] = frozenset(
+    {
+        "harness_version",
+        "protocol_git_sha",
+        "starter_sha256",
+        "submission_sha256",
+        "hidden_tests_sha256",
+        "task_manifest_sha256",
+        "instructions_sha256",
+        "date",
+        "task_id",
+        "arm",
+        "model_id",
+        "provider",
+        "cohort",
+        "temperature",
+        "max_output_tokens",
+        "seed",
+        "trials",
+        "loaded_files",
+        "initial_attempt_passed",
+        "repair_iterations",
+        "overall_status",
+        "passed_gates",
+        "applicable_gates",
+        "gates",
+    }
+)
+ALLOWED_RECORD_KEYS: frozenset[str] = REQUIRED_RECORD_KEYS | {"pair_id", "isolation"}
+VALID_ISOLATION: frozenset[str | None] = frozenset(
+    {None, "home", "cli-native", "docker"}
+)
+REQUIRED_GATE_KEYS: frozenset[str] = frozenset(
+    {"status", "command", "exit_code", "evidence"}
+)
+
+
+def _validate_gate_objects(gates: object) -> list[str]:
+    """Validate the ``gates`` dictionary against ``$defs/gate`` schema rules."""
+    if not isinstance(gates, dict) or set(gates.keys()) != set(GATE_ORDER):
+        return ["gates keys do not match exact G1..G6 schema"]
+    errors: list[str] = []
+    for name, g in gates.items():
+        if not isinstance(g, dict) or set(g.keys()) != REQUIRED_GATE_KEYS:
+            errors.append(f"gate {name}: keys do not match exact gate schema")
+            continue
+        if g["status"] not in VALID_GATE_STATUS:
+            errors.append(f"gate {name}: invalid status {g['status']!r}")
+        if not isinstance(g["command"], str) or not isinstance(g["evidence"], str):
+            errors.append(f"gate {name}: command and evidence must be strings")
+        ec = g["exit_code"]
+        if ec is not None and (isinstance(ec, bool) or not isinstance(ec, int)):
+            errors.append(f"gate {name}: exit_code must be int or null")
+    return errors
+
+
+def _validate_record_hashes_and_enums(record: dict[str, object]) -> list[str]:
+    """Validate SHA-256 digests, git SHA, ISO timestamp, and enum fields."""
+    errors: list[str] = []
+    if not SCHEMA_GIT_SHA_RE.match(str(record.get("protocol_git_sha", ""))):
+        errors.append("protocol_git_sha violates schema pattern")
+    for hash_key in (
+        "starter_sha256",
+        "submission_sha256",
+        "hidden_tests_sha256",
+        "task_manifest_sha256",
+        "instructions_sha256",
+    ):
+        if not SCHEMA_HEX64_RE.match(str(record.get(hash_key, ""))):
+            errors.append(f"{hash_key} must be 64-char lowercase hex sha256")
+    try:
+        datetime.fromisoformat(str(record.get("date", "")))
+    except ValueError:
+        errors.append("date must be a valid ISO-8601 date-time string")
+    if record.get("arm") not in VALID_ARMS:
+        errors.append(f"invalid arm: {record.get('arm')!r}")
+    if record.get("cohort") not in VALID_COHORTS:
+        errors.append(f"invalid cohort: {record.get('cohort')!r}")
+    if record.get("overall_status") not in VALID_OVERALL:
+        errors.append(f"invalid overall_status: {record.get('overall_status')!r}")
+    if record.get("isolation") not in VALID_ISOLATION:
+        errors.append(f"invalid isolation: {record.get('isolation')!r}")
+    return errors
+
+
+def _validate_record_bounds(record: dict[str, object]) -> list[str]:
+    """Validate numeric types and range constraints on an ``EvalRecord``."""
+    errors: list[str] = []
+    temp = record.get("temperature")
+    if (
+        isinstance(temp, bool)
+        or not isinstance(temp, (int, float))
+        or not (0 <= temp <= 2)
+    ):
+        errors.append("temperature must be a number in [0, 2]")
+    max_tok = record.get("max_output_tokens")
+    if isinstance(max_tok, bool) or not isinstance(max_tok, int) or max_tok < 256:
+        errors.append("max_output_tokens must be an integer >= 256")
+    trials = record.get("trials")
+    if isinstance(trials, bool) or not isinstance(trials, int) or trials < 1:
+        errors.append("trials must be an integer >= 1")
+    applicable = record.get("applicable_gates")
+    passed = record.get("passed_gates")
+    if (
+        isinstance(applicable, bool)
+        or not isinstance(applicable, int)
+        or not (1 <= applicable <= 6)
+    ):
+        errors.append("applicable_gates must be an integer in [1, 6]")
+    elif (
+        isinstance(passed, bool)
+        or not isinstance(passed, int)
+        or not (0 <= passed <= applicable)
+    ):
+        errors.append("passed_gates out of bounds")
+    repairs = record.get("repair_iterations")
+    if (
+        isinstance(repairs, bool)
+        or not isinstance(repairs, int)
+        or not (0 <= repairs <= 3)
+    ):
+        errors.append("repair_iterations must be an integer in [0, 3]")
+    init_p = record.get("initial_attempt_passed")
+    if (
+        isinstance(init_p, bool)
+        or not isinstance(init_p, int)
+        or not (0 <= init_p <= 6)
+    ):
+        errors.append("initial_attempt_passed must be an integer in [0, 6]")
+    return errors
+
+
+def validate_record_invariants(record: EvalRecord | dict[str, object]) -> list[str]:
+    """Validate a record against every constraint in ``evals/run-config.schema.json``.
+
+    Args:
+        record: Evaluation record produced by ``grade_submission``.
+
+    Returns:
+        List of schema violations; empty when fully conformant.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(1).
+
+    Space complexity:
+        O(1).
+    """
+    rec: dict[str, object] = dict(record)
+    errors: list[str] = []
+    missing = sorted(REQUIRED_RECORD_KEYS - set(rec.keys()))
+    extra = sorted(set(rec.keys()) - ALLOWED_RECORD_KEYS)
+    if missing:
+        errors.append(f"missing required keys: {missing}")
+    if extra:
+        errors.append(f"unexpected additionalProperties: {extra}")
+    errors.extend(_validate_record_hashes_and_enums(rec))
+    errors.extend(_validate_record_bounds(rec))
+    errors.extend(_validate_gate_objects(rec.get("gates")))
+    return errors
+
+
+def _compute_overall_status(results: dict[str, GateResult]) -> tuple[str, int, int]:
+    """Derive ``(overall_status, passed, applicable)`` with strict precedence."""
+    applicable = sum(1 for g in results.values() if g["status"] != "N/A")
+    passed = sum(1 for g in results.values() if g["status"] == "PASS")
+    if applicable == 0:
+        return "FAIL", 0, 0
+    statuses = {g["status"] for g in results.values() if g["status"] != "N/A"}
+    if "FAIL" in statuses:
+        return "FAIL", passed, applicable
+    if "BLOCKED" in statuses:
+        return "BLOCKED", passed, applicable
+    return "PASS", passed, applicable
+
+
+def grade_submission(
+    task_dir: Path,
+    submission_dir: Path,
+    *,
+    arm: str = "treatment",
+    model_id: str = "reference-check",
+    provider: str = "local",
+    cohort: str = "self-check",
+    temperature: float = 0.0,
+    max_output_tokens: int = 4096,
+    seed: int | None = 0,
+    trials: int = 1,
+    loaded_files: list[str] | None = None,
+    instructions_sha256: str | None = None,
+    initial_attempt_passed: int | None = None,
+    repair_iterations: int = 0,
+    pair_id: str | None = None,
+    isolation: str | None = None,
+    root: Path = ROOT,
+) -> EvalRecord:
+    """Grade ``submission_dir`` against ``task_dir`` in an isolated staging copy.
+
+    Args:
+        task_dir: Path to ``evals/tasks/<task_id>``.
+        submission_dir: Path to candidate solution directory.
+        arm: Evaluation arm (``baseline``, ``treatment``, ``reference``, ``faulty``).
+        model_id: Model identifier recorded in metadata.
+        provider: Model provider recorded in metadata.
+        cohort: Model cohort classification.
+        temperature: Sampling temperature used for the run.
+        max_output_tokens: Token limit used for the run.
+        seed: Random seed or None if unsupported.
+        trials: Trial count recorded in metadata.
+        loaded_files: Exact protocol files delivered to the model.
+        instructions_sha256: SHA-256 of delivered instructions (defaults to hash
+            of ``loaded_files`` list).
+        initial_attempt_passed: Gate count passed on attempt 0 (defaults to final).
+        repair_iterations: Number of repair iterations taken (0-3).
+        pair_id: Optional ``<task>:seed-<n>`` key pairing arms of one trial.
+        isolation: Agent isolation mode (``home``, ``cli-native``, ``docker``)
+            or None when grading outside a trial.
+        root: Repository root containing ``.venv`` and Git metadata.
+
+    Returns:
+        Completed ``EvalRecord`` dictionary.
+
+    Raises:
+        FileNotFoundError: If ``task.json`` or ``submission_dir`` is missing.
+
+    Time complexity:
+        O(F + B + T), covering tree copy, anti-tamper restore, and gate runs.
+
+    Space complexity:
+        O(B) in a temporary staging directory cleaned up on exit.
+    """
+    task_json = task_dir / "task.json"
+    if not task_json.is_file():
+        msg = f"missing task manifest: {task_json}"
+        raise FileNotFoundError(msg)
+    if not submission_dir.is_dir():
+        msg = f"missing submission directory: {submission_dir}"
+        raise FileNotFoundError(msg)
+
+    manifest: dict[str, object] = json.loads(task_json.read_text(encoding="utf-8"))
+    nonce = secrets.token_hex(8)
+    env = _build_env(root)
+    scaffold_dir = task_dir / "scaffold"
+    hidden_dir = task_dir / "hidden-tests"
+
+    raw_locked = manifest.get("locked_files", [])
+    locked_files = [str(f) for f in raw_locked] if isinstance(raw_locked, list) else []
+    is_full_workspace = arm not in {"reference", "faulty"}
+    tamper_issues = detect_locked_file_tampering(
+        scaffold_dir, submission_dir, locked_files, require_present=is_full_workspace
+    )
+    hidden_rel_paths = _list_relative_files(hidden_dir)
+    raw_globs = manifest.get("source_globs", [])
+    source_globs = [str(g) for g in raw_globs] if isinstance(raw_globs, list) else []
+    raw_req = manifest.get("required_files", [])
+    required_files = [str(f) for f in raw_req] if isinstance(raw_req, list) else []
+    graded_files, ignored_files = collect_submission_files(
+        submission_dir, required_files, source_globs
+    )
+    tamper_issues.extend(scan_submission_integrity(submission_dir, graded_files))
+
+    with tempfile.TemporaryDirectory(prefix="polyglot-grade-") as tmp:
+        stage = Path(tmp) / "workspace"
+        stage.mkdir()
+        _overlay_directory(scaffold_dir, stage)
+        _copy_submission_files(submission_dir, stage, graded_files)
+        _restore_locked_files(scaffold_dir, stage, locked_files)
+        _overlay_directory(hidden_dir, stage)
+        _maybe_link_preinstalled_deps(str(manifest["id"]), stage, scaffold_dir)
+
+        raw_gates = manifest.get("gates", {})
+        gates_spec = raw_gates if isinstance(raw_gates, dict) else {}
+        results: dict[str, GateResult] = {}
+
+        for gate_name in ("G1_build", "G2_lint", "G3_types_sanitizers", "G4_tests"):
+            raw_spec = gates_spec.get(gate_name, {})
+            spec = raw_spec if isinstance(raw_spec, dict) else {}
+            results[gate_name] = _evaluate_command_gate(
+                gate_name, spec, stage, env, nonce
+            )
+
+        raw_banned = manifest.get("banned_patterns", [])
+        banned = (
+            [
+                {"pattern": str(r["pattern"]), "reason": str(r["reason"])}
+                for r in raw_banned
+                if isinstance(r, dict)
+            ]
+            if isinstance(raw_banned, list)
+            else []
+        )
+        results["G5_safety"] = evaluate_safety_gate(
+            stage, source_globs, banned, excluded_rel_paths=hidden_rel_paths
+        )
+        results["G6_hygiene"] = evaluate_hygiene_gate(
+            stage,
+            required_files,
+            source_globs,
+            tamper_issues,
+            ignored_files=ignored_files,
+        )
+
+    overall, passed, applicable = _compute_overall_status(results)
+    files_list = loaded_files if loaded_files is not None else []
+    instr_hash = (
+        instructions_sha256
+        if instructions_sha256 is not None
+        else hashlib.sha256("\n".join(files_list).encode("utf-8")).hexdigest()
+    )
+
+    return EvalRecord(
+        harness_version=HARNESS_VERSION,
+        protocol_git_sha=current_git_sha(root),
+        starter_sha256=compute_tree_sha256(scaffold_dir),
+        submission_sha256=compute_tree_sha256(submission_dir),
+        hidden_tests_sha256=compute_tree_sha256(hidden_dir),
+        task_manifest_sha256=compute_tree_sha256(task_json),
+        instructions_sha256=instr_hash,
+        date=datetime.now(UTC).isoformat(),
+        task_id=str(manifest["id"]),
+        pair_id=pair_id,
+        isolation=isolation,
+        arm=arm,
+        model_id=model_id,
+        provider=provider,
+        cohort=cohort,
+        temperature=temperature,
+        max_output_tokens=max_output_tokens,
+        seed=seed,
+        trials=trials,
+        loaded_files=files_list,
+        initial_attempt_passed=(
+            initial_attempt_passed if initial_attempt_passed is not None else passed
+        ),
+        repair_iterations=repair_iterations,
+        overall_status=overall,
+        passed_gates=passed,
+        applicable_gates=applicable,
+        gates=results,
+    )
+
+
+def render_markdown_table(records: list[EvalRecord]) -> str:
+    """Render evaluation records into a concise Markdown summary table.
+
+    Args:
+        records: List of ``EvalRecord`` entries.
+
+    Returns:
+        Formatted GitHub-style Markdown table string.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(R), where R is the number of records.
+
+    Space complexity:
+        O(R).
+    """
+    header = (
+        "| Task | Arm | G1 | G2 | G3 | G4 | G5 | G6 | Score | Overall |\n"
+        "|---|---|---|---|---|---|---|---|---:|---|"
+    )
+    rows = [header]
+    for rec in records:
+        g = rec["gates"]
+        rows.append(
+            f"| {rec['task_id']} | {rec['arm']} "
+            f"| {g['G1_build']['status']} | {g['G2_lint']['status']} "
+            f"| {g['G3_types_sanitizers']['status']} | {g['G4_tests']['status']} "
+            f"| {g['G5_safety']['status']} | {g['G6_hygiene']['status']} "
+            f"| {rec['passed_gates']}/{rec['applicable_gates']} "
+            f"| {rec['overall_status']} |"
+        )
+    return "\n".join(rows)
+
+
+def _failing_gate_details(record: EvalRecord) -> str:
+    """Render each failing gate's command and evidence for self-check output."""
+    lines = [
+        f"\n    [{name}] {result['command']}\n      "
+        + result["evidence"].replace("\n", "\n      ")
+        for name, result in record["gates"].items()
+        if result["status"] == "FAIL"
+    ]
+    return "".join(lines)
+
+
+def _check_self_pair(
+    task_dir: Path,
+    ref_rec: EvalRecord,
+    faulty_rec: EvalRecord,
+    *,
+    strict: bool,
+) -> list[str]:
+    """Validate one task's reference/faulty self-check outcomes."""
+    failures: list[str] = []
+    tid = task_dir.name
+    if ref_rec["overall_status"] == "FAIL":
+        failures.append(
+            f"{tid}: reference submission FAILED{_failing_gate_details(ref_rec)}"
+        )
+    elif strict and ref_rec["overall_status"] == "BLOCKED":
+        failures.append(f"{tid}: reference submission BLOCKED under --strict")
+
+    if faulty_rec["overall_status"] == "PASS":
+        failures.append(f"{tid}: faulty submission unexpectedly PASSED")
+
+    manifest: dict[str, object] = json.loads(
+        (task_dir / "task.json").read_text(encoding="utf-8")
+    )
+    raw_expected = manifest.get("expected_faulty_fail_gates", [])
+    expected_gates = (
+        [str(g) for g in raw_expected] if isinstance(raw_expected, list) else []
+    )
+    if ref_rec["overall_status"] == "PASS":
+        for gate_name in expected_gates:
+            gate_result = faulty_rec["gates"].get(gate_name)
+            status = gate_result["status"] if gate_result is not None else None
+            if status != "FAIL":
+                failures.append(
+                    f"{tid}: faulty fixture expected to FAIL {gate_name}, got {status}"
+                )
+    return failures
+
+
+def _verify_single_task_pair(
+    task_dir: Path,
+    task_id: str,
+    *,
+    strict: bool,
+    root: Path,
+) -> tuple[list[EvalRecord], list[str]]:
+    """Grade one task's reference and faulty fixtures and validate invariants."""
+    ref_dir = task_dir / "reference"
+    faulty_dir = task_dir / "faulty"
+    if not (ref_dir.is_dir() and faulty_dir.is_dir()):
+        return [], [f"{task_id}: missing reference/ or faulty/ fixture"]
+
+    ref_rec = grade_submission(task_dir, ref_dir, arm="reference", root=root)
+    faulty_rec = grade_submission(task_dir, faulty_dir, arm="faulty", root=root)
+    failures: list[str] = []
+    for rec in (ref_rec, faulty_rec):
+        inv_errors = validate_record_invariants(rec)
+        if inv_errors:
+            failures.append(f"{task_id} ({rec['arm']}): schema {inv_errors}")
+    failures.extend(_check_self_pair(task_dir, ref_rec, faulty_rec, strict=strict))
+    return [ref_rec, faulty_rec], failures
+
+
+def run_verify_self(
+    evals_dir: Path = EVALS_DIR,
+    *,
+    strict: bool = False,
+    out_path: Path | None = None,
+    root: Path = ROOT,
+) -> tuple[int, list[EvalRecord]]:
+    """Verify exact 12-task inventory passes on ``reference/`` and fails on ``faulty/``.
+
+    Args:
+        evals_dir: Directory containing ``<task_id>/`` subdirectories.
+        strict: When True, any ``BLOCKED`` reference causes exit code ``1``.
+        out_path: Optional JSONL file path to write recorded results.
+        root: Repository root directory.
+
+    Returns:
+        Tuple of ``(exit_code, records)``. Exit ``0`` only when all 12 tasks
+        exist, zero references fail, all expected faulty gates fail, and (in
+        ``strict=True`` mode) zero tasks are ``BLOCKED``.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(K * T), where K is task count and T is average grading runtime.
+
+    Space complexity:
+        O(K).
+    """
+    records: list[EvalRecord] = []
+    failures: list[str] = []
+
+    if not evals_dir.is_dir():
+        print(f"eval grader self-check: FAIL (missing {evals_dir})")
+        return 1, records
+
+    actual_tasks = {p.name for p in evals_dir.iterdir() if p.is_dir()}
+    missing = sorted(EXPECTED_EVAL_TASKS - actual_tasks)
+    extra = sorted(actual_tasks - EXPECTED_EVAL_TASKS)
+    if missing:
+        failures.append(f"missing expected eval tasks: {missing}")
+    if extra:
+        failures.append(f"unexpected extra eval tasks: {extra}")
+
+    for task_id in sorted(EXPECTED_EVAL_TASKS & actual_tasks):
+        pair_records, pair_failures = _verify_single_task_pair(
+            evals_dir / task_id, task_id, strict=strict, root=root
+        )
+        records.extend(pair_records)
+        failures.extend(pair_failures)
+
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            "".join(json.dumps(rec) + "\n" for rec in records), encoding="utf-8"
+        )
+
+    print(render_markdown_table(records))
+    ref_pass = sum(
+        1 for r in records if r["arm"] == "reference" and r["overall_status"] == "PASS"
+    )
+    ref_blocked = sum(
+        1
+        for r in records
+        if r["arm"] == "reference" and r["overall_status"] == "BLOCKED"
+    )
+    print(
+        f"\nsummary: {ref_pass}/{len(EXPECTED_EVAL_TASKS)} references PASS, "
+        f"{ref_blocked}/{len(EXPECTED_EVAL_TASKS)} BLOCKED (strict={strict})"
+    )
+
+    if failures:
+        print("eval grader self-check: FAIL")
+        for item in failures:
+            print(f"- {item}")
+        return 1, records
+
+    label = "PASS" if ref_blocked == 0 else "PARTIAL (host toolchains missing)"
+    print(f"eval grader self-check: {label}")
+    return 0, records
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build CLI argument parser for ``grade-eval.py``."""
+    parser = argparse.ArgumentParser(
+        description="Grade submissions against The Polyglot Protocol eval tasks."
+    )
+    parser.add_argument("--task", help="task ID under evals/tasks/")
+    parser.add_argument("--submission", type=Path, help="submission directory to grade")
+    parser.add_argument(
+        "--arm",
+        choices=("baseline", "baseline-retry", "treatment", "reference", "faulty"),
+        default="treatment",
+        help="evaluation arm label",
+    )
+    parser.add_argument("--pair-id", default=None, help="optional paired trial ID")
+    parser.add_argument("--model-id", default="unspecified", help="model identifier")
+    parser.add_argument("--provider", default="unspecified", help="model provider")
+    parser.add_argument(
+        "--cohort",
+        choices=("small-fast", "mid-tier", "frontier-control", "self-check"),
+        default="small-fast",
+        help="model size cohort",
+    )
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--max-output-tokens", type=int, default=4096)
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--trials", type=int, default=1)
+    parser.add_argument("--repair-iterations", type=int, default=0)
+    parser.add_argument("--initial-attempt-passed", type=int, default=None)
+    parser.add_argument(
+        "--context-file",
+        type=Path,
+        help="optional context JSON from run-eval.py supplying loaded_files & hash",
+    )
+    parser.add_argument("--out", type=Path, help="optional JSONL file to append/write")
+    parser.add_argument(
+        "--verify-self",
+        action="store_true",
+        help="verify all 12 tasks pass on reference/ and fail on faulty/",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="with --verify-self, fail if ANY reference task is BLOCKED",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point for ``grade-eval.py``."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.verify_self:
+        code, _ = run_verify_self(
+            EVALS_DIR, strict=args.strict, out_path=args.out, root=ROOT
+        )
+        return code
+
+    if not args.task or args.submission is None:
+        parser.error("provide either --verify-self or both --task and --submission")
+    if not TASK_ID_PATTERN.match(args.task):
+        parser.error(f"invalid task id: {args.task!r}")
+
+    loaded_files: list[str] | None = None
+    instr_hash: str | None = None
+    if args.context_file is not None and args.context_file.is_file():
+        ctx = json.loads(args.context_file.read_text(encoding="utf-8"))
+        if isinstance(ctx.get("loaded_files"), list):
+            loaded_files = [str(x) for x in ctx["loaded_files"]]
+        if isinstance(ctx.get("instructions_sha256"), str):
+            instr_hash = ctx["instructions_sha256"]
+
+    task_dir = EVALS_DIR / args.task
+    record = grade_submission(
+        task_dir,
+        args.submission,
+        arm=args.arm,
+        model_id=args.model_id,
+        provider=args.provider,
+        cohort=args.cohort,
+        temperature=args.temperature,
+        max_output_tokens=args.max_output_tokens,
+        seed=args.seed,
+        trials=args.trials,
+        loaded_files=loaded_files,
+        instructions_sha256=instr_hash,
+        initial_attempt_passed=args.initial_attempt_passed,
+        repair_iterations=args.repair_iterations,
+        pair_id=args.pair_id,
+        root=ROOT,
+    )
+    schema_errors = validate_record_invariants(record)
+    if schema_errors:
+        msg = f"error: refusing to emit schema-invalid record: {schema_errors}"
+        raise SystemExit(msg)
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        with args.out.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record) + "\n")
+
+    print(render_markdown_table([record]))
+    return 0 if record["overall_status"] == "PASS" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

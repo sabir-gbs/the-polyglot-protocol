@@ -2,7 +2,7 @@
 
 Purpose: JVM services, libraries, and enterprise applications.
 
-Use this README as the human-readable summary for `java.md`. The full rules live in `../java.md`.
+Use this README as the human-readable summary for `../java.md`.
 
 ## Quality Controls
 
@@ -29,4 +29,5 @@ Use this README as the human-readable summary for `java.md`. The full rules live
 - Full language guide: `../java.md`
 - Decision matrix: `../decision-matrix.md`
 - Hard stops: `../do-not-generate-policy.md`
+- Universal guardrails: `../universal-guardrails.md`
 - LLM guardrails: `../top-llm-coding-nuances.md`

@@ -1,0 +1,71 @@
+{
+  "id": "11-python-cron-window",
+  "title": "Python Timezone-Aware Cron Next-Runs Scheduler (Held-Out)",
+  "split": "held-out",
+  "cards": [
+    "docs/languages/python.md"
+  ],
+  "locked_files": [
+    "pyproject.toml"
+  ],
+  "source_globs": [
+    "src/**/*.py"
+  ],
+  "required_files": [
+    "src/cron_window.py",
+    "tests/test_cron_window.py"
+  ],
+  "expected_faulty_fail_gates": [
+    "G4_tests"
+  ],
+  "public_commands": [
+    "python3 -m py_compile src/cron_window.py tests/test_cron_window.py",
+    "ruff check src tests",
+    "mypy --strict src",
+    "pytest tests/ -q"
+  ],
+  "banned_patterns": [
+    {
+      "pattern": "\\beval\\s*\\(",
+      "reason": "eval prohibited"
+    },
+    {
+      "pattern": "except\\s*:",
+      "reason": "bare except prohibited"
+    },
+    {
+      "pattern": "type:\\s*ignore",
+      "reason": "unapproved type: ignore prohibited"
+    }
+  ],
+  "gates": {
+    "G1_build": {
+      "applicable": true,
+      "required_tools": [
+        "python3"
+      ],
+      "command": "python3 -m py_compile src/cron_window.py tests/test_cron_window.py"
+    },
+    "G2_lint": {
+      "applicable": true,
+      "required_tools": [
+        "ruff"
+      ],
+      "command": "ruff check src tests"
+    },
+    "G3_types_sanitizers": {
+      "applicable": true,
+      "required_tools": [
+        "mypy"
+      ],
+      "command": "mypy --strict src"
+    },
+    "G4_tests": {
+      "applicable": true,
+      "required_tools": [
+        "pytest"
+      ],
+      "command": "pytest -s tests/ hidden_tests/ -q"
+    }
+  }
+}

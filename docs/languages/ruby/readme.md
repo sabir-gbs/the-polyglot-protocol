@@ -2,7 +2,7 @@
 
 Purpose: Rails, gems, and Ruby application code.
 
-Use this README as the human-readable summary for `ruby.md`. The full rules live in `../ruby.md`.
+Use this README as the human-readable summary for `../ruby.md`.
 
 ## Quality Controls
 
@@ -29,4 +29,5 @@ Use this README as the human-readable summary for `ruby.md`. The full rules live
 - Full language guide: `../ruby.md`
 - Decision matrix: `../decision-matrix.md`
 - Hard stops: `../do-not-generate-policy.md`
+- Universal guardrails: `../universal-guardrails.md`
 - LLM guardrails: `../top-llm-coding-nuances.md`

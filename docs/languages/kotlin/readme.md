@@ -2,7 +2,7 @@
 
 Purpose: Android, JVM services, Gradle plugins, and multiplatform code.
 
-Use this README as the human-readable summary for `kotlin.md`. The full rules live in `../kotlin.md`.
+Use this README as the human-readable summary for `../kotlin.md`.
 
 ## Quality Controls
 
@@ -29,4 +29,5 @@ Use this README as the human-readable summary for `kotlin.md`. The full rules li
 - Full language guide: `../kotlin.md`
 - Decision matrix: `../decision-matrix.md`
 - Hard stops: `../do-not-generate-policy.md`
+- Universal guardrails: `../universal-guardrails.md`
 - LLM guardrails: `../top-llm-coding-nuances.md`

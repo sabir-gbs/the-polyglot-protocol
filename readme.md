@@ -3,13 +3,17 @@
 ![The Polyglot Protocol featured graphic](assets/polyglot-protocol-featured.png)
 
 A senior-engineer protocol for polyglot code generation (codebases that span
-multiple programming languages, frameworks, or runtimes), architecture,
-testing, security, performance, and agent validation.
+multiple programming languages, frameworks, or runtimes), built specifically so
+**smaller, faster, and cost-efficient coding models**—such as Gemini 4 Hydrogen,
+GPT-6 Luna, Claude Haiku, GPT Terra, Claude Sonnet, DeepSeek Flash, Qwen, GLM,
+and Inkling—can consistently produce **high-performance, well-designed, accurate,
+verified production code**.
 
-This project packages a portable skill for Codex, Claude Code, OpenCode, and
-other skill-capable coding agents. It helps agents make disciplined coding
-decisions across languages without inventing APIs, skipping repository
-discovery, overengineering, or ignoring validation.
+This project packages a portable, low-token skill for Codex, Claude Code,
+OpenCode, and other skill-capable coding agents. Through progressive disclosure,
+compact Tier-1 language cards, concrete Bad-vs-Good code patterns, failure-trap
+tables, and binary compiler/linter/test verification gates, it turns fast models
+into disciplined senior engineers without context overload or guesswork.
 
 The Polyglot Protocol is a protocol, not a framework: it does not replace an
 agent runtime, command system, planner, or orchestration layer. Instead, it
@@ -129,13 +133,31 @@ If you have to ask for these things manually, you need a protocol.
 
 ## What It Includes
 
-- `SKILL.md`: skill entrypoint
-- `docs/languages/`: individualized guidance for 22 languages
+- `SKILL.md`: progressive-disclosure skill entrypoint (load only what the task needs)
+- `docs/workflow/small-model-execution-loop.md`: compact 5-step execution loop,
+  error-driven repair protocol, and binary completion gates built for smaller
+  and fast models
+- `docs/languages/`: individualized guidance for **24 languages, runtimes, and
+  frameworks** — **14 Tier-1 2026 priority cards** (with small-model failure
+  traps, idiomatic Bad-vs-Good code patterns, runnable verification gates, and
+  a strict `<= 260`-line compact limit) + 10 Tier-2 guides
+- `docs/languages/universal-guardrails.md`: shared test-first, refactoring,
+  senior decision, final guardrail, and LLM coding guardrail standards
 - `docs/languages/<language>/readme.md`: human-readable quality,
-  completeness, and accuracy decisions for each language
+  completeness, and accuracy decisions for each language and runtime
+- `evals/` + `docs/evals/small-model-benchmarks.md`: **12 executable A/B eval
+  task packages** (pinned scaffolds, grader-owned hidden tests, reference &
+  faulty fixtures, JSON schema, Dockerfile) plus `scripts/run-eval.py` and
+  `scripts/grade-eval.py`
 - `docs/language-guidelines.md`: language selection and default-script policy
-- `docs/workflow/dev-workflow.md`: planning, audit, validation, and `N/A` rules
-- `scripts/validate-workspace.py`: full local validation
+- `docs/workflow/dev-workflow.md`: optional formal workflow, Docker, Lighthouse,
+  and browser QA profiles
+- `scripts/validate-workspace.py`: full local validation (structure, naming,
+  frontmatter, Tier-1 line/section contracts, eval manifests, and link/path
+  integrity)
+- `scripts/install-skill.py`: portable skill installer with `--dry-run`, atomic
+  staged replacement, and path/unrelated-directory safety guards
+- `tests/`: automated `pytest` suite for repository scripts
 - `adapters/`: lightweight guidance and human-readable README files for Codex,
   Claude Code, and OpenCode
 
@@ -146,51 +168,59 @@ or copy the relevant adapter into the target agent's expected guidance location.
 
 ## One-Line Install
 
-Codex:
+Requires `git` and `python3` (uses a unique temporary directory and atomic
+staged replacement):
+
+Codex (macOS/Linux):
 
 ```sh
-git clone https://github.com/sabir-gbs/the-polyglot-protocol.git /tmp/the-polyglot-protocol && python /tmp/the-polyglot-protocol/scripts/install-skill.py --agent codex --force
+tmp="$(mktemp -d)" && git clone --depth 1 https://github.com/sabir-gbs/the-polyglot-protocol.git "$tmp/repo" && python3 "$tmp/repo/scripts/install-skill.py" --agent codex --force && rm -rf "$tmp"
 ```
 
-Claude Code:
+Claude Code (macOS/Linux):
 
 ```sh
-git clone https://github.com/sabir-gbs/the-polyglot-protocol.git /tmp/the-polyglot-protocol && python /tmp/the-polyglot-protocol/scripts/install-skill.py --agent claude-code --force
+tmp="$(mktemp -d)" && git clone --depth 1 https://github.com/sabir-gbs/the-polyglot-protocol.git "$tmp/repo" && python3 "$tmp/repo/scripts/install-skill.py" --agent claude-code --force && rm -rf "$tmp"
 ```
 
-OpenCode:
+OpenCode (macOS/Linux — installs to `~/.config/opencode/skills/the-polyglot-protocol`):
 
 ```sh
-git clone https://github.com/sabir-gbs/the-polyglot-protocol.git /tmp/the-polyglot-protocol && python /tmp/the-polyglot-protocol/scripts/install-skill.py --agent opencode --force
+tmp="$(mktemp -d)" && git clone --depth 1 https://github.com/sabir-gbs/the-polyglot-protocol.git "$tmp/repo" && python3 "$tmp/repo/scripts/install-skill.py" --agent opencode --force && rm -rf "$tmp"
 ```
 
-Custom location:
+Custom location (add `--dry-run` to preview without modifying files):
 
 ```sh
-git clone https://github.com/sabir-gbs/the-polyglot-protocol.git /tmp/the-polyglot-protocol && python /tmp/the-polyglot-protocol/scripts/install-skill.py --target ~/path/to/skills/the-polyglot-protocol --force
+python3 scripts/install-skill.py --target ~/path/to/skills/the-polyglot-protocol --force
 ```
 
-Validate the project:
+Validate the project and verify the executable eval grader:
 
 ```sh
-python scripts/validate-workspace.py
+python3 scripts/validate-workspace.py
+python3 scripts/grade-eval.py --verify-self
 ```
 
-Expected result:
+Expected structural validation result:
 
 ```text
 language guidance validation: PASS
-language files: 22
-language readmes: 22
-operational files: 11
-score: 100/100
+language files: 24 (tier-1: 14, tier-2: 10)
+language readmes: 24
+operational files: 13
+eval tasks: 12
+structure: PASS
 workspace validation: PASS
 ```
 
-## Language Coverage
+## Language & Runtime Coverage (2026 Priority)
 
-Bash, C, C#, C++, CSS, Dart, Go, HTML, Java, JavaScript, Kotlin, Lua, PHP,
-Python, R, Ruby, Rust, Shopify Liquid, SQL, Swift, TypeScript, and Zig.
+- **Tier-1 Priority Cards (Small-Model Optimized — Traps + Idiomatic Code + Binary Gates)**:
+  Python, TypeScript, JavaScript, Node.js, React, Rust, C, C++, Go, Java, C#,
+  SQL, HTML, and CSS.
+- **Tier-2 Production & Platform-Native Guides**:
+  Bash, Dart, Kotlin, Lua, PHP, R, Ruby, Shopify Liquid, Swift, and Zig.
 
 ## Core Principles
 
@@ -222,10 +252,9 @@ Each coding environment adapter also has a README:
 
 ## Project Status
 
-Current validation score: `100/100`.
-
-See `docs/languages/score-report.md` for the score report and
-`docs/languages/scoring-rubric.md` for the rubric.
+- Structural & contract validation: `PASS` (`python3 scripts/validate-workspace.py`)
+- Executable eval grader self-check: `PASS` (`python3 scripts/grade-eval.py --verify-self`)
+- Live LLM A/B trial results: none published yet (see [docs/languages/score-report.md](docs/languages/score-report.md) and [docs/evals/small-model-benchmarks.md](docs/evals/small-model-benchmarks.md))
 
 ## License
 

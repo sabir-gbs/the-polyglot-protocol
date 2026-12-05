@@ -1,0 +1,73 @@
+{
+  "id": "13-ts-rate-limiter",
+  "title": "TypeScript Bounded-Memory Multi-Tenant Token-Bucket Rate Limiter (Held-Out)",
+  "split": "held-out",
+  "cards": [
+    "docs/languages/typescript.md",
+    "docs/languages/nodejs.md"
+  ],
+  "locked_files": [
+    "package.json",
+    "package-lock.json",
+    "tsconfig.json",
+    "eslint.config.mjs"
+  ],
+  "source_globs": [
+    "src/**/*.ts"
+  ],
+  "required_files": [
+    "src/rate-limiter.ts",
+    "test/rate-limiter.test.ts"
+  ],
+  "expected_faulty_fail_gates": [
+    "G4_tests"
+  ],
+  "public_commands": [
+    "npm run build",
+    "npm run lint",
+    "npm run typecheck",
+    "npm test"
+  ],
+  "banned_patterns": [
+    {
+      "pattern": ":\\s*any\\b",
+      "reason": "explicit any prohibited"
+    },
+    {
+      "pattern": "@ts-ignore",
+      "reason": "@ts-ignore prohibited"
+    }
+  ],
+  "gates": {
+    "G1_build": {
+      "applicable": true,
+      "required_tools": [
+        "node>=24"
+      ],
+      "command": "node --check src/rate-limiter.ts && node --check test/rate-limiter.test.ts"
+    },
+    "G2_lint": {
+      "applicable": true,
+      "required_tools": [
+        "node>=24",
+        "path:node_modules"
+      ],
+      "command": "npx --no-install eslint src/rate-limiter.ts test/rate-limiter.test.ts"
+    },
+    "G3_types_sanitizers": {
+      "applicable": true,
+      "required_tools": [
+        "node>=24",
+        "path:node_modules"
+      ],
+      "command": "npx --no-install tsc --noEmit"
+    },
+    "G4_tests": {
+      "applicable": true,
+      "required_tools": [
+        "node>=24"
+      ],
+      "command": "node --experimental-strip-types --test test/rate-limiter.test.ts hidden-tests/rate-limiter.hidden.test.ts"
+    }
+  }
+}
