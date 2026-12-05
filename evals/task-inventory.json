@@ -17,6 +17,7 @@
     "13-ts-rate-limiter",
     "14-python-log-query",
     "15-rust-text-diff",
+    "16-c-base64-codec",
     "19-python-word-rank",
     "20-rust-range-merge",
     "21-c-utf8-validator"
@@ -26,7 +27,8 @@
     "12-rust-kv-wal",
     "13-ts-rate-limiter",
     "14-python-log-query",
-    "15-rust-text-diff"
+    "15-rust-text-diff",
+    "16-c-base64-codec"
   ],
   "edge_case_tasks": [
     "19-python-word-rank",
