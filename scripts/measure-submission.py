@@ -11,6 +11,11 @@ so a broken run can never look fast.
 Usage:
     python3 scripts/measure-submission.py --task ID --submission DIR --arm ARM \\
         --pair-id P --seed N --model-id M --out FILE
+    python3 scripts/measure-submission.py --run-dir evals/results/<run-name>
+
+A crash while measuring one submission (or a kept workspace that is missing)
+is written as ``FAILED`` records, so a run-directory loop never stops early
+and never drops a submission.
 """
 
 from __future__ import annotations
@@ -469,47 +474,221 @@ def measure_submission(
         ]
 
 
-def main() -> int:
-    """Run the CLI and append measurement records as JSON lines.
+def _failed_records(
+    task_dir: Path, base: dict[str, object], error: str
+) -> list[dict[str, object]]:
+    """Build one ``FAILED`` record per measure command (or one if unreadable).
 
     Args:
-        None (reads ``sys.argv``).
+        task_dir: Task directory whose manifest names the commands.
+        base: Identity fields (task, pair, arm, seed, model).
+        error: Error text stored in every record.
 
     Returns:
-        Process exit code: ``0`` on success, ``2`` for an unknown task.
+        ``FAILED`` records with no timing fields; empty when the manifest is
+        readable and has no ``measure`` block.
 
     Raises:
         None.
 
     Time complexity:
-        O(C * R * T) as in ``measure_submission``.
+        O(C) for C commands.
+
+    Space complexity:
+        O(C).
+    """
+    try:
+        manifest = json.loads((task_dir / "task.json").read_text(encoding="utf-8"))
+    except OSError, ValueError:
+        return [_record(base, "measure", "FAILED", error)]
+    if not isinstance(manifest, dict):
+        return [_record(base, "measure", "FAILED", error)]
+    measure = manifest.get("measure")
+    if not isinstance(measure, dict):
+        return []  # the task measures nothing, so no row is missing
+    if isinstance(manifest.get("id"), str):
+        base = {**base, "task_id": manifest["id"]}
+    commands = measure.get("commands")
+    names = [
+        str(spec["name"])
+        for spec in (commands if isinstance(commands, list) else [])
+        if isinstance(spec, dict) and "name" in spec
+    ]
+    return [_record(base, name, "FAILED", error) for name in names or ["measure"]]
+
+
+def measure_or_fail(
+    task_dir: Path,
+    submission: Path,
+    *,
+    arm: str,
+    pair_id: str,
+    seed: int,
+    model_id: str,
+) -> list[dict[str, object]]:
+    """Measure one submission; a crash becomes ``FAILED`` records, not an abort.
+
+    Args:
+        task_dir: ``evals/tasks/<id>`` directory holding ``task.json``.
+        submission: Directory with the submitted files.
+        arm: Experiment arm label.
+        pair_id: Pair identifier.
+        seed: Pair seed.
+        model_id: Builder model identifier.
+
+    Returns:
+        The records from ``measure_submission``, or ``FAILED`` records naming
+        the error when it raised or the submission directory is missing.
+
+    Raises:
+        None.
+
+    Time complexity:
+        Same as ``measure_submission``.
+
+    Space complexity:
+        Same as ``measure_submission``.
+    """
+    base: dict[str, object] = {
+        "task_id": task_dir.name,
+        "pair_id": pair_id,
+        "arm": arm,
+        "seed": seed,
+        "model_id": model_id,
+    }
+    if not submission.is_dir():
+        return _failed_records(task_dir, base, f"workspace missing: {submission}")
+    try:
+        return measure_submission(
+            task_dir,
+            submission,
+            arm=arm,
+            pair_id=pair_id,
+            seed=seed,
+            model_id=model_id,
+        )
+    except Exception as err:
+        # Any crash must become a record, so the run loop never loses a row.
+        msg = f"measurement crashed: {type(err).__name__}: {err}"
+        return _failed_records(task_dir, base, msg)
+
+
+def measure_run_dir(run_dir: Path, tasks_dir: Path) -> list[dict[str, object]]:
+    """Measure every kept workspace listed in ``<run_dir>/records.jsonl``.
+
+    Each record's workspace is ``workspaces/<task_id>/<pair_id>/<arm>/``. A
+    missing workspace or a crash for one submission is recorded as ``FAILED``
+    and the loop goes on.
+
+    Args:
+        run_dir: Run directory holding ``records.jsonl`` and ``workspaces/``.
+        tasks_dir: Directory holding one folder per task id.
+
+    Returns:
+        All measurement records in record order.
+
+    Raises:
+        OSError: If ``records.jsonl`` cannot be read.
+        ValueError: If a line of ``records.jsonl`` is not valid JSON.
+
+    Time complexity:
+        O(N * C * R * T) for N records.
+
+    Space complexity:
+        O(N * C) records plus one submission copy at a time.
+    """
+    rows: list[dict[str, object]] = []
+    text = (run_dir / "records.jsonl").read_text(encoding="utf-8")
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        record = json.loads(line)
+        task_id = str(record.get("task_id"))
+        pair_id = str(record.get("pair_id"))
+        arm = str(record.get("arm"))
+        seed = record.get("seed")
+        rows += measure_or_fail(
+            tasks_dir / task_id,
+            run_dir / "workspaces" / task_id / pair_id / arm,
+            arm=arm,
+            pair_id=pair_id,
+            seed=seed if isinstance(seed, int) else -1,
+            model_id=str(record.get("model_id")),
+        )
+    return rows
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the CLI parser (single submission or a whole run directory)."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run-dir", type=Path, default=None)
+    parser.add_argument("--tasks-dir", type=Path, default=EVALS_DIR)
+    parser.add_argument("--task")
+    parser.add_argument("--submission", type=Path)
+    parser.add_argument("--arm")
+    parser.add_argument("--pair-id")
+    parser.add_argument("--seed", type=int)
+    parser.add_argument("--model-id")
+    parser.add_argument("--out", type=Path)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the CLI and append measurement records as JSON lines.
+
+    With ``--run-dir`` every kept workspace of the run is measured into
+    ``<run-dir>/measurements.jsonl`` (or ``--out``). Otherwise one submission
+    is measured and ``--task``, ``--submission``, ``--arm``, ``--pair-id``,
+    ``--seed``, ``--model-id``, and ``--out`` are required. A crash while
+    measuring a submission is written as ``FAILED`` records.
+
+    Args:
+        argv: Optional argument list (defaults to ``sys.argv[1:]``).
+
+    Returns:
+        Process exit code: ``0`` on success, ``2`` for bad arguments or an
+        unknown task.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(C * R * T) per submission, as in ``measure_submission``.
 
     Space complexity:
         O(S + B).
     """
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--task", required=True)
-    parser.add_argument("--submission", required=True, type=Path)
-    parser.add_argument("--arm", required=True)
-    parser.add_argument("--pair-id", required=True)
-    parser.add_argument("--seed", required=True, type=int)
-    parser.add_argument("--model-id", required=True)
-    parser.add_argument("--out", required=True, type=Path)
-    args = parser.parse_args()
-    task_dir = EVALS_DIR / args.task
-    if not (task_dir / "task.json").is_file():
-        print(f"unknown task: {args.task}", file=sys.stderr)
-        return 2
-    records = measure_submission(
-        task_dir,
-        args.submission,
-        arm=args.arm,
-        pair_id=args.pair_id,
-        seed=args.seed,
-        model_id=args.model_id,
-    )
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    with args.out.open("a", encoding="utf-8") as handle:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    tasks_dir: Path = args.tasks_dir
+    if args.run_dir is not None:
+        if not (args.run_dir / "records.jsonl").is_file():
+            print(f"missing records.jsonl in {args.run_dir}", file=sys.stderr)
+            return 2
+        out: Path = args.out or args.run_dir / "measurements.jsonl"
+        records = measure_run_dir(args.run_dir, tasks_dir)
+    else:
+        needed = ("task", "submission", "arm", "pair_id", "seed", "model_id", "out")
+        missing = [name for name in needed if getattr(args, name) is None]
+        if missing:
+            flags = ", ".join("--" + name.replace("_", "-") for name in missing)
+            print(f"missing required arguments: {flags}", file=sys.stderr)
+            return 2
+        task_dir = tasks_dir / args.task
+        if not (task_dir / "task.json").is_file():
+            print(f"unknown task: {args.task}", file=sys.stderr)
+            return 2
+        out = args.out
+        records = measure_or_fail(
+            task_dir,
+            args.submission,
+            arm=args.arm,
+            pair_id=args.pair_id,
+            seed=args.seed,
+            model_id=args.model_id,
+        )
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("a", encoding="utf-8") as handle:
         for record in records:
             handle.write(json.dumps(record, sort_keys=True) + "\n")
     return 0

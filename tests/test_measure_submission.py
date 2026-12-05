@@ -319,3 +319,78 @@ def test_symlinked_parent_dir_and_bench_are_not_written_through(
     assert (workdir / "bench" / "a.txt").read_text(encoding="utf-8") == "bench"
     assert not (workdir / "d").is_symlink()
     assert not (workdir / "bench").is_symlink()
+
+
+def _crash_for_arm(arm: str) -> Any:
+    """Return a ``measure_submission`` stand-in that raises for one arm."""
+    real = ms.measure_submission
+
+    def fake(task_dir: Path, submission: Path, **kwargs: Any) -> Any:
+        if kwargs["arm"] == arm:
+            msg = "disk on fire"
+            raise RuntimeError(msg)
+        return real(task_dir, submission, **kwargs)
+
+    return fake
+
+
+def _read_rows(path: Path) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in path.read_text().splitlines() if line]
+
+
+def test_cli_records_crash_as_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_dir, sub = make_task(tmp_path, [cmd("print(1)", name="a"), cmd("1", name="b")])
+    monkeypatch.setattr(ms, "measure_submission", _crash_for_arm("baseline"))
+    out = tmp_path / "measurements.jsonl"
+    code = ms.main(
+        [
+            "--tasks-dir", str(task_dir.parent), "--task", task_dir.name,
+            "--submission", str(sub), "--arm", "baseline", "--pair-id", "p1",
+            "--seed", "1", "--model-id", "m", "--out", str(out),
+        ]
+    )  # fmt: skip
+    assert code == 0
+    rows = _read_rows(out)
+    assert [r["name"] for r in rows] == ["a", "b"]
+    for row in rows:
+        assert row["status"] == "FAILED"
+        assert "disk on fire" in row["error"]
+        assert row["wall_s"] is None
+        assert (row["task_id"], row["pair_id"], row["arm"]) == ("t", "p1", "baseline")
+
+
+def test_run_dir_loop_keeps_going_after_one_submission_crashes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made, _ = make_task(tmp_path, [cmd("print('KPI ops 5 ops/s')", name="c")])
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    made.rename(tasks_dir / "t")  # run-dir mode finds tasks by their id
+    run_dir = tmp_path / "run"
+    records = []
+    for arm in ("baseline", "treatment"):
+        (run_dir / "workspaces" / "t" / "p1" / arm).mkdir(parents=True)
+        records.append(
+            {"task_id": "t", "pair_id": "p1", "arm": arm, "seed": 0, "model_id": "m"}
+        )
+    # A record whose workspace was not kept is FAILED, not skipped.
+    records.append(
+        {"task_id": "t", "pair_id": "p2", "arm": "baseline", "seed": 1, "model_id": "m"}
+    )
+    (run_dir / "records.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in records), encoding="utf-8"
+    )
+    monkeypatch.setattr(ms, "measure_submission", _crash_for_arm("baseline"))
+    code = ms.main(["--run-dir", str(run_dir), "--tasks-dir", str(tasks_dir)])
+    assert code == 0
+    rows = {
+        (r["pair_id"], r["arm"]): r for r in _read_rows(run_dir / "measurements.jsonl")
+    }
+    assert rows[("p1", "baseline")]["status"] == "FAILED"
+    assert "disk on fire" in rows[("p1", "baseline")]["error"]
+    assert rows[("p1", "treatment")]["status"] == "OK"
+    assert rows[("p1", "treatment")]["kpis"]["ops"]["median"] == 5.0
+    assert rows[("p2", "baseline")]["status"] == "FAILED"
+    assert "workspace" in rows[("p2", "baseline")]["error"]
