@@ -113,7 +113,8 @@ zero-based position of the offending byte, counted over every byte passed to
 earlier update calls count). For `B64_ERR_BAD_PADDING` and
 `B64_ERR_TRAILING_BITS` that is the byte at which the input first stops being
 a valid prefix: `Q===` reports 1, `QQ=A` reports 3, `QQ==QUJD` reports 4,
-`QR==` reports 2, `QUJ=` reports 3, `QUJD\nQU J` reports 7. For
+`QR==` reports 2, `QUJ=` reports 3. For `B64_ERR_BAD_CHAR` it is the invalid
+byte itself: `QUJD\nQU J` reports 7 (the space; the ignored `\n` counts). For
 `B64_ERR_TRUNCATED` it is the total number of bytes passed to the update
 calls (`QUJDQQ` reports 6). After a data error the decoder must be
 re-initialised before reuse.
