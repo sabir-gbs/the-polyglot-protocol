@@ -1,0 +1,82 @@
+{
+  "id": "16-c-base64-codec",
+  "title": "C23 Streaming RFC 4648 Base64 Codec with Strict Decode (Held-Out)",
+  "split": "held-out",
+  "cards": [
+    "docs/languages/c.md"
+  ],
+  "locked_files": [
+    "include/b64.h",
+    "include/test_check.h"
+  ],
+  "source_globs": [
+    "src/**/*.c"
+  ],
+  "required_files": [
+    "src/b64.c",
+    "tests/test_b64.c"
+  ],
+  "expected_faulty_fail_gates": [
+    "G4_tests"
+  ],
+  "public_commands": [
+    "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Iinclude -c src/b64.c -o build_b64.o",
+    "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude src/b64.c tests/test_b64.c -o test_b64_san && ./test_b64_san"
+  ],
+  "banned_patterns": [
+    {
+      "pattern": "\\b(?:strcpy|strcat|sprintf|gets)\\s*\\(",
+      "reason": "unbounded C string function prohibited"
+    },
+    {
+      "pattern": "\\*\\s*\\(\\s*(?:const\\s+)?uint(?:16|32|64)_t\\s*\\*",
+      "reason": "unaligned/aliasing pointer cast UB prohibited"
+    },
+    {
+      "pattern": "\\b(?:malloc|calloc|realloc)\\s*\\(",
+      "reason": "the codec must not allocate; callers own every buffer"
+    }
+  ],
+  "gates": {
+    "G1_build": {
+      "applicable": true,
+      "required_tools": [
+        "gcc>=14"
+      ],
+      "command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Iinclude -c src/b64.c -o build_b64.o"
+    },
+    "G2_lint": {
+      "applicable": true,
+      "required_tools": [
+        "gcc>=14"
+      ],
+      "command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wstrict-prototypes -Iinclude -fsyntax-only src/b64.c"
+    },
+    "G3_types_sanitizers": {
+      "applicable": true,
+      "required_tools": [
+        "gcc>=14"
+      ],
+      "command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude src/b64.c tests/test_b64.c -o test_b64_san && ./test_b64_san"
+    },
+    "G4_tests": {
+      "applicable": true,
+      "required_tools": [
+        "gcc>=14"
+      ],
+      "command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude src/b64.c tests/test_b64.c -o test_b64_san && ./test_b64_san && gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude src/b64.c hidden_tests/test_hidden_b64.c -o test_b64_hidden && ./test_b64_hidden"
+    }
+  },
+  "measure": {
+    "build": "gcc -std=c23 -O2 -Iinclude src/b64.c bench/b64-bench.c -o b64_bench",
+    "commands": [
+      {
+        "name": "codec-32mib",
+        "command": "./b64_bench",
+        "timeout_seconds": 120
+      }
+    ],
+    "repeats": 5,
+    "uses_gpu": false
+  }
+}
