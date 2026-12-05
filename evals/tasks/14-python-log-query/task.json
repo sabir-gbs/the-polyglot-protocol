@@ -74,7 +74,7 @@
         "python3",
         "pytest"
       ],
-      "command": "python3 hidden_tests/run_hidden.py",
+      "command": "exec python3 hidden_tests/run_hidden.py",
       "timeout_seconds": 180
     }
   },
