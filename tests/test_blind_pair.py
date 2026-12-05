@@ -117,6 +117,36 @@ def test_leak_markers_use_word_boundaries(tmp_path: Path) -> None:
     assert any("red run" in item for side in leaks.values() for item in side)
 
 
+def test_leak_markers_match_suffixed_and_dotted_forms(tmp_path: Path) -> None:
+    text = "# polyglots, red runs, .polyglot-context, edge-case matrix\n"
+    mapping, _ = run(tmp_path, comment=text)
+    leaks = mapping["leaks"]
+    assert isinstance(leaks, dict)
+    joined = " ".join(item for side in leaks.values() for item in side)
+    for marker in ("polyglot", "red run", ".polyglot-context", "edge-case matrix"):
+        assert marker in joined, marker
+
+
+def test_symlinks_are_skipped_and_reported(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.py").write_text("polyglot secret\n", encoding="utf-8")
+    base = make_arm(tmp_path / "base")
+    treat = make_arm(tmp_path / "treat")
+    for arm in (base, treat):
+        (arm / "src" / "linkdir").symlink_to(outside, target_is_directory=True)
+        (arm / "src" / "linkfile.py").symlink_to(outside / "secret.py")
+    out = tmp_path / "out"
+    mapping = blind.blind_pair(base, treat, pair_id="p", seed=1, out_dir=out)
+    skipped = mapping["skipped_symlinks"]
+    assert isinstance(skipped, dict)
+    for side in ("A", "B"):
+        assert skipped[side] == ["src/linkdir", "src/linkfile.py"]
+        assert not (out / side / "src" / "linkdir").exists()
+        assert not (out / side / "src" / "linkfile.py").exists()
+    assert mapping["leaks"] == {"A": [], "B": []}
+
+
 def test_copies_do_not_keep_source_mtime(tmp_path: Path) -> None:
     base = make_arm(tmp_path / "base")
     treat = make_arm(tmp_path / "treat")

@@ -43,10 +43,11 @@ LEAK_MARKERS: tuple[str, ...] = (
 )
 
 
-# One pattern per marker; letters and digits may not touch the match, so
-# "scored run" does not trigger the "red run" marker.
+# One pattern per marker; a letter or digit may not come right before the match,
+# so "scored run" does not trigger "red run". Suffixes are allowed, so plural
+# and past forms such as "polyglots" and "red runs" are still caught.
 LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
-    (m, re.compile(rf"(?<![a-z0-9]){re.escape(m)}(?![a-z0-9])", re.IGNORECASE))
+    (m, re.compile(rf"(?<![a-z0-9]){re.escape(m)}", re.IGNORECASE))
     for m in LEAK_MARKERS
 )
 
@@ -84,12 +85,21 @@ def _is_stripped(path: Path, *, at_root: bool) -> bool:
     return name in STRIPPED_FILES or any(path.match(g) for g in STRIPPED_GLOBS)
 
 
-def _copy_clean(source: Path, dest: Path, *, at_root: bool = True) -> None:
+def _copy_clean(
+    source: Path,
+    dest: Path,
+    *,
+    root: Path,
+    skipped: list[str],
+    at_root: bool = True,
+) -> None:
     """Copy ``source`` into ``dest`` while skipping stripped names.
 
     Args:
         source: Folder to copy.
         dest: Folder to create.
+        root: Submission root, used to name skipped symlinks.
+        skipped: Receives the relative path of every symlink that was skipped.
         at_root: True for the submission root, where build folders are removed.
 
     Returns:
@@ -106,11 +116,15 @@ def _copy_clean(source: Path, dest: Path, *, at_root: bool = True) -> None:
     """
     dest.mkdir(parents=True)
     for entry in sorted(source.iterdir()):
+        if entry.is_symlink():
+            # Never follow links: they could pull in content from outside.
+            skipped.append(entry.relative_to(root).as_posix())
+            continue
         if _is_stripped(entry, at_root=at_root):
             continue
         target = dest / entry.name
-        if entry.is_dir() and not entry.is_symlink():
-            _copy_clean(entry, target, at_root=False)
+        if entry.is_dir():
+            _copy_clean(entry, target, root=root, skipped=skipped, at_root=False)
         else:
             # Copy bytes and mode only; timestamps could hint at run order.
             shutil.copyfile(entry, target)
@@ -184,11 +198,16 @@ def blind_pair(
     sources = {"baseline": baseline, "treatment": treatment}
     out_dir.mkdir(parents=True, exist_ok=True)
     leaks: dict[str, list[str]] = {}
+    skipped_symlinks: dict[str, list[str]] = {}
     for side in ("A", "B"):
         dest = out_dir / side
         if dest.exists():
             shutil.rmtree(dest)
-        _copy_clean(sources[sides[side]], dest)
+        skipped: list[str] = []
+        _copy_clean(
+            sources[sides[side]], dest, root=sources[sides[side]], skipped=skipped
+        )
+        skipped_symlinks[side] = skipped
         leaks[side] = scan_leaks(dest)
     mapping: dict[str, object] = {
         "pair_id": pair_id,
@@ -196,6 +215,7 @@ def blind_pair(
         "A": sides["A"],
         "B": sides["B"],
         "leaks": leaks,
+        "skipped_symlinks": skipped_symlinks,
     }
     (out_dir / MAPPING_NAME).write_text(
         json.dumps(mapping, indent=2, sort_keys=True) + "\n", encoding="utf-8"
