@@ -27,12 +27,14 @@ Apply repository guidance in this order. It matches the precedence rule in
    binary gate states)
 5. `docs/workflow/dev-workflow.md` (only for formal multi-artifact work: Docker,
    Lighthouse, browser QA, multi-round plans)
-6. Root `AGENTS.md` (and `docs/AGENTS.md`)
-7. `docs/language-guidelines.md`
-8. `docs/languages/universal-guardrails.md` and the relevant `docs/languages/<lang>.md`
-9. `docs/languages/python/python.md` or `docs/languages/typescript/typescript.md`
-10. Agent adapter guidance (`adapters/claude-code/CLAUDE.md`, `adapters/codex/AGENTS.md`, `adapters/opencode/AGENTS.md`)
-11. Other repository docs and scripts
+6. `docs/workflow/artifact-group-audit-workflow.md` (dual-auditor gate per
+   artifact group)
+7. Root `AGENTS.md` (and `docs/AGENTS.md`)
+8. `docs/language-guidelines.md`
+9. `docs/languages/universal-guardrails.md` and the relevant `docs/languages/<lang>.md`
+10. `docs/languages/python/python.md` or `docs/languages/typescript/typescript.md`
+11. Agent adapter guidance (`adapters/claude-code/CLAUDE.md`, `adapters/codex/AGENTS.md`, `adapters/opencode/AGENTS.md`)
+12. Other repository docs and scripts
 
 Load these on demand, as `SKILL.md` describes; this list ranks sources when
 they conflict and is not a reading list.
@@ -145,6 +147,33 @@ executing changes.
   specified in `docs/languages/universal-guardrails.md`.
 - Keep changes scoped; avoid unrelated churn.
 
+## Artifact-Group Dual-Auditor Gate
+
+Split multi-artifact work into artifact groups and run each group through the
+dual-auditor gate before starting the next group. The full procedure, roles,
+output contract, and criteria sources are in
+`docs/workflow/artifact-group-audit-workflow.md`.
+
+Summary:
+
+1. Prep: up to 8 workers read, list, and grep the group's files.
+2. Audit: Auditor A and Auditor B, from different model families, score the
+   group independently, in parallel, read-only, across 10 criteria out of `100`.
+3. Check: a worker copies verdict lines and severity tags verbatim.
+4. Score: the orchestrator runs `scripts/score-audit-gate.py`, which re-adds
+   each total and takes the mean.
+5. Gate: pass at a mean of `85` or more with no `CRITICAL` finding. When two
+   model families are not available the gate runs in degraded independence and
+   the bar is `90`. Models come from `profiles/`; see
+   `docs/workflow/role-resolution.md`.
+6. Fix every finding and re-audit as round + 1. If the gate still fails after
+   round 3, stop and report findings and scores to the maintainer.
+
+The gate is additive. It does not replace the Planning And Audit Loop, the
+Post-Codegen Protocol Audit, or the binary verification gates. Passing a group
+lets work continue; it is not a completion claim. Record each group's gate
+rounds in the audit log.
+
 ## Post-Codegen Protocol Audit
 
 After generating or changing code, audit the entire affected codebase against
@@ -201,9 +230,9 @@ unless every criterion is scored `10/10` and verification evidence supports it.
 
 - Never commit secrets, tokens, private keys, or credentials into source,
   remotes, repository config, shell history, or workflow documents.
-- Follow the repository's configured Git authentication mechanism (SSH keys,
-  credential helper, or environment-backed token such as `GITHUB_PAT` in
-  automation/CI). Avoid interactive password prompts in automated workflows.
+- Use `gh auth` for Git and GitHub operations, and check the login with
+  `gh auth status`. Do not use `GITHUB_PAT` or other personal access tokens.
+  Avoid interactive password prompts in automated workflows.
 - Do not push or deploy to production without explicit approval.
 - Verify deployment targets and rollback procedures before any approved release.
 
@@ -215,4 +244,5 @@ Before completing a task, verify:
 2. Validation, lint, type-check, and test output
 3. Applicable container, performance, or browser QA evidence (or `N/A` notes)
 4. Documentation and cross-reference updates
-5. Remaining risks, blockers, or follow-ups
+5. Artifact-group gate results, round counts, and any unavailable auditor
+6. Remaining risks, blockers, or follow-ups

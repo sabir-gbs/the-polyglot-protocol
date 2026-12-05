@@ -152,9 +152,15 @@ If you have to ask for these things manually, you need a protocol.
 - `docs/language-guidelines.md`: language selection and default-script policy
 - `docs/workflow/dev-workflow.md`: optional formal workflow, Docker, Lighthouse,
   and browser QA profiles
+- `docs/workflow/artifact-group-audit-workflow.md`: per-group dual-auditor
+  audit gate, roles, output contract, and pass rules
+- `docs/workflow/role-resolution.md`: how audit roles map to models and
+  harnesses
+- `profiles/`: default and open-weight model profiles, and a blank template
 - `scripts/validate-workspace.py`: full local validation (structure, naming,
-  frontmatter, Tier-1 line/section contracts, eval manifests, and link/path
-  integrity)
+  frontmatter, Tier-1 line/section contracts, eval manifests, profiles, and
+  link/path integrity)
+- `scripts/score-audit-gate.py`: scores a dual-auditor artifact-group gate
 - `scripts/install-skill.py`: portable skill installer with `--dry-run`, atomic
   staged replacement, and path/unrelated-directory safety guards
 - `tests/`: automated `pytest` suite for repository scripts
@@ -163,8 +169,9 @@ If you have to ask for these things manually, you need a protocol.
 
 ## Quick Start
 
-Use the skill folder directly from an agent that supports local skill folders,
-or copy the relevant adapter into the target agent's expected guidance location.
+Use the skill folder directly from an agent that supports local skill folders.
+Install the whole skill folder. Adapter files link to `SKILL.md` and `profiles/`,
+so an adapter copied on its own cannot find them.
 
 ## One-Line Install
 
@@ -174,26 +181,30 @@ staged replacement):
 Codex (macOS/Linux):
 
 ```sh
-tmp="$(mktemp -d)" && git clone --depth 1 https://github.com/sabir-gbs/the-polyglot-protocol.git "$tmp/repo" && python3 "$tmp/repo/scripts/install-skill.py" --agent codex --force && rm -rf "$tmp"
+tmp="$(mktemp -d)" && git clone --depth 1 https://github.com/sabir-gbs/the-polyglot-protocol.git "$tmp/repo" && python3 "$tmp/repo/scripts/install-skill.py" --agent codex && rm -rf "$tmp"
 ```
 
 Claude Code (macOS/Linux):
 
 ```sh
-tmp="$(mktemp -d)" && git clone --depth 1 https://github.com/sabir-gbs/the-polyglot-protocol.git "$tmp/repo" && python3 "$tmp/repo/scripts/install-skill.py" --agent claude-code --force && rm -rf "$tmp"
+tmp="$(mktemp -d)" && git clone --depth 1 https://github.com/sabir-gbs/the-polyglot-protocol.git "$tmp/repo" && python3 "$tmp/repo/scripts/install-skill.py" --agent claude-code && rm -rf "$tmp"
 ```
 
 OpenCode (macOS/Linux — installs to `~/.config/opencode/skills/the-polyglot-protocol`):
 
 ```sh
-tmp="$(mktemp -d)" && git clone --depth 1 https://github.com/sabir-gbs/the-polyglot-protocol.git "$tmp/repo" && python3 "$tmp/repo/scripts/install-skill.py" --agent opencode --force && rm -rf "$tmp"
+tmp="$(mktemp -d)" && git clone --depth 1 https://github.com/sabir-gbs/the-polyglot-protocol.git "$tmp/repo" && python3 "$tmp/repo/scripts/install-skill.py" --agent opencode && rm -rf "$tmp"
 ```
 
 Custom location (add `--dry-run` to preview without modifying files):
 
 ```sh
-python3 scripts/install-skill.py --target ~/path/to/skills/the-polyglot-protocol --force
+python3 scripts/install-skill.py --target ~/path/to/skills/the-polyglot-protocol
 ```
+
+Add `--force` to replace an existing install. It only replaces an empty
+directory or a previous install of this skill, never a git clone. On Windows,
+create a directory yourself instead of `$(mktemp -d)`.
 
 Validate the project and verify the executable eval grader:
 

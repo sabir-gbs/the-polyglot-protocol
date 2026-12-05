@@ -80,7 +80,13 @@ def test_custom_target_install_output_and_lean_contents(
     assert not (target / "scripts" / "run-ab-suite.py").exists()
     assert not (target / "scripts" / "analyze-results.py").exists()
     workflow_files = sorted(p.name for p in (target / "docs" / "workflow").iterdir())
-    assert workflow_files == ["dev-workflow.md", "small-model-execution-loop.md"]
+    assert workflow_files == [
+        "artifact-group-audit-workflow.md",
+        "dev-workflow.md",
+        "role-resolution.md",
+        "small-model-execution-loop.md",
+    ]
+    assert not (target / "changelog.md").exists()
 
     # Installed lean skill still passes workspace validation standalone
     result = subprocess.run(

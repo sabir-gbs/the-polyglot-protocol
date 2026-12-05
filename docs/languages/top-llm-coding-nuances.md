@@ -27,6 +27,10 @@ model.
 - **False confidence**: record assumptions, evidence, predeclared `N/A`
   decisions, and `BLOCKED` checks (applicable but tool missing) instead of
   pretending unsupported checks passed.
+- **Slop comments**: comments that restate the code, narrate edits, hype the
+  result, or pad with filler such as "note that", "robust", "seamless", or
+  "ensure that". Write short, plain US English at about a 6th grade level, keep
+  technical terms, and explain why, not what.
 
 ## Required Behavior
 
