@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import re
 import shutil
@@ -158,7 +159,7 @@ def _sample_gpu(root_pid: int, stop: threading.Event, peak: list[float]) -> None
     Args:
         root_pid: Helper process id whose tree is watched.
         stop: Event that ends sampling.
-        peak: One-item list holding the max MiB seen, or ``-1`` if unavailable.
+        peak: Two-item list: max MiB seen, and count of successful samples.
 
     Returns:
         None.
@@ -175,11 +176,11 @@ def _sample_gpu(root_pid: int, stop: threading.Event, peak: list[float]) -> None
     while True:
         usage = query_gpu_processes()
         if usage is None:
-            peak[0] = -1.0
             return
         tree = process_tree(root_pid)
         total = sum(mib for pid, mib in usage.items() if pid in tree)
         peak[0] = max(peak[0], float(total))
+        peak[1] += 1.0
         if stop.wait(GPU_SAMPLE_SECONDS):
             return
 
@@ -222,7 +223,7 @@ def run_once(
         start_new_session=True,
     )
     stop = threading.Event()
-    peak = [0.0]
+    peak = [0.0, 0.0]
     sampler: threading.Thread | None = None
     if sample_gpu:
         sampler = threading.Thread(
@@ -247,7 +248,7 @@ def run_once(
         tail = str(info["stderr"]).strip()[-300:]
         return {"error": f"exit code {info['exit']}: {tail}"}
     info["error"] = None
-    info["gpu"] = None if peak[0] < 0 else peak[0]
+    info["gpu"] = peak[0] if peak[1] > 0 else None
     return dict(info)
 
 
@@ -261,7 +262,7 @@ def parse_kpis(stdout: str) -> dict[str, tuple[float, str]]:
         Mapping of name to ``(value, unit)``.
 
     Raises:
-        None.
+        ValueError: If a KPI value is ``nan`` or infinite.
 
     Time complexity:
         O(L) for L lines.
@@ -275,9 +276,13 @@ def parse_kpis(stdout: str) -> dict[str, tuple[float, str]]:
         if match is None:
             continue
         try:
-            found[match.group(1)] = (float(match.group(2)), match.group(3))
+            value = float(match.group(2))
         except ValueError:
             continue
+        if not math.isfinite(value):
+            msg = f"KPI {match.group(1)} is not finite: {match.group(2)}"
+            raise ValueError(msg)
+        found[match.group(1)] = (value, match.group(3))
     return found
 
 
@@ -328,7 +333,11 @@ def _measure_command(
                 gpu_missing = True
             else:
                 gpus.append(float(str(result["gpu"])))
-        for kpi, (value, unit) in parse_kpis(str(result["stdout"])).items():
+        try:
+            parsed = parse_kpis(str(result["stdout"]))
+        except ValueError as err:
+            return _record(base, name, "FAILED", f"repeat {index}: {err}")
+        for kpi, (value, unit) in parsed.items():
             kpi_values.setdefault(kpi, []).append(value)
             units[kpi] = unit
     record = _record(base, name, "OK", None)
@@ -349,7 +358,7 @@ def _measure_command(
 
 def _prepare_workdir(task_dir: Path, submission: Path, workdir: Path) -> None:
     """Copy submission, locked scaffold files, and bench inputs into ``workdir``."""
-    shutil.copytree(submission, workdir, dirs_exist_ok=True)
+    shutil.copytree(submission, workdir, symlinks=True, dirs_exist_ok=True)
     manifest = json.loads((task_dir / "task.json").read_text(encoding="utf-8"))
     for rel in manifest.get("locked_files", []):
         src = task_dir / "scaffold" / rel

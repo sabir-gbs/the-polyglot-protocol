@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -185,3 +187,89 @@ def test_manifest_measure_block_is_validated() -> None:
         vlg.ROOT, "01-python-ledger-cli", {"id": "01-python-ledger-cli", "measure": 5}
     )[0]
     assert any("measure must be" in e for e in errors)
+
+
+def test_gpu_pid_outside_process_tree_is_excluded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_dir, sub = make_task(
+        tmp_path, [cmd("import time; time.sleep(0.8)")], repeats=1, uses_gpu=True
+    )
+    seen: dict[str, int] = {}
+
+    def fake_tree(root_pid: int) -> set[int]:
+        seen["root"] = root_pid
+        return {root_pid}
+
+    monkeypatch.setattr(ms, "process_tree", fake_tree)
+    monkeypatch.setattr(
+        ms, "query_gpu_processes", lambda: {seen.get("root", -1): 321, 9999: 500}
+    )
+    (rec,) = run(task_dir, sub)
+    assert rec["gpu_mem_mib"]["max"] == 321.0
+
+
+def test_failed_gpu_query_keeps_earlier_peak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_dir, sub = make_task(
+        tmp_path, [cmd("import time; time.sleep(0.8)")], repeats=1, uses_gpu=True
+    )
+    calls = {"n": 0}
+
+    def flaky() -> dict[int, int] | None:
+        calls["n"] += 1
+        return {4242: 77} if calls["n"] == 1 else None
+
+    monkeypatch.setattr(ms, "query_gpu_processes", flaky)
+    monkeypatch.setattr(ms, "process_tree", lambda root_pid: {root_pid, 4242})
+    (rec,) = run(task_dir, sub)
+    assert rec["gpu_mem_mib"]["max"] == 77.0
+
+
+def test_descendants_are_killed_on_timeout(tmp_path: Path) -> None:
+    pid_file = tmp_path / "bg.pid"
+    command = {
+        "name": "c",
+        "command": f"sleep 60 & echo $! > {shlex.quote(str(pid_file))}; sleep 60",
+        "timeout_seconds": 1,
+    }
+    task_dir, sub = make_task(tmp_path, [command], repeats=1)
+    (rec,) = run(task_dir, sub)
+    assert rec["status"] == "FAILED"
+    bg_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+    def alive() -> bool:
+        try:
+            state = Path(f"/proc/{bg_pid}/stat").read_text(encoding="utf-8")
+        except OSError:
+            return False
+        return state.rsplit(")", 1)[1].split()[0] != "Z"
+
+    for _ in range(40):
+        if not alive():
+            break
+        time.sleep(0.1)
+    assert not alive()
+    assert os.getpid() != bg_pid
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", "-inf"])
+def test_non_finite_kpi_fails_repeat(tmp_path: Path, bad: str) -> None:
+    task_dir, sub = make_task(
+        tmp_path, [cmd(f"print('KPI ops {bad} ops/s')")], repeats=2
+    )
+    (rec,) = run(task_dir, sub)
+    assert rec["status"] == "FAILED"
+    assert "ops" in str(rec["error"])
+    assert rec["wall_s"] is None
+
+
+def test_submission_symlinks_are_not_followed(tmp_path: Path) -> None:
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    check = "import os, sys; sys.exit(0 if os.path.islink('link') else 1)"
+    task_dir, sub = make_task(tmp_path, [cmd(check)], repeats=1)
+    (sub / "link").symlink_to(outside)
+    (rec,) = run(task_dir, sub)
+    assert rec["status"] == "OK", rec["error"]
