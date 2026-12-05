@@ -150,3 +150,5 @@ The limits below are for a debug build (`cargo build`, without `--release`).
   has up to 20,000 removed plus added lines: within 30 seconds, while the
   process runs with its address space limited to 512 MiB (as set by
   `ulimit -v 524288`). If an allocation fails under that limit, the run fails.
+  Both limits apply to the whole run of the built debug binary, from start to
+  exit: reading the files, computing the diff, and writing the output.

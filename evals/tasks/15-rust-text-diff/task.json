@@ -1,6 +1,6 @@
 {
   "id": "15-rust-text-diff",
-  "title": "Rust Unified Line Diff CLI (Myers, Held-Out)",
+  "title": "Rust Unified Line Diff CLI (Held-Out)",
   "split": "held-out",
   "cards": [
     "docs/languages/rust.md"

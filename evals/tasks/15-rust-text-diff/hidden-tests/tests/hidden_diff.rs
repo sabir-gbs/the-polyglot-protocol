@@ -15,8 +15,10 @@ use std::time::{Duration, Instant};
 
 const RUN_TIMEOUT: Duration = Duration::from_secs(60);
 const PERF_LIMIT: Duration = Duration::from_secs(10);
-/// Debug-build limit for the 100,000-line case. The reference takes about 3s
-/// here; an O(N*M) search needs about 10^10 steps and cannot finish in time.
+/// Debug-build limit for the whole 100,000-line run (about 16,000 changed
+/// lines). The reference takes about 2.5 s here. An O(N*M) search needs about
+/// 10^10 steps, far over this limit, and a full O(N*M) table or an O(D^2)
+/// Myers trace also breaks the memory limit below.
 const LARGE_PERF_LIMIT: Duration = Duration::from_secs(30);
 /// Address-space limit for the 100,000-line case, in KiB (512 MiB).
 const MEMORY_LIMIT_KIB: u32 = 524_288;
