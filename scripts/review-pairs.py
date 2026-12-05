@@ -121,9 +121,8 @@ REDACTED = "[redacted]"
 # Instruction files a reviewer CLI may load on its own (Claude Code reads a
 # nested CLAUDE.md); a blinded side holding one is refused as a leak.
 INSTRUCTION_FILE_NAMES: frozenset[str] = frozenset({"claude.md", "skill.md"})
-# Any line holding the word GUESS is removed from an auditor answer before the
-# judge sees it, so the judge cannot learn the auditors' arm guesses.
-GUESS_WORD_RE = re.compile(r"\bGUESS\b")
+# Words of a profile command, with shell quotes dropped (for uses_codex).
+COMMAND_WORD_RE = re.compile(r"[^\s'\"]+")
 SAFE_PAIR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
 
 BlindFn = Callable[..., dict[str, object]]
@@ -197,6 +196,17 @@ class Pair:
 # --------------------------------------------------------------------------- #
 # Contract parsing
 # --------------------------------------------------------------------------- #
+
+
+def is_guess_contract_line(line: str) -> bool:
+    """Return True when ``parse_auditor_output`` reads ``line`` as a GUESS line.
+
+    This is the parser's own test (contract keyword after stripping, then a
+    ``GUESS `` prefix), shared so the judge-prompt filter cannot drift from it.
+    A FINDING whose description holds the word GUESS is not a GUESS line.
+    """
+    stripped = line.strip()
+    return bool(AUDITOR_KEYWORD_RE.match(stripped)) and stripped.startswith("GUESS ")
 
 
 def _contract_lines(text: str, keyword_re: re.Pattern[str]) -> Iterator[str]:
@@ -284,7 +294,7 @@ def parse_auditor_output(text: str) -> AuditorResult:
             _parse_score(line, scores)
         elif line.startswith("FINDING "):
             findings.append(_parse_finding(line))
-        elif line.startswith("GUESS "):
+        elif is_guess_contract_line(line):
             guesses.append(_parse_guess(line))
         else:
             msg = f"malformed contract line: {line!r}"
@@ -1299,10 +1309,12 @@ def _run_auditors(
 
 
 def strip_guess_lines(text: str) -> str:
-    """Remove every line that holds the word ``GUESS`` from an answer.
+    """Remove the ``GUESS`` contract lines from an auditor answer.
 
-    The stored auditor record keeps its guess; only the judge's copy of the
-    answer loses it.
+    Only lines that ``parse_auditor_output`` treats as GUESS lines are
+    removed (see ``is_guess_contract_line``); a FINDING or prose line that
+    mentions the word stays. The stored auditor record keeps its guess; only
+    the judge's copy of the answer loses it.
 
     Args:
         text: Auditor answer.
@@ -1319,7 +1331,7 @@ def strip_guess_lines(text: str) -> str:
     Space complexity:
         O(L).
     """
-    kept = [line for line in text.splitlines() if not GUESS_WORD_RE.search(line)]
+    kept = [line for line in text.splitlines() if not is_guess_contract_line(line)]
     return "\n".join(kept)
 
 
@@ -1551,9 +1563,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def uses_codex(spec: RoleSpec) -> bool:
-    """Return True when a role's command runs the Codex CLI (token-priced)."""
-    words = spec.command.split(maxsplit=1)
-    return bool(words) and Path(words[0]).name == "codex"
+    """Return True when a role's command runs the Codex CLI (token-priced).
+
+    Any word of the command counts, so an ``env VAR=1`` prefix or a quoted or
+    absolute path cannot hide Codex from the price check.
+    """
+    return any(
+        Path(word).name == "codex" for word in COMMAND_WORD_RE.findall(spec.command)
+    )
 
 
 def _check_spend_inputs(args: argparse.Namespace, ctx: ReviewContext) -> None:

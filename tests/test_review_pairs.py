@@ -606,6 +606,65 @@ def test_auditors_run_in_parallel_then_judge(harness: Harness) -> None:
     assert "marker-from-auditor-b" in judge_prompt
 
 
+def test_finding_with_word_guess_reaches_judge_but_guess_line_does_not(
+    harness: Harness,
+) -> None:
+    finding = "FINDING HIGH B src/main.py:3 code :: relies on a GUESS of the cache size"
+    text = _auditor_text("marker-a").replace(
+        "FINDING LOW A src/util.py:3 code :: unused helper", finding
+    )
+    assert finding in text
+    harness.set_output("auditor_a", text)
+    assert harness.run() == 0
+    (judge_call,) = harness.calls_for("judge")
+    prompt = str(judge_call["prompt"])
+    assert finding in prompt.splitlines()
+    assert "GUESS A 70" not in prompt
+    assert re.search(r"^GUESS ", prompt, re.MULTILINE) is None
+    findings = harness.review("auditor_a")["findings"]
+    assert isinstance(findings, list)
+    assert findings[1]["description"] == "relies on a GUESS of the cache size"
+
+
+def test_strip_guess_lines_removes_only_contract_guess_lines() -> None:
+    mod = _mod()
+    text = "\n".join(
+        [
+            "Prose that mentions a GUESS in passing.",
+            "FINDING LOW A src/a.py:1 code :: a GUESS-based default",
+            "  GUESS A 70  ",
+            "GUESS B 5",
+            "end",
+        ]
+    )
+    assert mod.strip_guess_lines(text) == "\n".join(
+        [
+            "Prose that mentions a GUESS in passing.",
+            "FINDING LOW A src/a.py:1 code :: a GUESS-based default",
+            "end",
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("codex exec -m {model} - < {prompt_file}", True),
+        ("/usr/local/bin/codex exec - < {prompt_file}", True),
+        ("env RUST_LOG=info codex exec - < {prompt_file}", True),
+        ("FOO=1 'codex' exec - < {prompt_file}", True),
+        ("claude -p --model {model} < {prompt_file}", False),
+        ("my-codex-wrapper run < {prompt_file}", False),
+    ],
+)
+def test_uses_codex_finds_codex_anywhere_in_the_command(
+    command: str, expected: bool
+) -> None:
+    mod = _mod()
+    spec = mod.RoleSpec("auditor_a", "h", "m", command)
+    assert mod.uses_codex(spec) is expected
+
+
 def test_judge_prompt_has_no_guess_line(harness: Harness) -> None:
     harness.set_output("auditor_a", _auditor_text("marker-a"))
     harness.set_output("auditor_b", _auditor_text("marker-b"))
