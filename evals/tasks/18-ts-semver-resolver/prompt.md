@@ -9,7 +9,9 @@ modify the locked `package.json`, `package-lock.json`, `tsconfig.json`, or
 `eslint.config.mjs`.
 
 - No runtime dependencies: do not import any npm package (in particular not
-  `semver`). Node built-in modules are allowed but not needed.
+  `semver`). Node built-in modules are allowed but not needed; import them
+  with the `node:` prefix (`node:assert`), since a bare `"fs"` fails the
+  dependency check.
 - `tsconfig.json` sets `erasableSyntaxOnly`: no `enum`, no `namespace`, no
   constructor parameter properties.
 - No explicit `any` and no `@ts-ignore`.
@@ -123,7 +125,8 @@ satisfies a set when it satisfies **all** comparators the set expands to.
 
 Parsing steps:
 
-1. Split the range string on `||`. Trim each part.
+1. Split the range string on `||`. Trim each part. In ranges, whitespace
+   means the characters `String.prototype.trim` removes.
 2. If the whole range string is empty or only whitespace, it means `*`.
    Otherwise, an empty part (as in `"1.x ||"`, `"|| 2"`, or `"1 |||| 2"`) makes
    the range invalid.
@@ -179,7 +182,8 @@ size limit in ranges either.
   The lower bound is the full version as written, or the start of the block.
   The upper bound is the `-0` of the next value of that left-most non-zero
   part, with every part after it set to `0`. If every given part is zero, the
-  last given part is the one that increments. So `^1.2.3` means
+  last given part is the one that increments (`^*` has no given part; see
+  Wildcards). So `^1.2.3` means
   `>=1.2.3 <2.0.0-0`, `^0.2.3` means `>=0.2.3 <0.3.0-0`, and `^0.0` (as well
   as `^0.0.x`) means `>=0.0.0 <0.1.0-0`.
 - **Wildcards**: `*`, `x`, `X`, with no operator or with `=`, `>=`, `<=`, `~`,
