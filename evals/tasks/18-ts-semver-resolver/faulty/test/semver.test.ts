@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { compare, format, maxSatisfying, parse, satisfies } from "../src/semver.ts";
+import { compare, format, maxSatisfying, minSatisfying, parse, satisfies } from "../src/semver.ts";
 
 test("parse and format round-trip", () => {
   const v = parse(" v1.2.3-rc.1+build.7 ");
@@ -46,4 +46,18 @@ test("maxSatisfying returns the original string or null", () => {
   assert.equal(maxSatisfying(["1.2.3", " v1.2.4 ", "bogus", "1.3.0-rc.1"], "~1.2"), " v1.2.4 ");
   assert.equal(maxSatisfying([], "^1.0.0"), null);
   assert.throws(() => maxSatisfying([], "1.x ||"), { name: "TypeError", message: 'Invalid range: "1.x ||"' });
+});
+
+test("minSatisfying returns the lowest satisfying entry", () => {
+  assert.equal(minSatisfying(["1.2.9", "1.3.0", "v1.2.3"], "~1.2"), "v1.2.3");
+  assert.equal(minSatisfying(["2.0.0"], "^1.0.0"), null);
+  assert.throws(() => minSatisfying([], ">>1"), { name: "TypeError", message: 'Invalid range: ">>1"' });
+});
+
+test("includePrerelease admits prereleases inside the range", () => {
+  assert.equal(satisfies("1.2.0-rc.1", "1.2.x"), false);
+  assert.equal(satisfies("1.2.0-rc.1", "1.2.x", { includePrerelease: true }), true);
+  assert.equal(satisfies("1.3.0-beta", "^1.2.3", { includePrerelease: true }), true);
+  assert.equal(satisfies("2.0.0-rc.1", "^1.2.3", { includePrerelease: true }), false);
+  assert.equal(maxSatisfying(["1.2.3", "1.3.0-beta"], "^1.2.3", { includePrerelease: true }), "1.3.0-beta");
 });

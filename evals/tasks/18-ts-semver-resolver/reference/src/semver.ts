@@ -12,6 +12,15 @@ export interface SemVer {
   readonly build: readonly string[];
 }
 
+/** Options for range matching. */
+export interface RangeOptions {
+  /**
+   * Skip the same-tuple prerelease rule, and let lower bounds computed from a
+   * partial or wildcard start at the `-0` prerelease of their version.
+   */
+  readonly includePrerelease?: boolean;
+}
+
 type Operator = "<" | "<=" | ">" | ">=" | "=";
 
 interface Comparator {
@@ -35,7 +44,8 @@ const ALL_DIGITS = /^[0-9]+$/;
 const IDENTIFIER = /^[0-9A-Za-z-]+$/;
 const WHITESPACE = /\s/;
 const HYPHEN_RANGE = /^(\S+)\s+-\s+(\S+)$/;
-const OPERATOR_GAP = /(<=|>=|<|>|=|~|\^)\s+/g;
+// Whitespace after an operator is dropped only when a partial follows it.
+const OPERATOR_GAP = /(<=|>=|<|>|=|~|\^)\s+(?=[^\s<>=~^])/g;
 const ITEM = /^(<=|>=|<|>|=|~|\^)?(.*)$/;
 
 /** A comparator set that no version can satisfy (nothing sorts below `0.0.0-0`). */
@@ -238,26 +248,37 @@ function upperOfPartial(p: Partial, lvl: 1 | 2): Comparator {
   return lvl === 1 ? below(major + 1n, 0n, 0n) : below(major, minor + 1n, 0n);
 }
 
-/** Lower bound with missing parts filled with zero. */
-function zeroFilled(p: Partial): SemVer {
-  return makeVersion(p.major ?? 0n, p.minor ?? 0n, p.patch ?? 0n, p.prerelease);
+/**
+ * A lower bound the expansion computes (not copied from a full version).
+ *
+ * With `includePrerelease` it starts at the `-0` prerelease, so it also
+ * admits that version's prereleases.
+ */
+function computedLow(major: bigint, minor: bigint, patch: bigint, inc: boolean): Comparator {
+  return cmp(">=", makeVersion(major, minor, patch, inc ? ["0"] : []));
 }
 
-function expandCaret(p: Partial, lvl: 1 | 2 | 3): Comparator[] {
+/** `>=` lower bound of a partial: the full version as written, or zero-filled. */
+function lowerOf(p: Partial, lvl: 1 | 2 | 3, inc: boolean): Comparator {
+  if (lvl === 3) return cmp(">=", fullOf(p));
+  return computedLow(p.major ?? 0n, p.minor ?? 0n, 0n, inc);
+}
+
+function expandCaret(p: Partial, lvl: 1 | 2 | 3, inc: boolean): Comparator[] {
   const major = p.major ?? 0n;
   const minor = p.minor ?? 0n;
   const patch = p.patch ?? 0n;
-  const low = cmp(">=", zeroFilled(p));
+  const low = lowerOf(p, lvl, inc);
   if (lvl === 1) return [low, below(major + 1n, 0n, 0n)];
   if (major > 0n) return [low, below(major + 1n, 0n, 0n)];
   if (lvl === 2 || minor > 0n) return [low, below(0n, minor + 1n, 0n)];
   return [low, below(0n, 0n, patch + 1n)];
 }
 
-function expandTilde(p: Partial, lvl: 1 | 2 | 3): Comparator[] {
+function expandTilde(p: Partial, lvl: 1 | 2 | 3, inc: boolean): Comparator[] {
   const major = p.major ?? 0n;
   const minor = p.minor ?? 0n;
-  const low = cmp(">=", zeroFilled(p));
+  const low = lowerOf(p, lvl, inc);
   if (lvl === 1) return [low, below(major + 1n, 0n, 0n)];
   return [low, below(major, minor + 1n, 0n)];
 }
@@ -268,26 +289,26 @@ function expandTilde(p: Partial, lvl: 1 | 2 | 3): Comparator[] {
  * Returns `null` when the item can never match (`>*`, `<*`), and an empty
  * list when it matches everything.
  */
-function expandItem(op: string, p: Partial): Comparator[] | null {
+function expandItem(op: string, p: Partial, inc: boolean): Comparator[] | null {
   const lvl = level(p);
   if (lvl === 0) return op === ">" || op === "<" ? null : [];
   const major = p.major ?? 0n;
   const minor = p.minor ?? 0n;
   switch (op) {
     case "^":
-      return expandCaret(p, lvl);
+      return expandCaret(p, lvl, inc);
     case "~":
-      return expandTilde(p, lvl);
+      return expandTilde(p, lvl, inc);
     case "":
     case "=":
       if (lvl === 3) return [cmp("=", fullOf(p))];
-      return [cmp(">=", zeroFilled(p)), upperOfPartial(p, lvl)];
+      return [lowerOf(p, lvl, inc), upperOfPartial(p, lvl)];
     case ">":
       if (lvl === 3) return [cmp(">", fullOf(p))];
-      if (lvl === 2) return [cmp(">=", makeVersion(major, minor + 1n, 0n))];
-      return [cmp(">=", makeVersion(major + 1n, 0n, 0n))];
+      if (lvl === 2) return [computedLow(major, minor + 1n, 0n, inc)];
+      return [computedLow(major + 1n, 0n, 0n, inc)];
     case ">=":
-      return [cmp(">=", zeroFilled(p))];
+      return [lowerOf(p, lvl, inc)];
     case "<":
       if (lvl === 3) return [cmp("<", fullOf(p))];
       return [below(major, minor, 0n)];
@@ -300,9 +321,10 @@ function expandItem(op: string, p: Partial): Comparator[] | null {
 }
 
 /** Expand `A - B` into at most one lower and one upper comparator. */
-function expandHyphen(a: Partial, b: Partial): Comparator[] {
+function expandHyphen(a: Partial, b: Partial, inc: boolean): Comparator[] {
   const out: Comparator[] = [];
-  if (level(a) > 0) out.push(cmp(">=", zeroFilled(a)));
+  const lvlA = level(a);
+  if (lvlA !== 0) out.push(lowerOf(a, lvlA, inc));
   const lvlB = level(b);
   if (lvlB === 3) out.push(cmp("<=", fullOf(b)));
   else if (lvlB === 1 || lvlB === 2) out.push(upperOfPartial(b, lvlB));
@@ -310,7 +332,7 @@ function expandHyphen(a: Partial, b: Partial): Comparator[] {
 }
 
 /** Parse one trimmed `||` alternative; null when invalid. */
-function parseComparatorSet(text: string): ComparatorSet | null {
+function parseComparatorSet(text: string, inc: boolean): ComparatorSet | null {
   const hyphen = HYPHEN_RANGE.exec(text);
   if (hyphen !== null) {
     const a = parsePartial(hyphen[1] ?? "");
@@ -318,7 +340,7 @@ function parseComparatorSet(text: string): ComparatorSet | null {
     // A hyphen-shaped part whose ends are not partials is never valid: the
     // lone `-` would be an invalid item in the space-separated form too.
     if (a === null || b === null) return null;
-    return expandHyphen(a, b);
+    return expandHyphen(a, b, inc);
   }
   const items = text.replace(OPERATOR_GAP, "$1").split(/\s+/);
   const out: Comparator[] = [];
@@ -328,7 +350,7 @@ function parseComparatorSet(text: string): ComparatorSet | null {
     if (match === null) return null;
     const partial = parsePartial(match[2] ?? "");
     if (partial === null) return null;
-    const expanded = expandItem(match[1] ?? "", partial);
+    const expanded = expandItem(match[1] ?? "", partial, inc);
     if (expanded === null) never = true;
     else out.push(...expanded);
   }
@@ -340,13 +362,13 @@ function parseComparatorSet(text: string): ComparatorSet | null {
  *
  * @throws TypeError `Invalid range: "<range>"` when the range is invalid.
  */
-function parseRange(range: string): ComparatorSet[] {
+function parseRange(range: string, inc: boolean): ComparatorSet[] {
   if (range.trim().length === 0) return [[]];
   const sets: ComparatorSet[] = [];
   for (const part of range.split("||")) {
     const trimmed = part.trim();
     if (trimmed.length === 0) throw invalidRange(range);
-    const set = parseComparatorSet(trimmed);
+    const set = parseComparatorSet(trimmed, inc);
     if (set === null) throw invalidRange(range);
     sets.push(set);
   }
@@ -373,18 +395,18 @@ function sameTuple(a: SemVer, b: SemVer): boolean {
   return a.major === b.major && a.minor === b.minor && a.patch === b.patch;
 }
 
-/** Apply every comparator, then the prerelease tuple rule. */
-function testSet(set: ComparatorSet, v: SemVer): boolean {
+/** Apply every comparator, then (unless `inc`) the prerelease tuple rule. */
+function testSet(set: ComparatorSet, v: SemVer, inc: boolean): boolean {
   for (const c of set) {
     if (!testComparator(c, v)) return false;
   }
-  if (v.prerelease.length === 0) return true;
+  if (inc || v.prerelease.length === 0) return true;
   // A prerelease only matches when the range names a prerelease on its tuple.
   return set.some((c) => c.version.prerelease.length > 0 && sameTuple(c.version, v));
 }
 
-function testRange(sets: readonly ComparatorSet[], v: SemVer): boolean {
-  return sets.some((set) => testSet(set, v));
+function testRange(sets: readonly ComparatorSet[], v: SemVer, inc: boolean): boolean {
+  return sets.some((set) => testSet(set, v, inc));
 }
 
 /**
@@ -392,9 +414,36 @@ function testRange(sets: readonly ComparatorSet[], v: SemVer): boolean {
  *
  * @throws TypeError for an invalid range (checked first) or version.
  */
-export function satisfies(version: string, range: string): boolean {
-  const sets = parseRange(range);
-  return testRange(sets, parse(version));
+export function satisfies(version: string, range: string, options?: RangeOptions): boolean {
+  const inc = options?.includePrerelease === true;
+  const sets = parseRange(range, inc);
+  return testRange(sets, parse(version), inc);
+}
+
+/**
+ * The satisfying entry that `better(candidate, best)` prefers over every
+ * other, as the original string. Invalid entries are skipped; ties keep the
+ * first because only a strictly better candidate replaces the current best.
+ */
+function pickSatisfying(
+  versions: readonly string[],
+  range: string,
+  options: RangeOptions | undefined,
+  better: (order: -1 | 0 | 1) => boolean,
+): string | null {
+  const inc = options?.includePrerelease === true;
+  const sets = parseRange(range, inc);
+  let best: SemVer | null = null;
+  let bestText: string | null = null;
+  for (const text of versions) {
+    const parsed = parseStrict(text.trim());
+    if (parsed === null || !testRange(sets, parsed, inc)) continue;
+    if (best === null || better(compareParsed(parsed, best))) {
+      best = parsed;
+      bestText = text;
+    }
+  }
+  return bestText;
 }
 
 /**
@@ -403,17 +452,16 @@ export function satisfies(version: string, range: string): boolean {
  *
  * @throws TypeError for an invalid range, even when `versions` is empty.
  */
-export function maxSatisfying(versions: readonly string[], range: string): string | null {
-  const sets = parseRange(range);
-  let best: SemVer | null = null;
-  let bestText: string | null = null;
-  for (const text of versions) {
-    const parsed = parseStrict(text.trim());
-    if (parsed === null || !testRange(sets, parsed)) continue;
-    if (best === null || compareParsed(parsed, best) > 0) {
-      best = parsed;
-      bestText = text;
-    }
-  }
-  return bestText;
+export function maxSatisfying(versions: readonly string[], range: string, options?: RangeOptions): string | null {
+  return pickSatisfying(versions, range, options, (order) => order > 0);
+}
+
+/**
+ * Lowest-precedence entry of `versions` that satisfies `range`, returned as
+ * the original string. Invalid entries are skipped; ties keep the first.
+ *
+ * @throws TypeError for an invalid range, even when `versions` is empty.
+ */
+export function minSatisfying(versions: readonly string[], range: string, options?: RangeOptions): string | null {
+  return pickSatisfying(versions, range, options, (order) => order < 0);
 }

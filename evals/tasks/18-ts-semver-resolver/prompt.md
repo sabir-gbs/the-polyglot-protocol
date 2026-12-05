@@ -28,14 +28,20 @@ export interface SemVer {
   readonly build: readonly string[];      // identifiers exactly as written
 }
 
+export interface RangeOptions {
+  readonly includePrerelease?: boolean; // default false
+}
+
 export function parse(input: string): SemVer;
 export function format(version: SemVer): string;
 export function compare(a: string, b: string): -1 | 0 | 1;
-export function satisfies(version: string, range: string): boolean;
-export function maxSatisfying(versions: readonly string[], range: string): string | null;
+export function satisfies(version: string, range: string, options?: RangeOptions): boolean;
+export function maxSatisfying(versions: readonly string[], range: string, options?: RangeOptions): string | null;
+export function minSatisfying(versions: readonly string[], range: string, options?: RangeOptions): string | null;
 ```
 
-Every function is pure and synchronous.
+Every function is pure and synchronous. When `options` is omitted, or
+`includePrerelease` is missing or `false`, the default rules below apply.
 
 ## Versions (`parse`)
 
@@ -112,7 +118,7 @@ Example chain (each is lower than the next):
 
 A range string is one or more **comparator sets** separated by `||`. A
 version satisfies the range when it satisfies **any** set. A comparator set is
-one hyphen range, or one or more space-separated simple items; a version
+one hyphen range, or one or more whitespace-separated items; a version
 satisfies a set when it satisfies **all** comparators the set expands to.
 
 Parsing steps:
@@ -121,13 +127,15 @@ Parsing steps:
 2. If the whole range string is empty or only whitespace, it means `*`.
    Otherwise, an empty part (as in `"1.x ||"`, `"|| 2"`, or `"1 |||| 2"`) makes
    the range invalid.
-3. If a trimmed part matches `<partial> - <partial>` (one or more whitespace
-   characters on both sides of the `-`), it is a hyphen range.
-4. Otherwise remove whitespace that directly follows an operator (replace
-   every match of `/(<=|>=|<|>|=|~|\^)\s+/g` with just the operator), so
-   `>= 1.2.3` equals `>=1.2.3`, then split the part on whitespace into items. Each item is an optional operator followed
-   by a partial: one of `<`, `<=`, `>`, `>=`, `=`, `~`, `^`, or none.
-   Anything else (`>>1`, `~>1`, `=>1`, `1.2.3 -`) is invalid.
+3. A trimmed part of the form `<partial> - <partial>` (exactly two partials,
+   with one or more whitespace characters on both sides of the `-`) is a
+   hyphen range.
+4. Otherwise the part is a list of items separated by whitespace. Each item is
+   an optional operator, one of `<`, `<=`, `>`, `>=`, `=`, `~`, `^`, followed
+   by a partial. Whitespace between an operator and its partial is allowed and
+   ignored: `>= 1.2.3` is the single item `>=1.2.3`, and `~ 1.2` is `~1.2`.
+   Anything else (`>>1`, `~>1`, `=>1`, a dangling `1.2.3 -`, an operator with
+   no partial such as `>=`) is invalid.
 
 A **partial** is an optional single lowercase `v`, then `X`, `X.Y`, or `X.Y.Z`:
 
@@ -139,66 +147,64 @@ A **partial** is an optional single lowercase `v`, then `X`, `X.Y`, or `X.Y.Z`:
   `+BUILD`, with the same rules as `parse`. `1.2.x-beta` is invalid. Build
   metadata in a range is accepted and ignored.
 
-Below, `M`, `m`, `p` are the numeric parts, `pre` is an optional prerelease
-on a full partial, and `M+1` etc. are exact (`bigint`) increments. `<V-0`
-means "less than version `V` with prerelease `0`", the lowest possible
-prerelease of `V`. "Any" means the comparator always matches (it imposes no
-bound).
+### Meaning of items
 
-### Expansion table
+A full partial names one version. A partial with wildcards names a **block**:
+`1.2` (same as `1.2.x`) is every version with major `1` and minor `2`; `1`
+(same as `1.x` and `1.x.x`) is every version with major `1`; `*` is every
+version. The **start** of a block fills the wildcards with `0` (`1.2.0`,
+`1.0.0`). The **next block** after `1.2` is `1.3`, and after `1` it is `2`.
 
-For every operator, `M.x` and `M.x.x` mean the same as `M`, and `M.m.x`
-means the same as `M.m` (so `<=1.x` equals `<=1` and `^1.2.x` equals `^1.2`).
+Comparators below are "less than", "at least", and so on, by the precedence
+order above. `<V-0` means "less than version `V` with prerelease `0`": `V-0`
+is the lowest possible version on the tuple of `V`, so `<V-0` excludes `V`
+and every prerelease of `V`. All increments are exact (`bigint`): there is no
+size limit in ranges either.
 
-| Item | Expands to |
-|---|---|
-| `*`, `x`, `X` (also `=*`, `>=*`, `<=*`, `^*`, `~*`) | any |
-| `>*`, `<*` | matches nothing |
-| `M.m.p[-pre]` or `=M.m.p[-pre]` | `=M.m.p[-pre]` (equal precedence) |
-| `M` / `M.x` / `M.x.x` (or `=M`) | `>=M.0.0 <(M+1).0.0-0` |
-| `M.m` / `M.m.x` (or `=M.m`) | `>=M.m.0 <M.(m+1).0-0` |
-| `>M.m.p[-pre]`, `>=…`, `<…`, `<=…` (full) | that comparator as written |
-| `>M` | `>=(M+1).0.0` |
-| `>M.m` | `>=M.(m+1).0` |
-| `>=M` / `>=M.m` | `>=M.0.0` / `>=M.m.0` |
-| `<M` / `<M.m` | `<M.0.0-0` / `<M.m.0-0` |
-| `<=M` | `<(M+1).0.0-0` |
-| `<=M.m` | `<M.(m+1).0-0` |
-| `~M.m.p[-pre]` | `>=M.m.p[-pre] <M.(m+1).0-0` |
-| `~M.m` | `>=M.m.0 <M.(m+1).0-0` |
-| `~M` | `>=M.0.0 <(M+1).0.0-0` |
-| `^M.m.p[-pre]` with `M > 0` | `>=M.m.p[-pre] <(M+1).0.0-0` |
-| `^0.m.p[-pre]` with `m > 0` | `>=0.m.p[-pre] <0.(m+1).0-0` |
-| `^0.0.p[-pre]` | `>=0.0.p[-pre] <0.0.(p+1)-0` |
-| `^M.m` / `^M.m.x` with `M > 0` | `>=M.m.0 <(M+1).0.0-0` |
-| `^0.m` / `^0.m.x` (any `m`, including `0`) | `>=0.m.0 <0.(m+1).0-0` |
-| `^M` / `^M.x` / `^M.x.x` (any `M`, including `0`) | `>=M.0.0 <(M+1).0.0-0` |
+- **No operator or `=`**: a full partial matches versions of equal precedence
+  (`1.2.3` and `=1.2.3`; build metadata ignored). A block matches versions at
+  least its start and below the `-0` of the next block: `1.2` means
+  `>=1.2.0 <1.3.0-0`.
+- **`<`, `<=`, `>`, `>=` with a full partial**: the comparator as written.
+- **`<`, `<=`, `>`, `>=` with a block** compare against the whole block:
+  `>=1.2` is `>=1.2.0`; `>1.2` (above the whole block) is `>=1.3.0`; `<1.2`
+  (below the whole block) is `<1.2.0-0`; `<=1.2` (anywhere up to the end of the
+  block) is `<1.3.0-0`.
+- **Tilde `~`** allows patch-level changes when a minor version is given,
+  otherwise minor-level changes. `~1.2.3` means `>=1.2.3 <1.3.0-0`;
+  `~1.2.3-beta.2` means `>=1.2.3-beta.2 <1.3.0-0`; `~1.2` means the block
+  `1.2`; `~1` means the block `1`.
+- **Caret `^`** allows changes that do not modify the left-most non-zero part
+  among the **numeric parts that are given** (wildcard parts are not given).
+  The lower bound is the full version as written, or the start of the block.
+  The upper bound is the `-0` of the next value of that left-most non-zero
+  part, with every part after it set to `0`. If every given part is zero, the
+  last given part is the one that increments. So `^1.2.3` means
+  `>=1.2.3 <2.0.0-0`, `^0.2.3` means `>=0.2.3 <0.3.0-0`, and `^0.0` (as well
+  as `^0.0.x`) means `>=0.0.0 <0.1.0-0`.
+- **Wildcards**: `*`, `x`, `X`, with no operator or with `=`, `>=`, `<=`, `~`,
+  or `^`, match every version (they impose no bound). `>*` and `<*` match
+  nothing.
 
-So `^0.0.x` and `^0.0` mean `>=0.0.0 <0.1.0-0`, `^0.x` and `^0` mean
-`>=0.0.0 <1.0.0-0`, and `^0.0.3` means `>=0.0.3 <0.0.4-0`.
-
-**Hyphen range** `A - B` expands to a lower bound from `A` and an upper bound
-from `B`:
-
-- `A` full: `>=A`; `A` partial: `>=` with missing parts filled with `0`
-  (`1.2 - …` gives `>=1.2.0`); `A` is `*`/`x`/`X`: no lower bound.
-- `B` full: `<=B`; `B` is `M.m`: `<M.(m+1).0-0`; `B` is `M`: `<(M+1).0.0-0`;
-  `B` is `*`/`x`/`X`: no upper bound.
-
-So `1.2 - 2.3` means `>=1.2.0 <2.4.0-0`.
+**Hyphen range** `A - B`: the lower bound is `>=A` when `A` is full, or `>=`
+the start of the block `A`; there is no lower bound when `A` is a wildcard.
+The upper bound is `<=B` when `B` is full, or below the `-0` of the next block
+after `B` (so all of block `B` is included); there is no upper bound when `B`
+is a wildcard. So `1.2 - 2.3` means `>=1.2.0 <2.4.0-0`.
 
 ### Prerelease rule
 
 A version **without** a prerelease satisfies a set when it satisfies every
 comparator of the set.
 
-A version **with** a prerelease satisfies a set only when it satisfies every
-comparator of the set **and** at least one comparator of that set (after
-expansion) has a prerelease on the same `MAJOR.MINOR.PATCH` as the version.
-(Expanded upper bounds such as `<2.0.0-0` carry the prerelease `0`, but no
-prerelease of `2.0.0` is below `2.0.0-0`, so in effect only prereleases
-written in the range open a tuple. A set with no comparators, such as `*`,
-admits no prerelease version.) Examples:
+By default, a version **with** a prerelease satisfies a set only when it
+satisfies every comparator of the set **and** at least one comparator of that
+same set (after expansion) has a prerelease on the same `MAJOR.MINOR.PATCH`
+as the version. (Expanded upper bounds such as `<2.0.0-0` carry the prerelease
+`0`, but no prerelease of `2.0.0` is below `2.0.0-0`, so in effect only
+prereleases written in the range open a tuple. A set with no comparators, such
+as `*`, admits no prerelease version.) Each `||` alternative is checked on its
+own. Examples:
 
 - `satisfies("1.3.0-beta", "^1.2.3")` is `false` (no comparator has a
   prerelease on `1.3.0`).
@@ -207,6 +213,28 @@ admits no prerelease version.) Examples:
 - `satisfies("1.0.0-rc.1", "*")` and `satisfies("1.0.0-rc.1", "")` are
   `false`.
 - `satisfies("2.0.0-alpha", ">=1.0.0 <2.0.0")` is `false`.
+
+### `includePrerelease`
+
+When `options.includePrerelease` is `true`, two things change; everything else
+(parsing, errors, upper bounds) stays the same:
+
+1. The prerelease rule above is skipped: a version with a prerelease satisfies
+   a set when it satisfies every comparator of the set. So `*` and `""` match
+   every valid version, and `satisfies("1.3.0-beta", "^1.2.3", { includePrerelease: true })`
+   is `true`.
+2. Every lower bound that is computed from a block (its start, or the start of
+   the next block for `>`) becomes the `-0` prerelease of that version, so it
+   also admits that version's prereleases. This covers blocks with no operator
+   or `=`, `>`, `>=`, `~`, `^`, and the `A` end of a hyphen range: `1.2` then
+   means `>=1.2.0-0 <1.3.0-0`, and `>1` means `>=2.0.0-0`. A lower bound
+   written as a full version stays exactly as written (`>=1.2.3`, `>1.2.3`,
+   `~1.2.3`, `^1.2.3`, `=1.2.3`, and the `A` of `1.2.3 - 2` do not admit
+   `1.2.3-rc.1`).
+
+Upper bounds do not change, so a `-0` upper bound still excludes every
+prerelease of its version: with `includePrerelease`, `^1.2.3` and `<2` reject
+`2.0.0-rc.1`, while `<2.0.0` accepts it.
 
 ### Invalid range error
 
@@ -218,20 +246,23 @@ An invalid range throws a `TypeError` whose `message` is exactly:
 
 where `range` is the original range argument.
 
-## `satisfies` and `maxSatisfying`
+## `satisfies`, `maxSatisfying`, and `minSatisfying`
 
-- `satisfies(version, range)` parses the range first (throwing the invalid
-  range error), then the version (throwing the invalid version error), then
-  applies the rules above. Build metadata on the version is ignored
+- `satisfies(version, range, options)` parses the range first (throwing the
+  invalid range error), then the version (throwing the invalid version error),
+  then applies the rules above. Build metadata on the version is ignored
   (`satisfies("1.2.3+build.5", "1.2.3")` is `true`).
-- `maxSatisfying(versions, range)` parses the range first, so an invalid
-  range throws even when `versions` is empty. It then **skips** (does not
-  throw on) entries that are not valid versions, and returns the entry with
+- `maxSatisfying(versions, range, options)` parses the range first, so an
+  invalid range throws even when `versions` is empty. It then **skips** (does
+  not throw on) entries that are not valid versions, and returns the entry with
   the highest precedence that satisfies the range, returned **exactly as it
   appears in `versions`** (same string, not trimmed or reformatted). When
-  several satisfying entries share the highest precedence (they differ only in
-  build metadata), return the one that comes first in `versions`. Return
-  `null` when `versions` is empty or nothing satisfies.
+  several satisfying entries share the highest precedence (for example
+  `"1.2.3+a"`, `"v1.2.3"`, and `"1.2.3"`), return the one that comes first in
+  `versions`. Return `null` when `versions` is empty or nothing satisfies.
+- `minSatisfying(versions, range, options)` is the same, but returns the entry
+  with the **lowest** precedence that satisfies the range. Ties also go to the
+  entry that comes first in `versions`.
 
 ## Examples
 
@@ -244,6 +275,9 @@ satisfies("0.1.0", "^0.0.x");                           // false
 satisfies("2.3.9", "1.2 - 2.3");                        // true
 maxSatisfying(["1.2.3", " v1.2.4 ", "bogus", "1.3.0-rc.1"], "~1.2"); // " v1.2.4 "
 maxSatisfying([], "^1.0.0");                            // null
+minSatisfying(["1.2.9", "1.3.0", "v1.2.3"], "~1.2");   // "v1.2.3"
+satisfies("1.2.0-rc.1", "1.2.x");                       // false
+satisfies("1.2.0-rc.1", "1.2.x", { includePrerelease: true }); // true
 parse("1.2.3-01");          // throws TypeError: Invalid version: "1.2.3-01"
 satisfies("1.0.0", "1.x ||"); // throws TypeError: Invalid range: "1.x ||"
 ```
