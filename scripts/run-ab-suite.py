@@ -89,6 +89,7 @@ def run_ab_suite(
     isolation: str = "home",
     shuffle_seed: int = 42,
     append: bool = False,
+    max_repairs: int = 3,
     root: Path = ROOT,
 ) -> dict[str, object]:
     """Run all paired trials in ``schedule`` and return analyzed uplift summary.
@@ -110,6 +111,9 @@ def run_ab_suite(
         append: Allow adding records to a non-empty ``out_path`` (for example
             to add seeds to an earlier run). Off by default so a rerun never
             silently mixes into old results.
+        max_repairs: Repair attempts per trial after the first (0-3). With
+            ``0`` each record is the first attempt, so its ``G4_tests``
+            status is pass@1 on G4.
         root: Repository root directory.
 
     Returns:
@@ -117,6 +121,7 @@ def run_ab_suite(
 
     Raises:
         RuntimeError: If a trial emits a schema-invalid record.
+        ValueError: If ``max_repairs`` is outside 0-3.
         FileExistsError: If ``out_path`` already holds records and ``append``
             is False.
 
@@ -160,6 +165,7 @@ def run_ab_suite(
             docker_image=docker_image,
             docker_network=docker_network,
             isolation=isolation,
+            max_repairs=max_repairs,
             root=root,
         )
         records.append(rec)
@@ -213,6 +219,14 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("home", "cli-native"),
         default="home",
     )
+    parser.add_argument(
+        "--max-repairs",
+        type=int,
+        choices=(0, 1, 2, 3),
+        default=3,
+        help="repair attempts per trial after the first (default: 3; "
+        "0 makes each record's G4 status pass@1 on G4)",
+    )
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument(
         "--append",
@@ -251,6 +265,7 @@ def _run_from_args(args: argparse.Namespace) -> dict[str, object]:
         docker_network=args.docker_network,
         isolation=args.isolation,
         append=args.append,
+        max_repairs=args.max_repairs,
         root=ROOT,
     )
 

@@ -3,6 +3,31 @@
 All notable changes to The Polyglot Protocol are recorded here. The newest
 entry is first. Dates use `YYYY-MM-DD`.
 
+## Unreleased: edge-case eval tasks
+
+Branch `feat/edge-case-eval-tasks`, 2026-12-05. Builds on
+`feat/edge-case-runtime-correctness`.
+
+### Why this change exists
+
+The edge-case protocol had no way to be measured: the existing tasks hit
+`100%` in every arm for `claude-haiku-5-5`, and the treatment bundle did not
+include the protocol doc.
+
+### Changes
+
+- Three edge-case tasks, `14-python-word-rank`, `15-rust-range-merge`, and
+  `16-c-utf8-validator`. Their hidden tests cover ties, limit and limit+1,
+  `i64` overflow, Unicode normalization, malformed UTF-8, exact exit codes, and
+  byte-exact output. Each faulty fixture passes its own obvious tests and fails
+  one edge case at `G4_tests`.
+- `scripts/run-eval.py` adds `docs/workflow/edge-case-protocol.md` to the
+  treatment bundle.
+- `scripts/run-ab-suite.py --max-repairs 0` records only the first attempt, so a
+  record's `G4_tests` status is pass@1 on G4.
+- `docs/evals/edge-case-protocol-run-plan.md`: the paid run plan, waiting for
+  approval.
+
 ## Unreleased: edge-case protocol for runtime correctness
 
 Branch `feat/edge-case-runtime-correctness`, 2026-12-05.

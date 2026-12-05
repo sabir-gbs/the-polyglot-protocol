@@ -14,11 +14,19 @@
     "10b-sql-postgres-ledger",
     "11-python-cron-window",
     "12-rust-kv-wal",
-    "13-ts-rate-limiter"
+    "13-ts-rate-limiter",
+    "14-python-word-rank",
+    "15-rust-range-merge",
+    "16-c-utf8-validator"
   ],
   "held_out_tasks": [
     "11-python-cron-window",
     "12-rust-kv-wal",
     "13-ts-rate-limiter"
+  ],
+  "edge_case_tasks": [
+    "14-python-word-rank",
+    "15-rust-range-merge",
+    "16-c-utf8-validator"
   ]
 }

@@ -41,6 +41,11 @@ def test_provision_baseline_vs_treatment_isolation(tmp_path: Path) -> None:
     assert "docs/languages/python.md" in treat_ctx["loaded_files"]
     assert (treat_ws / ".polyglot-context" / "SKILL.md").is_file()
     assert (treat_ws / ".polyglot-context" / "docs/languages/python.md").is_file()
+    assert "docs/workflow/edge-case-protocol.md" in treat_ctx["loaded_files"]
+    loop_md = (
+        treat_ws / ".polyglot-context" / "docs/workflow/small-model-execution-loop.md"
+    ).read_text(encoding="utf-8")
+    assert "[edge-case-protocol.md](edge-case-protocol.md)" in loop_md
     assert (treat_ws / "GATES.md").is_file()
     assert ".polyglot-context/SKILL.md" in (treat_ws / "AGENTS.md").read_text(
         encoding="utf-8"
@@ -374,6 +379,9 @@ def test_analyze_results_paired_uplift_and_blocked_exclusion(tmp_path: Path) -> 
         "11-python-cron-window",
         "12-rust-kv-wal",
         "13-ts-rate-limiter",
+        "14-python-word-rank",
+        "15-rust-range-merge",
+        "16-c-utf8-validator",
     ],
 )
 def test_locally_runnable_tasks_reference_pass_and_faulty_fail_at_g4(
@@ -570,3 +578,69 @@ def test_run_ab_suite_counterbalanced_schedule_and_execution(tmp_path: Path) -> 
     assert summary["total_records"] == 2
     assert summary["paired_uplift"][0]["wins"] == 1
     assert len(out_jsonl.read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_run_ab_suite_max_repairs_zero_records_first_attempt(tmp_path: Path) -> None:
+    faulty_dir = REPO_ROOT / "evals" / "tasks" / "10a-sql-sqlite-ledger" / "faulty"
+    calls = tmp_path / "calls.txt"
+    agent = tmp_path / "faulty_agent.py"
+    agent.write_text(
+        f"import shutil\nfrom pathlib import Path\nws = Path.cwd()\n"
+        f"with open({str(calls)!r}, 'a') as fh:\n    fh.write('x')\n"
+        f"for f in ('up.sql', 'down.sql', 'query.sql'):\n"
+        f"    shutil.copy2(Path({str(faulty_dir)!r}) / 'sql' / f, ws / 'sql' / f)\n",
+        encoding="utf-8",
+    )
+    out_jsonl = tmp_path / "suite.jsonl"
+    ab_suite.run_ab_suite(
+        ["10a-sql-sqlite-ledger"],
+        ["baseline"],
+        [0],
+        f"{sys.executable} {agent}",
+        model_id="mock-inkling-v1",
+        provider="local",
+        out_path=out_jsonl,
+        max_repairs=0,
+        root=REPO_ROOT,
+    )
+    rec = json.loads(out_jsonl.read_text(encoding="utf-8").splitlines()[0])
+    assert calls.read_text(encoding="utf-8") == "x"
+    assert rec["repair_iterations"] == 0
+    assert rec["gates"]["G4_tests"]["status"] == "FAIL"
+
+
+def test_run_ab_suite_cli_parses_max_repairs() -> None:
+    args = ab_suite.build_parser().parse_args(
+        [
+            "--tasks",
+            "14-python-word-rank",
+            "--agent-cmd",
+            "agent",
+            "--model-id",
+            "m",
+            "--provider",
+            "p",
+            "--out",
+            "o.jsonl",
+            "--max-repairs",
+            "0",
+        ]
+    )
+    assert args.max_repairs == 0
+    with pytest.raises(SystemExit):
+        ab_suite.build_parser().parse_args(
+            [
+                "--tasks",
+                "t",
+                "--agent-cmd",
+                "a",
+                "--model-id",
+                "m",
+                "--provider",
+                "p",
+                "--out",
+                "o",
+                "--max-repairs",
+                "4",
+            ]
+        )
