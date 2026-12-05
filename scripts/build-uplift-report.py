@@ -787,7 +787,7 @@ def _findings(reviews: list[Record], mappings: dict[str, dict[str, str]]) -> lis
     if not top:
         lines.append("No findings recorded.")
     lines += [f"- {entry}" for entry in top]
-    lines += _insights(reviews)
+    lines += _insights(reviews, mappings)
     return [*lines, ""]
 
 
@@ -824,23 +824,51 @@ def _top_findings(
     return [text for _, _, text in rows[:TOP_FINDINGS]]
 
 
-def _insights(reviews: list[Record]) -> list[str]:
-    """Render the judge's ranked insights (patterns) when present."""
-    entries: list[tuple[int, str]] = []
+def _insights(reviews: list[Record], mappings: dict[str, dict[str, str]]) -> list[str]:
+    """Render the judge's ranked insights per pair, with the side mapping.
+
+    Insights name sides ``A`` and ``B``, so each line states its task, seed,
+    and which arm each side was.
+
+    Args:
+        reviews: Review records.
+        mappings: ``{pair_id: {"A": arm, "B": arm}}`` from sealed mappings.
+
+    Returns:
+        Report lines, or an empty list when no judge wrote an insight.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(I log I) for I insights.
+
+    Space complexity:
+        O(I).
+    """
+    entries: list[tuple[str, int, str]] = []
     for review in _ok_reviews(reviews, ("judge",)):
+        pair = _str(review.get("pair_id"))
+        mapping = mappings.get(pair, {})
+        sides = ", ".join(
+            f"{side} = {mapping.get(side) or 'unmapped'}" for side in ("A", "B")
+        )
+        label = f"{_str(review.get('task_id'))} seed {review.get('seed')} ({sides})"
         items = review.get("insights")
         for item in items if isinstance(items, list) else []:
             rank = _num(_dict(item).get("rank"))
             text = _str(_dict(item).get("text"))
             if rank is not None and text:
-                entries.append((int(rank), _one_line(text, 300)))
+                entries.append(
+                    (pair, int(rank), f"{label} #{int(rank)}: " + _one_line(text, 300))
+                )
     if not entries:
         return []
     return [
         "",
-        "Patterns (judge insights):",
+        "Patterns (judge insights, per pair):",
         "",
-        *[f"{r}. {t}" for r, t in sorted(entries)],
+        *[f"- {line}" for _, _, line in sorted(entries)],
     ]
 
 

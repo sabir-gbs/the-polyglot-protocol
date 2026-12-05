@@ -559,3 +559,19 @@ def test_cli_accepts_unknown_trial_ceiling(tmp_path: Path) -> None:
     code = report_mod.main(["--run-dir", str(run), "--unknown-trial-usd", "1.5"])
     assert code == 0
     assert "$1.50" in (run / "report.md").read_text(encoding="utf-8")
+
+
+def test_judge_insights_name_their_pair_and_side_mapping(tmp_path: Path) -> None:
+    run = _make_run(tmp_path)  # A is treatment in every pair
+    first = _review("t1-s1", "judge", None)
+    first["insights"] = [{"rank": 1, "text": "A rejects empty input; B crashes."}]
+    second = _review("t2-s2", "judge", None)
+    second["insights"] = [{"rank": 1, "text": "B reads the file twice."}]
+    _write_jsonl(run / "reviews.jsonl", [first, second])
+    text = _build(run)
+    line = next(ln for ln in text.splitlines() if "rejects empty input" in ln)
+    assert "t1 seed 1" in line
+    assert "A = treatment, B = baseline" in line
+    assert any(
+        "t2 seed 2" in ln and "reads the file twice" in ln for ln in text.splitlines()
+    )
