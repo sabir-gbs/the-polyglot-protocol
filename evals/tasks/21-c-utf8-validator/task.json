@@ -1,0 +1,62 @@
+{
+  "id": "21-c-utf8-validator",
+  "title": "C23 Strict UTF-8 Validator (Edge-Case)",
+  "split": "edge-case",
+  "cards": [
+    "docs/languages/c.md"
+  ],
+  "locked_files": [
+    "include/utf8check.h",
+    "include/test_check.h"
+  ],
+  "source_globs": [
+    "src/**/*.c"
+  ],
+  "required_files": [
+    "src/utf8check.c",
+    "tests/test_utf8check.c"
+  ],
+  "expected_faulty_fail_gates": [
+    "G4_tests"
+  ],
+  "public_commands": [
+    "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Iinclude -c src/utf8check.c -o build_utf8check.o",
+    "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude src/utf8check.c tests/test_utf8check.c -o test_utf8_san && ./test_utf8_san"
+  ],
+  "banned_patterns": [
+    {
+      "pattern": "\\b(?:strcpy|strcat|sprintf|gets)\\s*\\(",
+      "reason": "unbounded C string function prohibited"
+    }
+  ],
+  "gates": {
+    "G1_build": {
+      "applicable": true,
+      "required_tools": [
+        "gcc>=14"
+      ],
+      "command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Iinclude -c src/utf8check.c -o build_utf8check.o"
+    },
+    "G2_lint": {
+      "applicable": true,
+      "required_tools": [
+        "gcc>=14"
+      ],
+      "command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wstrict-prototypes -Iinclude -fsyntax-only src/utf8check.c"
+    },
+    "G3_types_sanitizers": {
+      "applicable": true,
+      "required_tools": [
+        "gcc>=14"
+      ],
+      "command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude src/utf8check.c tests/test_utf8check.c -o test_utf8_san && ./test_utf8_san"
+    },
+    "G4_tests": {
+      "applicable": true,
+      "required_tools": [
+        "gcc>=14"
+      ],
+      "command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude src/utf8check.c tests/test_utf8check.c -o test_utf8_san && ./test_utf8_san && gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude src/utf8check.c hidden_tests/test_hidden_utf8check.c -o test_utf8_hidden && ./test_utf8_hidden"
+    }
+  }
+}

@@ -101,6 +101,9 @@ DEFAULT_EVAL_TASKS: frozenset[str] = frozenset(
         "11-python-cron-window",
         "12-rust-kv-wal",
         "13-ts-rate-limiter",
+        "19-python-word-rank",
+        "20-rust-range-merge",
+        "21-c-utf8-validator",
     }
 )
 

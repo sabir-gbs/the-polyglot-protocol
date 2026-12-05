@@ -30,6 +30,7 @@ VALID_ARMS: frozenset[str] = frozenset({"baseline", "baseline-retry", "treatment
 BASE_TREATMENT_FILES: tuple[str, ...] = (
     "SKILL.md",
     "docs/workflow/small-model-execution-loop.md",
+    "docs/workflow/edge-case-protocol.md",
     "docs/languages/do-not-generate-policy.md",
 )
 MD_LINK_RE = re.compile(r"(!?)\[([^\]]+)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")

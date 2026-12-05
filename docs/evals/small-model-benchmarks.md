@@ -59,6 +59,7 @@ python3 scripts/grade-eval.py --task 01-python-ledger-cli --submission /tmp/eval
 
 # 5. Run counterbalanced paired A/B suite across tasks & seeds (supports baseline, baseline-retry, treatment).
 #    Refuses a non-empty --out file unless --append is given, so reruns never mix into old results.
+#    --max-repairs 0 keeps only the first attempt, so each record's G4 status is pass@1 on G4.
 python3 scripts/run-ab-suite.py --tasks 01-python-ledger-cli 05-rust-log-aggregator --arms baseline baseline-retry treatment --seeds 0 1 2 3 4 --agent-cmd "<agent-cli> --cwd {workspace} --prompt {prompt}" --model-id "<exact-model-id>" --provider "<provider>" --cohort small-fast --out results.jsonl
 
 # 6. Summarize paired A/B uplift (pass@1, final pass, mean +/- stddev, task-clustered CI, sign tests)
@@ -73,7 +74,7 @@ python3 scripts/analyze-results.py results.jsonl
    globally installed skills never leak into the Baseline arm. Baseline gets a
    neutral `AGENTS.md`; Treatment gets `AGENTS.md` routing to its pinned
    `.polyglot-context/` bundle (`SKILL.md`, `small-model-execution-loop.md`,
-   `do-not-generate-policy.md`, and `task.json` `cards[]`). Context metadata
+   `do-not-generate-policy.md`, `edge-case-protocol.md`, and `task.json` `cards[]`). Context metadata
    is written outside the workspace (`<workspace>.context.json`). For full
    filesystem isolation against reading `evals/tasks/*/reference/`, pass
    `--docker-image` so the agent runs in a disposable container that mounts
@@ -161,12 +162,21 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   with a stub `docker` binary; it has not yet been exercised end to end with a
   real agent image.
 
-## Task-By-Gate Coverage Matrix (15 Concrete Tasks: 12 Core + 3 Held-Out Unseen-Domain)
+## Task-By-Gate Coverage Matrix (18 Concrete Tasks: 12 Core + 3 Held-Out Unseen-Domain + 3 Edge-Case)
 
 No task leaves language or database engine open to self-selection. Tasks `01`–`10b`
 cover all 14 Tier-1 cards; tasks `11`–`13` are **held-out unseen-domain tasks**
 whose APIs and domains do not appear in any Tier-1 card worked example (isolating
 generalization from worked-example transfer).
+Tasks `19`–`21` are **edge-case tasks**: their hidden tests concentrate on
+runtime boundaries (empty input, limit and limit+1, `i64` overflow, sort-order
+ties, Unicode normalization and malformed UTF-8, exact exit codes and
+byte-exact output). Each `faulty/` fixture passes its own obvious unit tests
+and fails one such boundary, so these tasks measure whether a model tests edge
+cases, which is what `docs/workflow/edge-case-protocol.md` targets.
+Their hidden tests end `G4` with a line `EDGE_CASES <passed>/<total>` that
+counts the edge-case tests passed, so a run can score partial edge-case
+coverage as well as pass or fail.
 
 | Task ID | Split | Tier-1 Cards Covered | G1 | G2 | G3 | G4 | G5 | G6 |
 |---|---|---|---|---|---|---|---|---|
@@ -185,13 +195,16 @@ generalization from worked-example transfer).
 | `11-python-cron-window` | held-out | `python.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 | `12-rust-kv-wal` | held-out | `rust.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 | `13-ts-rate-limiter` | held-out | `typescript.md`, `nodejs.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `19-python-word-rank` | edge-case | `python.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `20-rust-range-merge` | edge-case | `rust.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `21-c-utf8-validator` | edge-case | `c.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 
 ## Benchmark Status
 
 - **Grader self-check (`reference/` PASS, `faulty/` FAIL at `G4_tests`)**:
-  `11/15` tasks verified live locally (`01`, `02`, `03`, `04`, `05`, `06`, `07`,
-  `10a`, `11`, `12`, `13` — all `6/6 PASS` on `reference/` and `5/6 FAIL` at
-  `G4_tests` on `faulty/`); `4/15` (`08`, `09a`, `09b`, `10b`) require Docker /
+  `14/18` tasks verified live locally (`01`, `02`, `03`, `04`, `05`, `06`, `07`,
+  `10a`, `11`, `12`, `13`, `19`, `20`, `21` — all `6/6 PASS` on `reference/` and
+  `5/6 FAIL` at `G4_tests` on `faulty/`); `4/18` (`08`, `09a`, `09b`, `10b`) require Docker /
   CI (`--verify-self --strict`) where Go, JDK 21, .NET 10 SDK, and PostgreSQL 16
   are installed. The `docker-eval-matrix` CI job verified all `15/15` in strict
   mode (zero `BLOCKED`) at harness `2.1.0`.

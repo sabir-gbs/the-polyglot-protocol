@@ -148,7 +148,7 @@ If you have to ask for these things manually, you need a protocol.
   senior decision, final guardrail, and LLM coding guardrail standards
 - `docs/languages/<language>/readme.md`: human-readable quality,
   completeness, and accuracy decisions for each language and runtime
-- `evals/` + `docs/evals/small-model-benchmarks.md`: **15 executable A/B eval
+- `evals/` + `docs/evals/small-model-benchmarks.md`: **18 executable A/B eval
   task packages** (pinned scaffolds, grader-owned hidden tests, reference &
   faulty fixtures, JSON schema, Dockerfile) plus `scripts/run-eval.py` and
   `scripts/grade-eval.py`
@@ -223,7 +223,7 @@ language guidance validation: PASS
 language files: 24 (tier-1: 14, tier-2: 10)
 language readmes: 24
 operational files: 13
-eval tasks: 15
+eval tasks: 18
 workspace validation: PASS
 ```
 
@@ -267,7 +267,7 @@ Each coding environment adapter also has a README:
 ## Project Status
 
 - Structural & contract validation: `PASS` (`python3 scripts/validate-workspace.py`)
-- Executable eval grader self-check: `PASS` for all 15 tasks in the Docker CI
+- Executable eval grader self-check: `PASS` for all 18 tasks in the Docker CI
   job (`python3 scripts/grade-eval.py --verify-self --strict`); hosts without
   Go, JDK, .NET, or PostgreSQL report those tasks as `BLOCKED`
 - Live LLM A/B trial results: one exploratory pilot is published (18 trials:
