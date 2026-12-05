@@ -13,7 +13,15 @@ submission of the same task and seed), this script:
    once, and records the result in ``reviews.jsonl`` (``OK``, ``INVALID``, or
    ``ERROR``); raw answers go under ``reviews/``;
 5. appends the cost of every model call to ``spend.jsonl`` and refuses the
-   next call once the ledger total reaches ``--budget-usd``.
+   next call once the ledger total reaches ``--budget-usd``. A call whose
+   cost cannot be determined (timeout, unparsed output) is charged
+   ``--unknown-call-usd`` (estimated). Codex reports tokens only, so its
+   per-Mtok prices are required outside ``--dry-run``.
+
+A pair whose blinded copies still reveal their arm (protocol markers that
+``blind_pair`` reported, or a ``CLAUDE.md`` or ``SKILL.md`` at any depth) is
+never sent to a reviewer: it gets one ``LEAK`` record with the leak lists.
+The judge never sees the auditors' ``GUESS`` lines.
 
 The contracts are defined in ``evals/review/auditor-prompt.md`` and
 ``evals/review/judge-prompt.md``. Reviewer commands and models come from the
@@ -81,6 +89,8 @@ PROFILE_ROLE_FOR: dict[str, str] = {
 MAX_ATTEMPTS = 2
 MAX_INSIGHTS = 10
 MAX_GATE_EVIDENCE_CHARS = 1500
+# Charged to the spend ledger for a call whose cost cannot be determined.
+DEFAULT_UNKNOWN_CALL_USD = 3.00
 # Spend totals are float sums; this keeps 49.9 + 0.1 counting as 50.0.
 BUDGET_EPSILON = 1e-9
 
@@ -108,6 +118,12 @@ INSIGHT_RE = re.compile(r"^INSIGHT (?P<rank>\d+) :: (?P<text>\S.*)$")
 # ".../treatment/src", and ".polyglot-context" in gate evidence.
 ARM_WORD_RE = re.compile(r"baseline|treatment|polyglot", re.IGNORECASE)
 REDACTED = "[redacted]"
+# Instruction files a reviewer CLI may load on its own (Claude Code reads a
+# nested CLAUDE.md); a blinded side holding one is refused as a leak.
+INSTRUCTION_FILE_NAMES: frozenset[str] = frozenset({"claude.md", "skill.md"})
+# Any line holding the word GUESS is removed from an auditor answer before the
+# judge sees it, so the judge cannot learn the auditors' arm guesses.
+GUESS_WORD_RE = re.compile(r"\bGUESS\b")
 SAFE_PAIR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
 
 BlindFn = Callable[..., dict[str, object]]
@@ -758,12 +774,20 @@ def find_token_usage(stdout: str) -> dict[str, int] | None:
 
 
 def _claude_json(stdout: str) -> dict[str, object] | None:
-    """Return Claude Code's ``--output-format json`` object, or None."""
+    """Return Claude Code's ``--output-format json`` object, or None.
+
+    The object is recognised by ``type == "result"`` or by a
+    ``total_cost_usd`` key, never by ``result``: error results (for example
+    subtype ``error_max_turns``) carry cost and usage but no ``result``, and
+    their cost must still reach the spend ledger.
+    """
     try:
         data = json.loads(stdout.strip())
     except json.JSONDecodeError:
         return None
-    if isinstance(data, dict) and "result" in data:
+    if isinstance(data, dict) and (
+        data.get("type") == "result" or "total_cost_usd" in data
+    ):
         return data
     return None
 
@@ -773,11 +797,11 @@ def parse_call_usage(
 ) -> tuple[str | None, CallUsage]:
     """Read answer text and usage from a reviewer CLI's standard output.
 
-    Claude Code JSON gives the answer in ``result`` and the real cost in
-    ``total_cost_usd``. Otherwise the output is read as a Codex event stream:
-    tokens come from its usage object and the cost is estimated from
-    ``rates`` (USD per million input and output tokens), or unknown without
-    them.
+    Claude Code JSON gives the answer in ``result`` (empty for an error
+    result) and the real cost in ``total_cost_usd``. Otherwise the output is
+    read as a Codex event stream: tokens come from its usage object and the
+    cost is estimated from ``rates`` (USD per million input and output
+    tokens), or unknown without them.
 
     Args:
         stdout: The CLI's standard output.
@@ -905,6 +929,10 @@ def run_harness(
     output_file.with_suffix(".stdout").write_text(stdout, encoding="utf-8")
     output_file.with_suffix(".stderr").write_text(stderr, encoding="utf-8")
     text, usage = parse_call_usage(stdout, rates)
+    if error is not None and error.startswith("timed out"):
+        # A killed call leaves no final usage; any partial count would
+        # understate the spend, so its cost is unknown (charged the ceiling).
+        usage = CallUsage(None, None, estimated=True)
     if text is None:
         text = (
             output_file.read_text(encoding="utf-8", errors="replace")
@@ -921,9 +949,17 @@ def run_harness(
 
 
 class Budget:
-    """Thread-safe spend ledger that refuses calls once the cap is reached."""
+    """Thread-safe spend ledger that refuses calls once the cap is reached.
 
-    def __init__(self, ledger: Path, limit_usd: float) -> None:
+    Every ledger line counts toward the cap, estimated charges included.
+    """
+
+    def __init__(
+        self,
+        ledger: Path,
+        limit_usd: float,
+        unknown_call_usd: float = DEFAULT_UNKNOWN_CALL_USD,
+    ) -> None:
         """Load the ledger total so far.
 
         Raises:
@@ -931,6 +967,7 @@ class Budget:
         """
         self._ledger = ledger
         self._limit = limit_usd
+        self._unknown_call_usd = unknown_call_usd
         self._lock = Lock()
         self._spent = 0.0
         for row in read_jsonl(ledger):
@@ -957,13 +994,19 @@ class Budget:
                 raise BudgetReachedError(msg)
 
     def charge(self, role: str, model_id: str, usage: CallUsage) -> None:
-        """Append one call to the ledger; an unknown cost is logged as 0.0."""
+        """Append one call to the ledger.
+
+        A call whose cost cannot be determined (timeout, unparsed output,
+        missing usage) is charged the unknown-call ceiling, marked estimated,
+        so the cap is never reached on an undercount.
+        """
         stage = JUDGE_ROLE if role == JUDGE_ROLE else "review"
-        cost = usage.cost_usd if usage.cost_usd is not None else 0.0
-        if usage.cost_usd is None:
+        cost = usage.cost_usd
+        if cost is None:
+            cost = self._unknown_call_usd
             print(
-                f"WARNING: cost unknown for a {role} call; logged as 0.0 "
-                "(estimated). Pass the per-Mtok price flags to estimate it.",
+                f"WARNING: cost unknown for a {role} call; charged the "
+                f"unknown-call ceiling ${cost:.2f} (estimated).",
                 file=sys.stderr,
             )
         entry = {
@@ -1255,6 +1298,31 @@ def _run_auditors(
     return {role: results[role] for role in AUDITOR_ROLES}
 
 
+def strip_guess_lines(text: str) -> str:
+    """Remove every line that holds the word ``GUESS`` from an answer.
+
+    The stored auditor record keeps its guess; only the judge's copy of the
+    answer loses it.
+
+    Args:
+        text: Auditor answer.
+
+    Returns:
+        The answer without its guess lines.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(L), where L is the answer length.
+
+    Space complexity:
+        O(L).
+    """
+    kept = [line for line in text.splitlines() if not GUESS_WORD_RE.search(line)]
+    return "\n".join(kept)
+
+
 def _auditor_text(ctx: ReviewContext, record: Record) -> str:
     """Return an auditor's answer for the judge prompt, or a note if invalid."""
     if record.get("status") != "OK":
@@ -1262,7 +1330,8 @@ def _auditor_text(ctx: ReviewContext, record: Record) -> str:
             f"(No valid review: this auditor's answer was {record.get('status')} "
             f"after {record.get('attempts')} attempt(s). Ignore it.)"
         )
-    return (ctx.run_dir / str(record["raw_path"])).read_text(encoding="utf-8")
+    raw = (ctx.run_dir / str(record["raw_path"])).read_text(encoding="utf-8")
+    return strip_guess_lines(raw)
 
 
 def _run_judge(
@@ -1303,8 +1372,74 @@ def _prompt_values(
     }
 
 
+def find_leaks(blind_dir: Path, mapping: dict[str, object]) -> dict[str, list[str]]:
+    """Return the arm-revealing leaks of a blinded pair, per side.
+
+    Combines the protocol markers that ``blind_pair`` reported in the sealed
+    mapping's ``leaks`` with any instruction file (``CLAUDE.md``,
+    ``SKILL.md``, any case, any depth) left in ``A/`` or ``B/``. A mapping
+    without a ``leaks`` object counts as a leak on both sides, because the
+    pair was never scanned.
+
+    Args:
+        blind_dir: Folder holding ``A/`` and ``B/``.
+        mapping: Sealed mapping written by ``blind_pair``.
+
+    Returns:
+        ``{"A": [...], "B": [...]}``; both lists empty when the pair is clean.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(F + K) for F files in both sides and K reported leaks.
+
+    Space complexity:
+        O(K + I) for I instruction files found.
+    """
+    reported = mapping.get("leaks")
+    leaks: dict[str, list[str]] = {side: [] for side in SIDES}
+    for side in SIDES:
+        items = reported.get(side) if isinstance(reported, dict) else None
+        if not isinstance(reported, dict):
+            leaks[side].append("blind_pair reported no leak scan")
+        elif isinstance(items, list):
+            leaks[side].extend(str(item) for item in items)
+        elif items:
+            leaks[side].append(str(items))
+        root = blind_dir / side
+        leaks[side].extend(
+            f"instruction file: {path.relative_to(root).as_posix()}"
+            for path in sorted(root.rglob("*"))
+            if path.name.lower() in INSTRUCTION_FILE_NAMES
+        )
+    return leaks
+
+
+def _leak_record(ctx: ReviewContext, pair: Pair, leaks: dict[str, list[str]]) -> Record:
+    """Save and return the ``LEAK`` record that excludes a pair from review."""
+    note = ctx.pair_dir(pair) / "leak.txt"
+    note.write_text(
+        "Pair not reviewed: the blinded copies reveal their arm.\n"
+        + json.dumps(leaks, indent=2)
+        + "\n",
+        encoding="utf-8",
+    )
+    outcome = ReviewOutcome(
+        status="LEAK", raw_path=note.relative_to(ctx.run_dir).as_posix()
+    )
+    # One pair-level record under the judge role: a rerun then skips the pair.
+    record = build_record(pair, ctx.roles[JUDGE_ROLE], outcome)
+    record["leaks"] = leaks
+    ctx.save(record)
+    return record
+
+
 def review_pair(ctx: ReviewContext, pair: Pair) -> list[Record]:
     """Blind, audit, and judge one pair; return its review records.
+
+    A pair whose blinded copies leak their arm (see ``find_leaks``) is never
+    sent to a reviewer; it gets one ``LEAK`` record with the leak lists.
 
     Args:
         ctx: Review context.
@@ -1332,6 +1467,9 @@ def review_pair(ctx: ReviewContext, pair: Pair) -> list[Record]:
             if (pair.pair_id, role) in ctx.existing
         ]
     blind_dir, mapping = ensure_blinded(ctx, pair)
+    leaks = find_leaks(blind_dir, mapping)
+    if any(leaks.values()):
+        return [_leak_record(ctx, pair, leaks)]
     values = _prompt_values(ctx, pair, mapping)
     auditor_prompt = render_prompt(ctx.templates["auditor"], values)
     auditors = _run_auditors(ctx, pair, auditor_prompt, blind_dir)
@@ -1362,6 +1500,10 @@ def dry_run_pair(ctx: ReviewContext, pair: Pair) -> None:
         O(S) on disk.
     """
     blind_dir, mapping = ensure_blinded(ctx, pair)
+    leaks = find_leaks(blind_dir, mapping)
+    if any(leaks.values()):
+        print(f"DRY-RUN {pair.pair_id}: LEAK, would not be reviewed: {leaks}")
+        return
     values = _prompt_values(ctx, pair, mapping)
     pair_dir = ctx.pair_dir(pair)
     auditor_prompt = render_prompt(ctx.templates["auditor"], values)
@@ -1399,7 +1541,34 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--tasks-dir", type=Path, default=DEFAULT_TASKS_DIR)
     parser.add_argument("--timeout-seconds", type=int, default=1800)
+    parser.add_argument(
+        "--unknown-call-usd",
+        type=float,
+        default=DEFAULT_UNKNOWN_CALL_USD,
+        help="spend charged for a call whose cost cannot be determined",
+    )
     return parser
+
+
+def uses_codex(spec: RoleSpec) -> bool:
+    """Return True when a role's command runs the Codex CLI (token-priced)."""
+    words = spec.command.split(maxsplit=1)
+    return bool(words) and Path(words[0]).name == "codex"
+
+
+def _check_spend_inputs(args: argparse.Namespace, ctx: ReviewContext) -> None:
+    """Require Codex prices and a sane ceiling before any paid call."""
+    if not math.isfinite(args.unknown_call_usd) or args.unknown_call_usd < 0:
+        msg = "--unknown-call-usd must be a finite number >= 0"
+        raise ValueError(msg)
+    codex_roles = [role for role, spec in ctx.roles.items() if uses_codex(spec)]
+    if codex_roles and ctx.rates is None:
+        msg = (
+            f"role(s) {', '.join(codex_roles)} use the Codex CLI, which reports "
+            "tokens but no cost: pass --codex-usd-per-mtok-in and "
+            "--codex-usd-per-mtok-out"
+        )
+        raise ValueError(msg)
 
 
 def _rates(args: argparse.Namespace) -> tuple[float, float] | None:
@@ -1504,7 +1673,10 @@ def main(argv: list[str] | None = None, *, blind_pair_fn: BlindFn | None = None)
         ctx = _build_context(args, blind_pair_fn)
         pairs = _select_pairs(args)
         if not args.dry_run:
-            ctx.budget = Budget(args.run_dir / "spend.jsonl", args.budget_usd)
+            _check_spend_inputs(args, ctx)
+            ctx.budget = Budget(
+                args.run_dir / "spend.jsonl", args.budget_usd, args.unknown_call_usd
+            )
     except (ValueError, OSError, RuntimeError) as error:
         print(f"ERROR {error}", file=sys.stderr)
         return 2

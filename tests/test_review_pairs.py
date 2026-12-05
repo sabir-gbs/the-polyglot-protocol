@@ -8,6 +8,7 @@ prompt, start and end time) so tests can check what each reviewer was sent.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sys
 import time
@@ -239,12 +240,12 @@ time.sleep(float(setting("sleep", model, "0")))
 text = setting("out", model, "no output configured")
 cost = float(setting("cost", model, "0.01"))
 log_call("claude", model, prompt, start)
-print(json.dumps({
+print(setting("raw", model, json.dumps({
     "result": text,
     "total_cost_usd": cost,
     "usage": {"input_tokens": 1200, "output_tokens": 340},
     "duration_ms": 5,
-}))
+})))
 sys.exit(int(setting("exit", model, "0")))
 """
 
@@ -263,8 +264,9 @@ usage = {
     "reasoning_output_tokens": 100,
     "total_tokens": 1300,
 }
-print(json.dumps({"type": "thread.started", "thread_id": "x"}))
-print(json.dumps({"type": "turn.completed", "usage": usage}))
+events = [{"type": "thread.started", "thread_id": "x"}]
+events.append({"type": "turn.completed", "usage": usage})
+print(setting("raw", model, "\\n".join(json.dumps(e) for e in events)))
 """
 
 
@@ -279,6 +281,7 @@ class Harness:
         self.stub_dir = tmp_path / "stub"
         self.stub_dir.mkdir()
         self.blind_calls: list[dict[str, object]] = []
+        self.leaks: dict[str, list[str]] = {"A": [], "B": []}
         self._write_stubs(tmp_path / "bin", monkeypatch)
         self._write_run()
         # Default: every reviewer returns a valid contract.
@@ -387,6 +390,12 @@ class Harness:
             text, encoding="utf-8"
         )
 
+    def set_raw(self, role: str, stdout: str) -> None:
+        """Make the role's stub CLI print ``stdout`` instead of its normal output."""
+        (self.stub_dir / f"raw-{self.roles[role].model}").write_text(
+            stdout, encoding="utf-8"
+        )
+
     def set_value(self, kind: str, role: str, value: float) -> None:
         (self.stub_dir / f"{kind}-{self.roles[role].model}").write_text(
             str(value), encoding="utf-8"
@@ -404,14 +413,21 @@ class Harness:
             "seed": seed,
             "A": "treatment",
             "B": "baseline",
-            "leaks": {"A": [], "B": []},
+            "leaks": self.leaks,
         }
         (out_dir / "sealed-mapping.json").write_text(
             json.dumps(mapping), encoding="utf-8"
         )
         return mapping
 
-    def run(self, *extra: str) -> int:
+    def run(self, *extra: str, rates: bool = True) -> int:
+        # The Codex per-Mtok prices are required outside a dry run; pass them
+        # unless a test checks what happens without them.
+        price_flags = (
+            ["--codex-usd-per-mtok-in", "2", "--codex-usd-per-mtok-out", "10"]
+            if rates
+            else []
+        )
         argv = [
             "--run-dir",
             str(self.run_dir),
@@ -421,6 +437,7 @@ class Harness:
             "50",
             "--tasks-dir",
             str(self.tasks_dir),
+            *price_flags,
             *extra,
         ]
         code: int = self.mod.main(argv, blind_pair_fn=self.fake_blind_pair)
@@ -508,6 +525,40 @@ def test_invalid_review_is_retried_once_then_recorded(harness: Harness) -> None:
     assert harness.review("judge")["status"] == "OK"
 
 
+def test_leaking_pair_is_recorded_as_leak_and_never_reviewed(
+    harness: Harness,
+) -> None:
+    harness.leaks = {"A": ["src/main.py:1: polyglot"], "B": []}
+    assert harness.run() == 1
+    assert harness.calls() == []
+    (record,) = harness.reviews()
+    assert record["status"] == "LEAK"
+    assert record["pair_id"] == PAIR_ID
+    assert record["attempts"] == 0
+    assert record["leaks"] == {"A": ["src/main.py:1: polyglot"], "B": []}
+    assert not (harness.run_dir / "spend.jsonl").exists()
+    # A rerun keeps the pair excluded without calling anyone.
+    assert harness.run() == 1
+    assert harness.calls() == []
+    assert len(harness.reviews()) == 1
+
+
+@pytest.mark.parametrize("name", ["CLAUDE.md", "SKILL.md"])
+def test_instruction_file_in_a_blinded_side_is_a_leak(
+    harness: Harness, name: str
+) -> None:
+    nested = harness.run_dir / "workspaces" / TASK_ID / PAIR_ID / "baseline" / "src"
+    (nested / name).write_text("# notes\n", encoding="utf-8")
+    assert harness.run() == 1
+    assert harness.calls() == []
+    (record,) = harness.reviews()
+    assert record["status"] == "LEAK"
+    leaks = record["leaks"]
+    assert isinstance(leaks, dict)
+    assert leaks["A"] == []
+    assert any(name in str(item) for item in leaks["B"])
+
+
 def test_cli_failure_is_retried_once_then_recorded_as_error(
     harness: Harness,
 ) -> None:
@@ -553,6 +604,20 @@ def test_auditors_run_in_parallel_then_judge(harness: Harness) -> None:
     judge_prompt = str(judge_call["prompt"])
     assert "marker-from-auditor-a" in judge_prompt
     assert "marker-from-auditor-b" in judge_prompt
+
+
+def test_judge_prompt_has_no_guess_line(harness: Harness) -> None:
+    harness.set_output("auditor_a", _auditor_text("marker-a"))
+    harness.set_output("auditor_b", _auditor_text("marker-b"))
+    assert harness.run() == 0
+    (judge_call,) = harness.calls_for("judge")
+    prompt = str(judge_call["prompt"])
+    assert "marker-a" in prompt
+    assert "marker-b" in prompt
+    assert re.search(r"GUESS", prompt) is None
+    # The stored auditor records keep the guess for the accuracy count.
+    assert harness.review("auditor_a")["guess"] == {"side": "A", "confidence": 70}
+    assert harness.review("auditor_b")["guess"] == {"side": "A", "confidence": 70}
 
 
 def test_judge_prompt_contains_measurements_and_grades_but_no_arm_names(
@@ -642,10 +707,7 @@ def test_claude_cost_and_codex_tokens_are_recorded(
     harness: Harness, tmp_path: Path
 ) -> None:
     harness.set_value("cost", "auditor_b", 0.25)
-    assert (
-        harness.run("--codex-usd-per-mtok-in", "2", "--codex-usd-per-mtok-out", "10")
-        == 0
-    )
+    assert harness.run() == 0
     auditor_b = harness.review("auditor_b")
     assert auditor_b["cost_usd"] == pytest.approx(0.25)
     assert auditor_b["tokens"] == {"input": 1200, "output": 340}
@@ -661,15 +723,77 @@ def test_claude_cost_and_codex_tokens_are_recorded(
     assert ledger["auditor_b"]["cost_usd"] == pytest.approx(0.25)
     assert ledger["judge"]["stage"] == "judge"
 
-    # Without the per-Mtok flags the Codex cost is unknown (null), tokens stay.
-    (harness.run_dir / "reviews.jsonl").unlink()
-    (harness.run_dir / "spend.jsonl").unlink()
+
+def test_claude_error_result_is_charged_its_cost(harness: Harness) -> None:
+    # Claude error results carry total_cost_usd and usage but no "result".
+    error_result = {
+        "type": "result",
+        "subtype": "error_max_turns",
+        "is_error": True,
+        "total_cost_usd": 1.5,
+        "usage": {"input_tokens": 9000, "output_tokens": 100},
+        "duration_ms": 50,
+    }
+    harness.set_raw("auditor_b", json.dumps(error_result))
+    assert harness.run() == 1
+    charges = [e for e in harness.spend() if e["role"] == "auditor_b"]
+    assert [e["cost_usd"] for e in charges] == [1.5, 1.5]
+    assert all(e["estimated"] is False for e in charges)
+    record = harness.review("auditor_b")
+    assert record["status"] == "INVALID"
+    assert record["cost_usd"] == pytest.approx(3.0)
+    assert record["tokens"] == {"input": 18000, "output": 200}
+
+
+def test_missing_codex_rate_flags_exit_2_unless_dry_run(harness: Harness) -> None:
+    assert harness.run(rates=False) == 2
+    assert harness.calls() == []
+    assert harness.reviews() == []
+    assert harness.run("--codex-usd-per-mtok-in", "2", rates=False) == 2
+    assert harness.run("--dry-run", rates=False) == 0
+    assert harness.calls() == []
+
+
+def test_timeout_is_charged_the_unknown_call_ceiling(harness: Harness) -> None:
+    harness.set_value("sleep", "auditor_a", 5)
+    assert harness.run("--timeout-seconds", "1", "--unknown-call-usd", "0.75") == 1
+    record = harness.review("auditor_a")
+    assert record["status"] == "ERROR"
+    assert record["attempts"] == 2
+    assert record["cost_usd"] is None
+    charges = [e for e in harness.spend() if e["role"] == "auditor_a"]
+    assert [e["cost_usd"] for e in charges] == [0.75, 0.75]
+    assert all(e["estimated"] is True for e in charges)
+
+
+def test_unrecognised_codex_usage_is_charged_default_ceiling(
+    harness: Harness,
+) -> None:
+    harness.set_raw("auditor_a", json.dumps({"type": "turn.completed"}))
     assert harness.run() == 0
-    auditor_a = harness.review("auditor_a")
-    assert auditor_a["cost_usd"] is None
-    assert auditor_a["tokens"] == {"input": 1000, "output": 300}
-    ledger = {str(entry["role"]): entry for entry in harness.spend()}
-    assert ledger["auditor_a"]["estimated"] is True
+    assert harness.review("auditor_a")["cost_usd"] is None
+    charges = [e for e in harness.spend() if e["role"] == "auditor_a"]
+    assert [e["cost_usd"] for e in charges] == [3.0]
+    assert charges[0]["estimated"] is True
+
+
+def test_estimated_ceiling_charges_count_toward_the_budget(harness: Harness) -> None:
+    (harness.run_dir / "spend.jsonl").write_text(
+        json.dumps(
+            {
+                "stage": "build",
+                "role": "worker",
+                "model_id": "builder-model",
+                "cost_usd": 47.5,
+                "estimated": False,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    harness.set_raw("auditor_a", "not json at all")
+    assert harness.run() == 3
+    assert harness.calls_for("judge") == []
 
 
 def test_codex_usage_counts_separate_reasoning_tokens() -> None:
