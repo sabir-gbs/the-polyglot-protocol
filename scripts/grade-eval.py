@@ -1,13 +1,15 @@
 """Independent, anti-tamper, deterministic eval grader for The Polyglot Protocol.
 
-Copies a candidate submission into an isolated temporary directory, verifies
-that no ``locked_files`` were tampered with (restoring authoritative scaffold
-versions of locked files before running gates), overlays grader-owned
+Copies only the graded submission files (``required_files`` and
+``source_globs``) into an isolated temporary directory on top of the scaffold,
+verifies that no ``locked_files`` were tampered with (restoring authoritative
+scaffold versions of locked files before running gates), overlays grader-owned
 ``hidden-tests/``, checks versioned required toolchains (reporting ``BLOCKED``
-rather than false-green ``PASS`` when a tool is missing), requires a per-run
-cryptographic ``HIDDEN_OK <nonce>`` token in ``G4_tests`` output, runs
-comment-stripped ``G5_safety`` static checks and ``G6_hygiene`` checks, and
-validates emitted JSONL records against the schema invariants.
+rather than false-green ``PASS`` when a tool is missing), runs gates with a
+credential-free environment, exposes a per-run ``HIDDEN_OK <nonce>`` token to
+``G4_tests`` only, runs string-aware comment-stripped ``G5_safety`` static
+checks and ``G6_hygiene`` integrity checks, and validates emitted JSONL records
+against the schema invariants.
 """
 
 from __future__ import annotations
@@ -24,12 +26,12 @@ import signal
 import subprocess
 import tempfile
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TypedDict
 
 ROOT = Path(__file__).resolve().parents[1]
 EVALS_DIR = ROOT / "evals" / "tasks"
-HARNESS_VERSION = "2.0.0"
+HARNESS_VERSION = "2.1.0"
 
 
 def load_expected_eval_tasks(root: Path = ROOT) -> frozenset[str]:
@@ -60,9 +62,6 @@ STUB_PATTERN = re.compile(
 )
 TASK_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 VERSION_RE = re.compile(r"(\d+)(?:\.(\d+))?")
-C_STYLE_COMMENT_RE = re.compile(r"/\*.*?\*/|//[^\n]*", re.DOTALL)
-HASH_COMMENT_RE = re.compile(r"#[^\n]*")
-SQL_COMMENT_RE = re.compile(r"/\*.*?\*/|--[^\n]*", re.DOTALL)
 
 
 class GateResult(TypedDict):
@@ -87,6 +86,7 @@ class EvalRecord(TypedDict):
     date: str
     task_id: str
     pair_id: str | None
+    isolation: str | None
     arm: str
     model_id: str
     provider: str
@@ -193,12 +193,56 @@ def current_git_sha(root: Path = ROOT) -> str:
     return sha
 
 
-def _build_env(root: Path, nonce: str) -> dict[str, str]:
-    """Build subprocess environment with repo ``.venv/bin`` and per-run nonce.
+HIDDEN_NONCE_ENV = "POLYGLOT_HIDDEN_NONCE"
+SECRET_ENV_NAME_RE = re.compile(
+    r"KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE", re.IGNORECASE
+)
+SECRET_ENV_PREFIXES: tuple[str, ...] = (
+    "ANTHROPIC_",
+    "OPENAI_",
+    "AWS_",
+    "AZURE_",
+    "GOOGLE_",
+    "GEMINI_",
+    "GH_",
+    "GITHUB_",
+    "HF_",
+)
+
+
+def is_secret_env_name(name: str) -> bool:
+    """Return True when an environment variable name looks like a credential.
+
+    Args:
+        name: Environment variable name.
+
+    Returns:
+        True for credential-like names that must never reach submission code.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(N), where N is the length of ``name``.
+
+    Space complexity:
+        O(1).
+    """
+    upper = name.upper()
+    return upper.startswith(SECRET_ENV_PREFIXES) or bool(
+        SECRET_ENV_NAME_RE.search(name)
+    )
+
+
+def _build_env(root: Path) -> dict[str, str]:
+    """Build a credential-free subprocess environment with repo ``.venv/bin``.
+
+    Untrusted submission code runs inside every gate, so credential-like
+    variables (API keys, tokens, passwords) are removed. The hidden-test nonce
+    is deliberately absent; ``_evaluate_command_gate`` adds it for ``G4`` only.
 
     Args:
         root: Repository root containing optional ``.venv/bin``.
-        nonce: Cryptographic nonce required in hidden-test output.
 
     Returns:
         Environment dictionary for gate subprocesses.
@@ -212,11 +256,14 @@ def _build_env(root: Path, nonce: str) -> dict[str, str]:
     Space complexity:
         O(E).
     """
-    env = dict(os.environ)
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if not is_secret_env_name(name) and name != HIDDEN_NONCE_ENV
+    }
     venv_bin = root / ".venv" / "bin"
     if venv_bin.is_dir():
         env["PATH"] = f"{venv_bin}{os.pathsep}{env.get('PATH', '')}"
-    env["POLYGLOT_HIDDEN_NONCE"] = nonce
     env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1"
     env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
     return env
@@ -398,15 +445,121 @@ def _run_shell_gate(
     )
 
 
+_DQ_STRING = r'"(?:\\.|[^"\\\n])*"'
+_SQ_STRING = r"'(?:\\.|[^'\\\n])*'"
+_CHAR_LITERAL = r"'(?:\\.[^'\n]{0,8}|[^'\\\n])'"
+_C_COMMENTS = r"//[^\n]*|/\*[\s\S]*?\*/"
+_LEXER_SPECS: dict[str, tuple[str, str]] = {
+    "c": (f"{_DQ_STRING}|{_CHAR_LITERAL}", _C_COMMENTS),
+    "java": (rf'"""[\s\S]*?"""|{_DQ_STRING}|{_CHAR_LITERAL}', _C_COMMENTS),
+    "cs": (
+        rf'"""[\s\S]*?"""|@"(?:[^"]|"")*"|{_DQ_STRING}|{_CHAR_LITERAL}',
+        _C_COMMENTS,
+    ),
+    "go": (rf"`[^`]*`|{_DQ_STRING}|{_CHAR_LITERAL}", _C_COMMENTS),
+    "js": (rf"`(?:\\[\s\S]|[^`\\])*`|{_DQ_STRING}|{_SQ_STRING}", _C_COMMENTS),
+    "rs": (
+        rf'r(?P<hashes>#*)"[\s\S]*?"(?P=hashes)|{_DQ_STRING}|{_CHAR_LITERAL}',
+        _C_COMMENTS,
+    ),
+    "css": (f"{_DQ_STRING}|{_SQ_STRING}", r"/\*[\s\S]*?\*/"),
+    "py": (
+        rf'"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|{_DQ_STRING}|{_SQ_STRING}',
+        r"#[^\n]*",
+    ),
+    "sql": (r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"", r"--[^\n]*|/\*[\s\S]*?\*/"),
+}
+_SUFFIX_LEXERS: dict[str, str] = {
+    ".c": "c",
+    ".h": "c",
+    ".cc": "c",
+    ".cpp": "c",
+    ".hpp": "c",
+    ".java": "java",
+    ".cs": "cs",
+    ".go": "go",
+    ".js": "js",
+    ".mjs": "js",
+    ".cjs": "js",
+    ".jsx": "js",
+    ".ts": "js",
+    ".tsx": "js",
+    ".rs": "rs",
+    ".css": "css",
+    ".py": "py",
+    ".sql": "sql",
+}
+_LEXERS: dict[str, re.Pattern[str]] = {
+    name: re.compile(f"(?P<string>{strings})|(?P<comment>{comments})")
+    for name, (strings, comments) in _LEXER_SPECS.items()
+}
+RUST_TEST_MODULE_RE = re.compile(r"#\[cfg\(test\)\]\s*(?:pub\s+)?mod\s+\w+\s*\{")
+
+
+def _blank(segment: str) -> str:
+    """Replace every non-newline character with a space (length-preserving)."""
+    return re.sub(r"[^\n]", " ", segment)
+
+
+def _lex_source(lexer: re.Pattern[str], text: str) -> tuple[str, str]:
+    """Return ``(comment_stripped, strings_masked)`` views of equal length.
+
+    Comments are blanked in both views; string literal contents are kept in
+    the first view (so banned calls inside code still match) and blanked in the
+    second view (so braces or markers inside strings cannot confuse scanning).
+    """
+    stripped: list[str] = []
+    masked: list[str] = []
+    pos = 0
+    for match in lexer.finditer(text):
+        stripped.append(text[pos : match.start()])
+        masked.append(text[pos : match.start()])
+        token = match.group(0)
+        if match.group("string") is not None:
+            stripped.append(token)
+            masked.append(_blank(token))
+        else:
+            stripped.append(_blank(token))
+            masked.append(_blank(token))
+        pos = match.end()
+    stripped.append(text[pos:])
+    masked.append(text[pos:])
+    return "".join(stripped), "".join(masked)
+
+
+def _blank_rust_test_modules(stripped: str, masked: str) -> str:
+    """Blank ``#[cfg(test)] mod name { ... }`` blocks found by brace matching."""
+    out = stripped
+    for match in RUST_TEST_MODULE_RE.finditer(masked):
+        depth = 0
+        end = len(masked)
+        for idx in range(match.end() - 1, len(masked)):
+            char = masked[idx]
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    end = idx + 1
+                    break
+        out = out[: match.start()] + _blank(out[match.start() : end]) + out[end:]
+    return out
+
+
 def strip_comments_for_safety(path: Path, text: str) -> str:
-    """Strip comments (and Rust ``#[cfg(test)]`` tail) before G5 regex scanning.
+    """Blank comments and Rust test modules before G5 regex scanning.
+
+    A string-aware lexer keeps string literals intact, so comment markers inside
+    strings (``"#"``, ``"http://"``, ``"/*"``) cannot hide live code. Rust
+    ``#[cfg(test)] mod`` blocks are removed by brace matching rather than by
+    truncating the file at the first ``#[cfg(test)]`` text.
 
     Args:
-        path: Source file path (extension selects comment syntax).
+        path: Source file path (extension selects comment and string syntax).
         text: Raw UTF-8 source text.
 
     Returns:
-        Comment-stripped source code for accurate static safety scanning.
+        Source with comments (and Rust test modules) replaced by spaces.
 
     Raises:
         None.
@@ -415,31 +568,15 @@ def strip_comments_for_safety(path: Path, text: str) -> str:
         O(M), where M is the character length of ``text``.
 
     Space complexity:
-        O(M) for the stripped string.
+        O(M) for the stripped and masked views.
     """
-    suffix = path.suffix.lower()
-    if suffix == ".rs" and "#[cfg(test)]" in text:
-        text = text.split("#[cfg(test)]", 1)[0]
-    if suffix in {
-        ".c",
-        ".h",
-        ".cpp",
-        ".hpp",
-        ".ts",
-        ".tsx",
-        ".js",
-        ".go",
-        ".java",
-        ".cs",
-        ".rs",
-        ".css",
-    }:
-        return C_STYLE_COMMENT_RE.sub("", text)
-    if suffix == ".py":
-        return HASH_COMMENT_RE.sub("", text)
-    if suffix == ".sql":
-        return SQL_COMMENT_RE.sub("", text)
-    return text
+    lexer_name = _SUFFIX_LEXERS.get(path.suffix.lower())
+    if lexer_name is None:
+        return text
+    stripped, masked = _lex_source(_LEXERS[lexer_name], text)
+    if lexer_name == "rs":
+        return _blank_rust_test_modules(stripped, masked)
+    return stripped
 
 
 COMMENT_DIRECTIVE_MARKERS: tuple[str, ...] = (
@@ -497,12 +634,7 @@ def evaluate_safety_gate(
         for p in sorted(workdir.glob(pattern)):
             if not p.is_file():
                 continue
-            rel_str = p.relative_to(workdir).as_posix()
-            if (
-                rel_str in excluded_rel_paths
-                or ".test." in p.name
-                or "_test." in p.name
-            ):
+            if p.relative_to(workdir).as_posix() in excluded_rel_paths:
                 continue
             files.append(p)
 
@@ -588,11 +720,111 @@ def detect_locked_file_tampering(
     return violations
 
 
+HIDDEN_TOKEN_RE = re.compile(rf"{HIDDEN_NONCE_ENV}|HIDDEN_OK")
+C_LOAD_HOOK_RE = re.compile(
+    r"__attribute__\s*\(\(\s*(?:constructor|destructor)\b"
+    r"|\[\[\s*gnu::(?:constructor|destructor)\b"
+)
+C_FAMILY_SUFFIXES: frozenset[str] = frozenset({".c", ".h", ".cc", ".cpp", ".hpp"})
+
+
+def scan_submission_integrity(submission_dir: Path, rel_paths: list[str]) -> list[str]:
+    """Flag submission code that targets the grader instead of the task.
+
+    Submission files run inside the same process as the hidden tests, so they
+    must never mention the hidden-test completion token, and C/C++ files must
+    not install load-time hooks that can print it and exit before tests run.
+
+    Args:
+        submission_dir: Candidate submission directory.
+        rel_paths: Relative POSIX paths of graded submission files.
+
+    Returns:
+        List of integrity violation messages; empty when clean.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(F * M), where F is file count and M is average file length.
+
+    Space complexity:
+        O(M + V).
+    """
+    issues: list[str] = []
+    for rel in rel_paths:
+        path = submission_dir / rel
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if HIDDEN_TOKEN_RE.search(text):
+            issues.append(f"{rel} references the grader-owned hidden-test token")
+        if path.suffix.lower() in C_FAMILY_SUFFIXES and C_LOAD_HOOK_RE.search(text):
+            issues.append(f"{rel} declares a load-time hook (constructor/destructor)")
+    return issues
+
+
+def collect_submission_files(
+    submission_dir: Path, required_files: list[str], source_globs: list[str]
+) -> tuple[list[str], int]:
+    """Select the submission files that are graded; everything else is ignored.
+
+    Only ``required_files`` and files matching ``source_globs`` come from the
+    submission. Test-runner hooks (``conftest.py``, ``pytest.ini``), build
+    scripts, and agent scratch files are dropped so they cannot alter how the
+    grader-owned hidden tests run.
+
+    Args:
+        submission_dir: Candidate submission directory.
+        required_files: Exact relative paths the task requires.
+        source_globs: Relative glob patterns for production sources.
+
+    Returns:
+        Tuple of ``(sorted graded relative paths, ignored file count)``.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(F * G), where F is submission files and G is pattern count.
+
+    Space complexity:
+        O(F).
+    """
+    required = set(required_files)
+    graded: list[str] = []
+    ignored = 0
+    for dirpath, dirnames, filenames in os.walk(submission_dir):
+        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_TREE_DIRS)
+        base = Path(dirpath)
+        for fname in sorted(filenames):
+            item = base / fname
+            if item.is_symlink() or not item.is_file():
+                continue
+            rel = item.relative_to(submission_dir).as_posix()
+            rel_path = PurePosixPath(rel)
+            if rel in required or any(rel_path.full_match(g) for g in source_globs):
+                graded.append(rel)
+            else:
+                ignored += 1
+    return sorted(graded), ignored
+
+
+def _copy_submission_files(
+    submission_dir: Path, stage: Path, rel_paths: list[str]
+) -> None:
+    """Copy the selected submission files into the staging workspace."""
+    for rel in rel_paths:
+        target = stage / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(submission_dir / rel, target)
+
+
 def evaluate_hygiene_gate(
     workdir: Path,
     required_files: list[str],
     source_globs: list[str],
     tamper_issues: list[str],
+    *,
+    ignored_files: int = 0,
 ) -> GateResult:
     """Run mechanical ``G6_hygiene`` checks for locked files, required files, and stubs.
 
@@ -600,7 +832,9 @@ def evaluate_hygiene_gate(
         workdir: Staged submission workspace.
         required_files: Paths that must exist in the submission.
         source_globs: Globs scanned for unfinished stub markers.
-        tamper_issues: Locked-file tampering violations found prior to restore.
+        tamper_issues: Locked-file tampering and integrity violations found
+            before staging.
+        ignored_files: Count of submission files outside the graded scope.
 
     Returns:
         ``GateResult`` with ``PASS`` or ``FAIL`` and concrete evidence.
@@ -627,12 +861,13 @@ def evaluate_hygiene_gate(
             if STUB_PATTERN.search(text):
                 issues.append(f"unfinished stub marker in {path.relative_to(workdir)}")
 
+    scope_note = f"ignored {ignored_files} non-submission file(s)"
     if issues:
         return GateResult(
             status="FAIL",
             command="hygiene-and-scope-check",
             exit_code=1,
-            evidence="; ".join(issues[:6]),
+            evidence="; ".join([*issues[:6], scope_note]),
         )
     return GateResult(
         status="PASS",
@@ -640,7 +875,7 @@ def evaluate_hygiene_gate(
         exit_code=0,
         evidence=(
             f"verified {len(required_files)} required file(s); "
-            "0 locked-file edits; 0 stub markers"
+            f"0 locked-file edits; 0 stub markers; {scope_note}"
         ),
     )
 
@@ -729,11 +964,15 @@ def _evaluate_command_gate(
         )
     raw_timeout = spec.get("timeout_seconds", 120)
     timeout = raw_timeout if isinstance(raw_timeout, int) else 120
-    token = f"HIDDEN_OK {nonce}" if gate_name == "G4_tests" else None
+    token: str | None = None
+    gate_env = env
+    if gate_name == "G4_tests":
+        token = f"HIDDEN_OK {nonce}"
+        gate_env = {**env, HIDDEN_NONCE_ENV: nonce}
     return _run_shell_gate(
         command,
         workdir,
-        env,
+        gate_env,
         timeout_seconds=timeout,
         required_token=token,
     )
@@ -777,7 +1016,10 @@ REQUIRED_RECORD_KEYS: frozenset[str] = frozenset(
         "gates",
     }
 )
-ALLOWED_RECORD_KEYS: frozenset[str] = REQUIRED_RECORD_KEYS | {"pair_id"}
+ALLOWED_RECORD_KEYS: frozenset[str] = REQUIRED_RECORD_KEYS | {"pair_id", "isolation"}
+VALID_ISOLATION: frozenset[str | None] = frozenset(
+    {None, "home", "cli-native", "docker"}
+)
 REQUIRED_GATE_KEYS: frozenset[str] = frozenset(
     {"status", "command", "exit_code", "evidence"}
 )
@@ -826,6 +1068,8 @@ def _validate_record_hashes_and_enums(record: dict[str, object]) -> list[str]:
         errors.append(f"invalid cohort: {record.get('cohort')!r}")
     if record.get("overall_status") not in VALID_OVERALL:
         errors.append(f"invalid overall_status: {record.get('overall_status')!r}")
+    if record.get("isolation") not in VALID_ISOLATION:
+        errors.append(f"invalid isolation: {record.get('isolation')!r}")
     return errors
 
 
@@ -939,6 +1183,7 @@ def grade_submission(
     initial_attempt_passed: int | None = None,
     repair_iterations: int = 0,
     pair_id: str | None = None,
+    isolation: str | None = None,
     root: Path = ROOT,
 ) -> EvalRecord:
     """Grade ``submission_dir`` against ``task_dir`` in an isolated staging copy.
@@ -959,6 +1204,9 @@ def grade_submission(
             of ``loaded_files`` list).
         initial_attempt_passed: Gate count passed on attempt 0 (defaults to final).
         repair_iterations: Number of repair iterations taken (0-3).
+        pair_id: Optional ``<task>:seed-<n>`` key pairing arms of one trial.
+        isolation: Agent isolation mode (``home``, ``cli-native``, ``docker``)
+            or None when grading outside a trial.
         root: Repository root containing ``.venv`` and Git metadata.
 
     Returns:
@@ -983,7 +1231,7 @@ def grade_submission(
 
     manifest: dict[str, object] = json.loads(task_json.read_text(encoding="utf-8"))
     nonce = secrets.token_hex(8)
-    env = _build_env(root, nonce)
+    env = _build_env(root)
     scaffold_dir = task_dir / "scaffold"
     hidden_dir = task_dir / "hidden-tests"
 
@@ -994,12 +1242,20 @@ def grade_submission(
         scaffold_dir, submission_dir, locked_files, require_present=is_full_workspace
     )
     hidden_rel_paths = _list_relative_files(hidden_dir)
+    raw_globs = manifest.get("source_globs", [])
+    source_globs = [str(g) for g in raw_globs] if isinstance(raw_globs, list) else []
+    raw_req = manifest.get("required_files", [])
+    required_files = [str(f) for f in raw_req] if isinstance(raw_req, list) else []
+    graded_files, ignored_files = collect_submission_files(
+        submission_dir, required_files, source_globs
+    )
+    tamper_issues.extend(scan_submission_integrity(submission_dir, graded_files))
 
     with tempfile.TemporaryDirectory(prefix="polyglot-grade-") as tmp:
         stage = Path(tmp) / "workspace"
         stage.mkdir()
         _overlay_directory(scaffold_dir, stage)
-        _overlay_directory(submission_dir, stage)
+        _copy_submission_files(submission_dir, stage, graded_files)
         _restore_locked_files(scaffold_dir, stage, locked_files)
         _overlay_directory(hidden_dir, stage)
         _maybe_link_preinstalled_deps(str(manifest["id"]), stage, scaffold_dir)
@@ -1015,10 +1271,6 @@ def grade_submission(
                 gate_name, spec, stage, env, nonce
             )
 
-        raw_globs = manifest.get("source_globs", [])
-        source_globs = (
-            [str(g) for g in raw_globs] if isinstance(raw_globs, list) else []
-        )
         raw_banned = manifest.get("banned_patterns", [])
         banned = (
             [
@@ -1029,14 +1281,15 @@ def grade_submission(
             if isinstance(raw_banned, list)
             else []
         )
-        raw_req = manifest.get("required_files", [])
-        required_files = [str(f) for f in raw_req] if isinstance(raw_req, list) else []
-
         results["G5_safety"] = evaluate_safety_gate(
             stage, source_globs, banned, excluded_rel_paths=hidden_rel_paths
         )
         results["G6_hygiene"] = evaluate_hygiene_gate(
-            stage, required_files, source_globs, tamper_issues
+            stage,
+            required_files,
+            source_globs,
+            tamper_issues,
+            ignored_files=ignored_files,
         )
 
     overall, passed, applicable = _compute_overall_status(results)
@@ -1058,6 +1311,7 @@ def grade_submission(
         date=datetime.now(UTC).isoformat(),
         task_id=str(manifest["id"]),
         pair_id=pair_id,
+        isolation=isolation,
         arm=arm,
         model_id=model_id,
         provider=provider,

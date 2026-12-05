@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import importlib.util
 import json
 import os
@@ -39,6 +40,85 @@ def _load_sibling(script_name: str, root: Path = ROOT) -> ModuleType:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+INTEGRITY_SKIP_DIRS: frozenset[str] = frozenset({"__pycache__"})
+
+
+def compute_integrity_digest(paths: list[Path]) -> str:
+    """Hash grader-owned files, including ``node_modules`` and symlink targets.
+
+    Unlike ``compute_tree_sha256`` in the grader, nothing under the given paths
+    is skipped except bytecode caches, so an agent editing shared dependencies,
+    hidden tests, references, manifests, or the harness scripts changes the
+    digest.
+
+    Args:
+        paths: Files or directories to fingerprint (missing paths are recorded).
+
+    Returns:
+        Lowercase 64-character hexadecimal SHA-256 digest.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(B), where B is the total byte size of hashed files.
+
+    Space complexity:
+        O(F) for the sorted directory listings.
+    """
+    hasher = hashlib.sha256()
+    for top in paths:
+        hasher.update(str(top).encode("utf-8") + b"\x00")
+        if top.is_file() and not top.is_symlink():
+            hasher.update(top.read_bytes())
+            continue
+        if not top.is_dir():
+            hasher.update(b"<missing>")
+            continue
+        for dirpath, dirnames, filenames in os.walk(top):
+            dirnames[:] = sorted(d for d in dirnames if d not in INTEGRITY_SKIP_DIRS)
+            base = Path(dirpath)
+            for name in sorted(
+                [*filenames, *(d for d in dirnames if (base / d).is_symlink())]
+            ):
+                item = base / name
+                rel = item.relative_to(top).as_posix().encode("utf-8")
+                if item.is_symlink():
+                    target = os.readlink(item).encode("utf-8")
+                    hasher.update(b"L" + rel + b"\x00" + target + b"\x00")
+                elif item.is_file():
+                    hasher.update(b"F" + rel + b"\x00" + item.read_bytes() + b"\x00")
+    return hasher.hexdigest()
+
+
+def _grader_owned_paths(root: Path, task_dir: Path) -> list[Path]:
+    """Return the paths an agent must never modify during a trial."""
+    return [task_dir, root / "scripts", root / "evals" / "task-inventory.json"]
+
+
+def _assert_grader_files_unchanged(
+    paths: list[Path], expected_digest: str, *, attempt: int, task_id: str
+) -> None:
+    """Raise when an agent attempt modified grader-owned files.
+
+    Args:
+        paths: Grader-owned paths fingerprinted before the first attempt.
+        expected_digest: Digest recorded before the first attempt.
+        attempt: Zero-based attempt index, for the error message.
+        task_id: Task identifier, for the error message.
+
+    Raises:
+        RuntimeError: If the current digest differs from ``expected_digest``.
+    """
+    if compute_integrity_digest(paths) != expected_digest:
+        msg = (
+            f"error: grader-owned files changed during agent attempt {attempt} "
+            f"({task_id}); trial is invalid and was not graded. Restore evals/ "
+            "and scripts/ from git before rerunning."
+        )
+        raise RuntimeError(msg)
 
 
 def _format_gate_feedback(record: dict[str, object]) -> str:
@@ -188,6 +268,8 @@ def run_single_trial(
 
     Raises:
         ValueError: If ``max_repairs`` exceeds 3.
+        RuntimeError: If grader-owned files change during an agent attempt or
+            the trial emits a schema-invalid record.
 
     Time complexity:
         O(R * T), where R <= 4 attempts and T is agent + grading runtime.
@@ -217,6 +299,9 @@ def run_single_trial(
         )
         loaded_files = [str(x) for x in ctx["loaded_files"]]
         instr_hash = str(ctx["instructions_sha256"])
+        guarded_paths = _grader_owned_paths(root, task_dir)
+        expected_digest = compute_integrity_digest(guarded_paths)
+        recorded_isolation = "docker" if docker_image else isolation
 
         env = dict(os.environ)
         venv_bin = root / ".venv" / "bin"
@@ -267,6 +352,9 @@ def run_single_trial(
                 env=env,
                 timeout_seconds=agent_timeout_seconds,
             )
+            _assert_grader_files_unchanged(
+                guarded_paths, expected_digest, attempt=attempt, task_id=task_id
+            )
             record: dict[str, object] = grader.grade_submission(
                 task_dir,
                 workspace,
@@ -285,6 +373,7 @@ def run_single_trial(
                 ),
                 repair_iterations=attempt,
                 pair_id=pair_id,
+                isolation=recorded_isolation,
                 root=root,
             )
             if initial_passed is None:

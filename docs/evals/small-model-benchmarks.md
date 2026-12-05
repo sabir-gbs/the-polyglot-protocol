@@ -113,8 +113,36 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
 | **G2 Format & Lint** | Formatter/linter exits `0` with zero unapproved suppressions |
 | **G3 Types & Sanitizers** | Strict type check, compiler sanitizers (ASan/UBSan, `-race`), or DB plan check exits `0` |
 | **G4 Tests & Edge Cases** | Grader-owned `hidden-tests/` (verifying `HIDDEN_OK <nonce>`) and task-configured unit/doctest checks pass |
-| **G5 Security & Safety** | Comment-stripped static scan of submitted production files finds 0 banned unsafe patterns (`float(`, `shell=True`, `.unwrap()`, `SELECT *`, `strcpy`, etc.) |
-| **G6 Hygiene & Scope** | All `required_files` present; zero tampering with `locked_files`; zero `TODO`/`FIXME`/`NotImplementedError`/`todo!()`/`unimplemented!()` stubs |
+| **G5 Security & Safety** | String-aware, comment-stripped static scan of every submitted file matching `source_globs` (test-named files included; Rust `#[cfg(test)] mod` blocks excluded) finds 0 banned unsafe patterns (`float(`, `shell=True`, `.unwrap()`, `SELECT *`, `strcpy`, etc.) |
+| **G6 Hygiene & Scope** | All `required_files` present; zero tampering with `locked_files`; zero `TODO`/`FIXME`/`NotImplementedError`/`todo!()`/`unimplemented!()` stubs; no submitted file references the hidden-test token, and no C/C++ file declares a load-time `constructor`/`destructor` hook |
+
+### Grader Integrity Rules (harness `2.1.0`)
+
+- **Graded submission scope**: only `required_files` and files matching
+  `source_globs` are copied from a submission. Everything else (for example
+  `conftest.py`, `pytest.ini`, build scripts, `GATES.md`, agent scratch files)
+  is ignored, and `G6` evidence reports how many files were ignored.
+- **Nonce exposure**: `POLYGLOT_HIDDEN_NONCE` is set for the `G4` command only,
+  never for `G1`–`G3`.
+- **Credential scrubbing**: gate subprocesses receive the host environment
+  minus credential-like variables (names containing `KEY`, `TOKEN`, `SECRET`,
+  `PASSWORD`, `CREDENTIAL`, `AUTH`, `COOKIE`, or prefixed `ANTHROPIC_`,
+  `OPENAI_`, `AWS_`, `AZURE_`, `GOOGLE_`, `GEMINI_`, `GH_`, `GITHUB_`, `HF_`).
+- **Trial tamper check**: `scripts/run-trial.py` fingerprints the task
+  directory (including `node_modules` and symlink targets), `scripts/`, and
+  `evals/task-inventory.json` before the agent runs and after every attempt;
+  any change aborts the trial without writing a record.
+- **Isolation provenance**: trial records carry `isolation` (`home`,
+  `cli-native`, or `docker`). Records from harness `2.0.0` lack this field and
+  cannot show they were sandboxed.
+- **Residual risk**: submission code still runs in the same process as the
+  hidden tests, so a deliberately obfuscated submission can still read the
+  nonce at runtime; host-mode trials can also modify files outside the guarded
+  paths (for example toolchains). The `--docker-image` sandbox is the intended
+  mitigation but still has known gaps (timeouts stop only the `docker run`
+  client, files are created as root, no memory or PID limits, no credential
+  pass-through), so treat host-mode results as evidence against
+  non-adversarial agents only.
 
 ## Task-By-Gate Coverage Matrix (15 Concrete Tasks: 12 Core + 3 Held-Out Unseen-Domain)
 

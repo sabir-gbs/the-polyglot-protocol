@@ -41,6 +41,10 @@
     "date": { "type": "string", "format": "date-time" },
     "task_id": { "type": "string", "minLength": 1 },
     "pair_id": { "type": ["string", "null"] },
+    "isolation": {
+      "type": ["string", "null"],
+      "enum": ["home", "cli-native", "docker", null]
+    },
     "arm": {
       "type": "string",
       "enum": ["baseline", "baseline-retry", "treatment", "reference", "faulty"]
