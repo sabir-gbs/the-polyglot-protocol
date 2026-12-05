@@ -9,10 +9,15 @@ submission fails each test instead of hiding the edge-case total. Tests marked
 from __future__ import annotations
 
 import json
+import math
 import random
+import resource
 import subprocess
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass
+from decimal import MAX_EMAX, MAX_PREC, MIN_EMIN, Context, Decimal
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -788,3 +793,282 @@ def test_edge_exit_code_1_when_everything_filtered_out(tmp_path: Path) -> None:
     assert ok.rows() == [{"group": "api", "count": 1}, {"group": "db", "count": 1}]
     assert ok.stderr_lines() == [ok.stderr_lines()[0], "malformed lines: 1"]
     assert ok.stderr_lines()[0].startswith("line 3: ")
+
+
+@edge_case
+def test_edge_standard_input_is_read_as_raw_bytes(tmp_path: Path) -> None:
+    # The same line rules hold for "-" as for a file: split on b"\n" only,
+    # drop one trailing b"\r", decode each line as UTF-8 on its own.
+    lines = [
+        b'{"ts": "2026-01-01T00:00:00Z", "svc": "a", "ms": 1}\r',  # 1 ok (CRLF)
+        b'{"ts": "2026-01-01T00:00:00Z",\r "svc": "a", "ms": 2}',  # 2 ok: CR is space
+        # 3 malformed: a lone CR does not end a line, so this is two values.
+        b'{"ts": "2026-01-01T00:00:00Z", "svc": "a", "ms": 3}\r'
+        b'{"ts": "2026-01-01T00:00:00Z", "svc": "a", "ms": 4}',
+        b'{"ts": "2026-01-01T00:00:00Z", "svc": "caf\xc3\xa9", "ms": 5}',  # 4 ok
+        b'{"ts": "2026-01-01T00:00:00Z", "svc": "caf\xe9", "ms": 6}',  # 5 bad UTF-8
+        b"\r",  # 6 blank once its CR is removed
+        '{"ts": "2026-01-01T00:00:00Z", "svc": "a b\u0085", "ms": 7}'.encode(),  # 7
+        b'{"ts": "2026-01-01T00:00:00Z", "svc": "a", "ms": 8}\r\r',  # 8 ok: CR is space
+        b"\x0c",  # 9 form feed: not blank, not JSON
+        b"\xc2\xa0",  # 10 no-break space: not blank, not JSON
+        b" \t ",  # 11 blank
+        b'{"ts": "2026-01-01T00:00:00Z", "svc": "a", "ms": 9}\r',  # 12 ok, no final LF
+    ]
+    res = run_cli(
+        tmp_path,
+        None,
+        "-",
+        "--group-by",
+        "svc",
+        "--metric",
+        "ms",
+        "--percentiles",
+        "50",
+        stdin=b"\n".join(lines),
+    )
+    assert res.code == 0, res.stderr
+    assert res.rows() == [
+        {"group": "a", "count": 4, "min": "1", "max": "9", "sum": "20", "p50": "2"},
+        {
+            "group": "a b\u0085",
+            "count": 1,
+            "min": "7",
+            "max": "7",
+            "sum": "7",
+            "p50": "7",
+        },
+        {"group": "café", "count": 1, "min": "5", "max": "5", "sum": "5", "p50": "5"},
+    ]
+    err = res.stderr_lines()
+    assert [line.split(":", 1)[0] for line in err[:-1]] == [
+        f"line {n}" for n in (3, 5, 9, 10)
+    ]
+    assert err[-1] == "malformed lines: 4"
+
+
+# --------------------------------------------------------------------------
+# Large input under the prompt's memory limit (128 MiB of address space)
+# --------------------------------------------------------------------------
+
+MIB = 1 << 20
+MEMORY_LIMIT = 128 * MIB
+BIG_LOG_BYTES = 200 * MIB
+BIG_PERCENTILES = ("0", "50", "99.9", "100")
+BIG_SINCE_S = 1800  # 2026-01-01T00:30:00Z
+BIG_UNTIL_S = 46800  # 2026-01-01T13:00:00Z
+BIG_ARGS = (
+    "--group-by",
+    "svc",
+    "--metric",
+    "ms",
+    "--percentiles",
+    ",".join(BIG_PERCENTILES),
+    "--since",
+    "2026-01-01T00:30:00Z",
+    "--until",
+    "2026-01-01T08:00:00-05:00",
+)
+BIG_OFFSETS_MIN = (0, 0, -300, 330)
+EXACT = Context(prec=MAX_PREC, Emax=MAX_EMAX, Emin=MIN_EMIN)
+FEED_STDIN = (
+    "import shutil, sys\n"
+    "with open(sys.argv[1], 'rb') as src:\n"
+    "    shutil.copyfileobj(src, sys.stdout.buffer, 1 << 20)\n"
+)
+
+
+@dataclass
+class BigLog:
+    path: Path
+    rows: list[dict[str, Any]]
+    malformed: list[int]
+
+
+def _big_ts(i: int) -> str:
+    offset = BIG_OFFSETS_MIN[i % len(BIG_OFFSETS_MIN)]
+    hh, mm, ss = i // 3600, i // 60 % 60, i % 60
+    local = hh * 60 + mm + offset
+    day, minute = divmod(local, 24 * 60)
+    frac = f".{i % 1000:03d}" if i % 7 == 0 else ""
+    if offset == 0:
+        zone = "Z" if i % 4 == 0 else "+00:00"
+    else:
+        sign = "+" if offset > 0 else "-"
+        zone = f"{sign}{abs(offset) // 60:02d}:{abs(offset) % 60:02d}"
+    date = "2026-01-01" if day == 0 else "2025-12-31"
+    return f"{date}T{minute // 60:02d}:{minute % 60:02d}:{ss:02d}{frac}{zone}"
+
+
+def _money(n: int) -> str:
+    sign = "-" if n < 0 else ""
+    return f"{sign}{abs(n) // 100}.{abs(n) % 100:02d}"
+
+
+def _big_prefix(i: int, svc: str, ms: str) -> bytes:
+    return (
+        f'{{"ts": "{_big_ts(i)}", "svc": {json.dumps(svc, ensure_ascii=False)}, '
+        f'"ms": {ms}, "pad": "'
+    ).encode()
+
+
+def _write_big_log(path: Path) -> BigLog:
+    """Write ~200 MiB of mostly long lines, tracking the expected result.
+
+    Every MiB boundary of the file lands on something a careless reader might
+    split wrongly: a CR just before its LF, an LF, or a multi-byte UTF-8
+    character cut in two. Some lines are 1 MiB long.
+    """
+    rng = random.Random(1414)  # noqa: S311 - deterministic data, not crypto
+    groups: dict[str, list[Decimal]] = {}
+    malformed: list[int] = []
+    out: list[bytes] = []
+    offset = 0
+    number = 0
+    i = 0
+    feature = 0
+    with path.open("wb") as handle:
+        while offset < BIG_LOG_BYTES:
+            i += 1
+            roll = rng.random()
+            svc = "api" if roll < 0.5 else ("db" if roll < 0.8 else "検索")
+            ms = _money(rng.randint(-5000, 2_000_000))
+            bad = i % 997 == 0 or i % 1999 == 5
+            ms_field = f'"{ms}"' if i % 997 == 0 else ms
+            prefix = _big_prefix(i, svc, ms_field)
+            to_boundary = MIB - offset % MIB
+            if 512 <= to_boundary <= 16384 and not bad:
+                kind = feature % 4
+                feature += 1
+                head = to_boundary - len(prefix)
+                if kind == 0:  # CR is the last byte before the boundary
+                    line = prefix + b"x" * (head - 3) + b'"}\r\n'
+                elif kind == 1:  # LF is the last byte before the boundary
+                    line = prefix + b"x" * (head - 3) + b'"}\n'
+                elif kind == 2:  # "é" straddles the boundary
+                    line = prefix + b"x" * (head - 1) + "é".encode() + b'x"}\n'
+                else:  # U+2028 straddles the boundary
+                    line = prefix + b"x" * (head - 2) + " ".encode() + b'"}\r\n'
+            else:
+                size = MIB - 4096 if i % 4001 == 2 else rng.randint(2000, 6000)
+                pad = b"x" * size
+                if i % 1999 == 5:
+                    pad = pad[:100] + b"\xff" + pad[100:]
+                end = b'"}\r\n' if i % 3 == 0 else b'"}\n'
+                line = prefix + pad + end
+            assert len(line) <= MIB
+            number += 1
+            if bad:
+                malformed.append(number)
+            elif BIG_SINCE_S <= i < BIG_UNTIL_S:
+                groups.setdefault(svc, []).append(Decimal(ms))
+            out.append(line)
+            offset += len(line)
+            if i % 1499 == 0:
+                blank = b" \t\r\n" if i % 2 else b"\n"
+                number += 1
+                out.append(blank)
+                offset += len(blank)
+            if len(out) >= 512:
+                handle.write(b"".join(out))
+                out.clear()
+        # The last line has no final newline.
+        tail = _big_prefix(i + 1, "db", "1.00") + b'x"}'
+        out.append(tail)
+        number += 1
+        if BIG_SINCE_S <= i + 1 < BIG_UNTIL_S:
+            groups.setdefault("db", []).append(Decimal("1.00"))
+        handle.write(b"".join(out))
+    return BigLog(path, _expected_rows(groups), malformed)
+
+
+def _expected_rows(groups: dict[str, list[Decimal]]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for key, values in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        ordered = sorted(values)
+        total = Decimal(0)
+        for value in ordered:
+            total = EXACT.add(total, value)
+        row: dict[str, Any] = {
+            "group": key,
+            "count": len(ordered),
+            "min": format(ordered[0], "f"),
+            "max": format(ordered[-1], "f"),
+            "sum": format(total, "f"),
+        }
+        for label in BIG_PERCENTILES:
+            rank = max(1, math.ceil(Fraction(label) * len(ordered) / 100))
+            row[f"p{label}"] = format(ordered[rank - 1], "f")
+        rows.append(row)
+    return rows
+
+
+@pytest.fixture(scope="module")
+def big_log(tmp_path_factory: pytest.TempPathFactory) -> Iterator[BigLog]:
+    path = tmp_path_factory.mktemp("big") / "big.jsonl"
+    log = _write_big_log(path)
+    assert path.stat().st_size > BIG_LOG_BYTES
+    yield log
+    path.unlink()
+
+
+def _limit_memory() -> None:
+    resource.setrlimit(resource.RLIMIT_AS, (MEMORY_LIMIT, MEMORY_LIMIT))
+
+
+def run_limited(args: list[str], stdin: Any = subprocess.DEVNULL) -> Result:
+    proc = subprocess.Popen(  # noqa: S603
+        [sys.executable, str(CLI.resolve()), *args],
+        stdin=stdin,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        preexec_fn=_limit_memory,
+    )
+    if stdin is not subprocess.DEVNULL:
+        stdin.close()  # the child owns the read end now
+    try:
+        out, err = proc.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise
+    return Result(
+        code=proc.returncode,
+        stdout_bytes=out,
+        stdout=out.decode("utf-8"),
+        stderr=err.decode("utf-8", errors="replace"),
+    )
+
+
+def _check_big_result(res: Result, log: BigLog) -> None:
+    assert res.code == 0, res.stderr[-2000:]
+    assert res.rows() == log.rows
+    err = res.stderr_lines()
+    assert [line.split(":", 1)[0] for line in err[:-1]] == [
+        f"line {n}" for n in log.malformed
+    ]
+    assert err[-1] == f"malformed lines: {len(log.malformed)}"
+
+
+@edge_case
+def test_edge_large_file_within_memory_limit(big_log: BigLog) -> None:
+    res = run_limited([str(big_log.path), *BIG_ARGS])
+    _check_big_result(res, big_log)
+
+
+@edge_case
+def test_edge_large_standard_input_within_memory_limit(big_log: BigLog) -> None:
+    feeder = subprocess.Popen(  # noqa: S603
+        [sys.executable, "-c", FEED_STDIN, str(big_log.path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        res = run_limited(["-", *BIG_ARGS], stdin=feeder.stdout)
+    finally:
+        try:
+            feeder.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            feeder.kill()
+            feeder.wait()
+    _check_big_result(res, big_log)

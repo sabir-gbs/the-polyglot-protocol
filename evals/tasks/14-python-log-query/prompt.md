@@ -167,3 +167,12 @@ records with `ms` values `3`, `1.5`, `2` prints
   `--percentiles` item or duplicate, `--percentiles` without `--metric`, a
   `--where` without `=` or with an empty field, or an input file that cannot
   be opened. Write a message to stderr; stdout stays empty.
+
+### Memory
+
+Acceptance tests run the program with its address space limited to 128 MiB
+(as set by `ulimit -v 131072`) on inputs of a few hundred MiB, read from a
+file and from standard input. A single line is at most 1 MiB. Memory use may
+grow with the number of groups and of kept metric values, but not otherwise
+with the size of the input. If an allocation fails under that limit, the run
+fails.
