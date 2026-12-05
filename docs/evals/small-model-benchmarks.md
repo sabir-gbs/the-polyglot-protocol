@@ -168,14 +168,15 @@ No task leaves language or database engine open to self-selection. Tasks `01`–
 cover all 14 Tier-1 cards; tasks `11`–`13` are **held-out unseen-domain tasks**
 whose APIs and domains do not appear in any Tier-1 card worked example (isolating
 generalization from worked-example transfer).
-Tasks `14`–`16` are **edge-case tasks**: their hidden tests concentrate on
+Tasks `19`–`21` are **edge-case tasks**: their hidden tests concentrate on
 runtime boundaries (empty input, limit and limit+1, `i64` overflow, sort-order
 ties, Unicode normalization and malformed UTF-8, exact exit codes and
 byte-exact output). Each `faulty/` fixture passes its own obvious unit tests
 and fails one such boundary, so these tasks measure whether a model tests edge
 cases, which is what `docs/workflow/edge-case-protocol.md` targets.
-The run plan for measuring it is in
-[edge-case-protocol-run-plan.md](edge-case-protocol-run-plan.md).
+Their hidden tests end `G4` with a line `EDGE_CASES <passed>/<total>` that
+counts the edge-case tests passed, so a run can score partial edge-case
+coverage as well as pass or fail.
 
 | Task ID | Split | Tier-1 Cards Covered | G1 | G2 | G3 | G4 | G5 | G6 |
 |---|---|---|---|---|---|---|---|---|
@@ -194,15 +195,15 @@ The run plan for measuring it is in
 | `11-python-cron-window` | held-out | `python.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 | `12-rust-kv-wal` | held-out | `rust.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 | `13-ts-rate-limiter` | held-out | `typescript.md`, `nodejs.md` | Yes | Yes | Yes | Yes | Yes | Yes |
-| `14-python-word-rank` | edge-case | `python.md` | Yes | Yes | Yes | Yes | Yes | Yes |
-| `15-rust-range-merge` | edge-case | `rust.md` | Yes | Yes | Yes | Yes | Yes | Yes |
-| `16-c-utf8-validator` | edge-case | `c.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `19-python-word-rank` | edge-case | `python.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `20-rust-range-merge` | edge-case | `rust.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `21-c-utf8-validator` | edge-case | `c.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 
 ## Benchmark Status
 
 - **Grader self-check (`reference/` PASS, `faulty/` FAIL at `G4_tests`)**:
   `14/18` tasks verified live locally (`01`, `02`, `03`, `04`, `05`, `06`, `07`,
-  `10a`, `11`, `12`, `13`, `14`, `15`, `16` — all `6/6 PASS` on `reference/` and
+  `10a`, `11`, `12`, `13`, `19`, `20`, `21` — all `6/6 PASS` on `reference/` and
   `5/6 FAIL` at `G4_tests` on `faulty/`); `4/18` (`08`, `09a`, `09b`, `10b`) require Docker /
   CI (`--verify-self --strict`) where Go, JDK 21, .NET 10 SDK, and PostgreSQL 16
   are installed. The `docker-eval-matrix` CI job verified all `15/15` in strict

@@ -1,5 +1,5 @@
 {
-  "id": "15-rust-range-merge",
+  "id": "20-rust-range-merge",
   "title": "Rust Overflow-Safe Inclusive i64 Range Merger (Edge-Case)",
   "split": "edge-case",
   "cards": [
@@ -57,7 +57,7 @@
       "required_tools": [
         "cargo"
       ],
-      "command": "out=$(cargo test --lib 2>&1) && echo \"$out\" | grep -Eq \"[1-9][0-9]* passed\" && cargo test --test hidden_ranges -- --nocapture"
+      "command": "out=$(cargo test --lib 2>&1) && echo \"$out\" | grep -Eq \"[1-9][0-9]* passed\" && { cargo test --test hidden_ranges -- --nocapture > hidden.out; rc=$?; grep -v '^EDGE_CASES ' hidden.out; grep '^EDGE_CASES ' hidden.out | tail -n 1; exit $rc; }"
     }
   }
 }

@@ -379,9 +379,9 @@ def test_analyze_results_paired_uplift_and_blocked_exclusion(tmp_path: Path) -> 
         "11-python-cron-window",
         "12-rust-kv-wal",
         "13-ts-rate-limiter",
-        "14-python-word-rank",
-        "15-rust-range-merge",
-        "16-c-utf8-validator",
+        "19-python-word-rank",
+        "20-rust-range-merge",
+        "21-c-utf8-validator",
     ],
 )
 def test_locally_runnable_tasks_reference_pass_and_faulty_fail_at_g4(
@@ -613,7 +613,7 @@ def test_run_ab_suite_cli_parses_max_repairs() -> None:
     args = ab_suite.build_parser().parse_args(
         [
             "--tasks",
-            "14-python-word-rank",
+            "19-python-word-rank",
             "--agent-cmd",
             "agent",
             "--model-id",

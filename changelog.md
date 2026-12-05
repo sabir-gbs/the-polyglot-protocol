@@ -16,8 +16,9 @@ include the protocol doc.
 
 ### Changes
 
-- Three edge-case tasks, `14-python-word-rank`, `15-rust-range-merge`, and
-  `16-c-utf8-validator`. Their hidden tests cover ties, limit and limit+1,
+- Three edge-case tasks, `19-python-word-rank`, `20-rust-range-merge`, and
+  `21-c-utf8-validator` (IDs `14`-`18` are reserved for the protocol uplift
+  benchmark pilot). Their hidden tests cover ties, limit and limit+1,
   `i64` overflow, Unicode normalization, malformed UTF-8, exact exit codes, and
   byte-exact output. Each faulty fixture passes its own obvious tests and fails
   one edge case at `G4_tests`.
@@ -25,8 +26,16 @@ include the protocol doc.
   treatment bundle.
 - `scripts/run-ab-suite.py --max-repairs 0` records only the first attempt, so a
   record's `G4_tests` status is pass@1 on G4.
-- `docs/evals/edge-case-protocol-run-plan.md`: the paid run plan, waiting for
-  approval.
+- Each new task's hidden tests run every edge case even after one fails, then
+  print `EDGE_CASES <passed>/<total>` as the last `G4` stdout line, after
+  `HIDDEN_OK <nonce>` (printed only when every case passes).
+
+### Known limits
+
+- A smoke run of `claude-haiku-5-5` (effort `low`, first attempt only, 1 seed,
+  `cli-native` isolation) passed all three tasks in both `baseline` and
+  `treatment`: the same ceiling as the earlier pilot. The records are not
+  published, because they predate the renumbering and the `EDGE_CASES` line.
 
 ## Unreleased: edge-case protocol for runtime correctness
 

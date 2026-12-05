@@ -1,4 +1,4 @@
-# Task 14 (Edge-Case): Python Unicode Word-Frequency Ranking CLI
+# Task 19 (Edge-Case): Python Unicode Word-Frequency Ranking CLI
 
 ## Public Contract
 Implement `src/word_rank.py` (Python 3.14+, stdlib only) and unit tests in `tests/test_word_rank.py`. Do not modify locked `pyproject.toml`.

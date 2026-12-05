@@ -1,4 +1,4 @@
-# Task 15 (Edge-Case): Rust Overflow-Safe Inclusive i64 Range Merger
+# Task 20 (Edge-Case): Rust Overflow-Safe Inclusive i64 Range Merger
 
 ## Public Contract
 Implement `src/lib.rs` (Rust Edition 2024, stdlib only) with unit tests in a `#[cfg(test)] mod tests` block. Do not modify locked `Cargo.toml`.

@@ -1,4 +1,4 @@
-# Task 16 (Edge-Case): C23 Strict UTF-8 Validator
+# Task 21 (Edge-Case): C23 Strict UTF-8 Validator
 
 ## Public Contract
 Implement `src/utf8check.c` against the frozen header `include/utf8check.h` (locked; do not modify `include/utf8check.h` or `include/test_check.h`) and add unit tests in `tests/test_utf8check.c` (a `main` that uses `CHECK` from `test_check.h`).

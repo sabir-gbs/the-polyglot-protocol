@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -94,5 +93,3 @@ def test_hidden_output_is_byte_exact_lf_and_no_trailing_space() -> None:
     proc = run_cli(["--top", "2"], b"x\r\ny\r\nx\r\n")
     assert proc.returncode == 0
     assert proc.stdout == b"2\tx\n1\ty\n"
-
-    print(f"HIDDEN_OK {os.environ.get('POLYGLOT_HIDDEN_NONCE', '')}")
