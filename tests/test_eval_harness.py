@@ -310,6 +310,7 @@ def test_analyze_results_paired_uplift_and_blocked_exclusion(tmp_path: Path) -> 
     sample_records = [
         {
             "task_id": "01-python-ledger-cli",
+            "pair_id": "01-python-ledger-cli:seed-0",
             "arm": "baseline",
             "model_id": "inkling-v1",
             "provider": "test",
@@ -323,6 +324,7 @@ def test_analyze_results_paired_uplift_and_blocked_exclusion(tmp_path: Path) -> 
         },
         {
             "task_id": "01-python-ledger-cli",
+            "pair_id": "01-python-ledger-cli:seed-0",
             "arm": "treatment",
             "model_id": "inkling-v1",
             "provider": "test",
