@@ -20,6 +20,7 @@ NAME = "the-polyglot-protocol"
 KEPT_WORKFLOW = [
     "artifact-group-audit-workflow.md",
     "dev-workflow.md",
+    "edge-case-protocol.md",
     "role-resolution.md",
     "small-model-execution-loop.md",
 ]

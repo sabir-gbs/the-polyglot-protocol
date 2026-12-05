@@ -83,6 +83,7 @@ def test_custom_target_install_output_and_lean_contents(
     assert workflow_files == [
         "artifact-group-audit-workflow.md",
         "dev-workflow.md",
+        "edge-case-protocol.md",
         "role-resolution.md",
         "small-model-execution-loop.md",
     ]

@@ -153,6 +153,27 @@ Use async I/O with `AbortSignal` timeouts and bounded concurrency (never
 unbounded `Promise.all` on large inputs). Offload measured CPU-heavy work to
 Node worker threads or Web Workers; use WebGPU/WebGL only when justified.
 
+## Edge-Case Checklist
+
+Add these rows to the edge-case matrix in
+`docs/workflow/edge-case-protocol.md`. Each names an input to test and the
+runtime bug it catches.
+
+- `2 ** 53 + 1`: `number` loses integer precision past
+  `Number.MAX_SAFE_INTEGER`; check `Number.isSafeInteger` or use `bigint`.
+- `""`, `" "`, `"12px"`: `Number("") === 0` and `parseInt("12px") === 12`;
+  validate with a strict regex before converting.
+- `[10, 9, 1].sort()`: sorts as strings to `[1, 10, 9]`; always pass a
+  comparator such as `(a, b) => a - b`.
+- `arr[arr.length]` and missing map keys: the value is `undefined` at runtime
+  even when the type says `T`; enable `noUncheckedIndexedAccess` or check.
+- Untrusted JSON: `JSON.parse` output is unchecked at runtime; validate its
+  shape. `JSON.stringify` drops `undefined` and turns `NaN` into `null`.
+- `"😀"`: `.length` is `2` (UTF-16 units); use `[...s]` or `Intl.Segmenter`
+  for user-visible characters.
+- One rejected promise in `Promise.all`, a timeout, and an abort: each must
+  clean up and report the right error.
+
 ## Verification Gate
 
 Run all applicable project scripts (using the repo's detected package manager;

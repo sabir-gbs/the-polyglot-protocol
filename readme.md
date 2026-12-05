@@ -137,6 +137,9 @@ If you have to ask for these things manually, you need a protocol.
 - `docs/workflow/small-model-execution-loop.md`: compact 5-step execution loop,
   error-driven repair protocol, and binary completion gates built for smaller
   and fast models
+- `docs/workflow/edge-case-protocol.md`: edge-case matrix, edge-case catalog,
+  red-first tests, real entrypoint runs, and a three-mutant probe so code that
+  compiles also gives the right output
 - `docs/languages/`: individualized guidance for **24 languages, runtimes, and
   frameworks** — **14 Tier-1 2026 priority cards** (with small-model failure
   traps, idiomatic Bad-vs-Good code patterns, runnable verification gates, and

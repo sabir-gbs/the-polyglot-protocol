@@ -80,6 +80,7 @@ DEEP_GUIDE_PATHS: tuple[tuple[str, str], ...] = (
 
 REQUIRED_PROTOCOL_DOCS: tuple[Path, ...] = (
     Path("docs/workflow/small-model-execution-loop.md"),
+    Path("docs/workflow/edge-case-protocol.md"),
     Path("docs/evals/small-model-benchmarks.md"),
 )
 
@@ -119,6 +120,7 @@ EXPECTED_EVAL_TASKS: frozenset[str] = load_expected_eval_tasks(ROOT)
 
 MAX_TIER_1_LINES = 260
 MIN_TRAP_ROWS = 3
+MIN_EDGE_CASE_ITEMS = 5
 FENCED_BLOCK_PATTERN = re.compile(r"```[^\n]*\n(.*?)```", re.DOTALL)
 PLACEHOLDER_ELLIPSIS_PATTERN = re.compile(r"(?:^|\s)\.\.\.(?:\s|$)")
 
@@ -138,6 +140,7 @@ REQUIRED_LANGUAGE_SECTIONS: tuple[str, ...] = (
 REQUIRED_TIER_1_SECTIONS: tuple[str, ...] = (
     "## Small-Model Failure Traps",
     "## Idiomatic Code Patterns",
+    "## Edge-Case Checklist",
     "## Verification Gate",
 )
 
@@ -392,6 +395,33 @@ def _check_verification_gate_body(name: str, gate_body: str) -> list[str]:
     return errors
 
 
+def _check_edge_case_body(name: str, edge_body: str) -> list[str]:
+    """Check that ``## Edge-Case Checklist`` lists enough edge cases.
+
+    Args:
+        name: Language card filename (e.g., ``go.md``).
+        edge_body: Markdown body under ``## Edge-Case Checklist``.
+
+    Returns:
+        One error when the list has too few ``- `` items, else no errors.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(M), where M is the length of ``edge_body``.
+
+    Space complexity:
+        O(L), where L is the line count of ``edge_body``.
+    """
+    items = [line for line in edge_body.splitlines() if line.startswith("- ")]
+    if len(items) < MIN_EDGE_CASE_ITEMS:
+        return [
+            f"{name}: Edge-Case Checklist needs at least {MIN_EDGE_CASE_ITEMS} items"
+        ]
+    return []
+
+
 def check_tier_1_card(
     name: str,
     text: str,
@@ -451,6 +481,10 @@ def check_tier_1_card(
     code_bodies = sections.get("## Idiomatic Code Patterns", [])
     if len(code_bodies) == 1 and not FENCED_BLOCK_PATTERN.search(code_bodies[0]):
         errors.append(f"{name}: Idiomatic Code Patterns missing fenced code block")
+
+    edge_bodies = sections.get("## Edge-Case Checklist", [])
+    if len(edge_bodies) == 1:
+        errors.extend(_check_edge_case_body(name, edge_bodies[0]))
 
     gate_bodies = sections.get("## Verification Gate", [])
     if len(gate_bodies) == 1:

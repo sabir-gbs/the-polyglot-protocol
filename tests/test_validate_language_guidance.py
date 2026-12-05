@@ -160,3 +160,36 @@ def test_unexpected_extra_eval_task_directory_is_rejected(tmp_path: Path) -> Non
         "unexpected eval task directories" in err and "99-extra-unlisted" in err
         for err in errors
     )
+
+
+def test_tier_1_missing_edge_case_checklist_is_reported(tmp_path: Path) -> None:
+    shutil.copytree(REPO_ROOT / "docs", tmp_path / "docs")
+    go_path = tmp_path / "docs" / "languages" / "go.md"
+    renamed = go_path.read_text(encoding="utf-8").replace(
+        "## Edge-Case Checklist", "## Edge Notes"
+    )
+    go_path.write_text(renamed, encoding="utf-8")
+
+    errors: list[str] = vlg.validate_language_guidance(tmp_path)
+    assert any("go.md" in err and "Edge-Case Checklist" in err for err in errors)
+
+
+def test_tier_1_edge_case_checklist_needs_enough_items(tmp_path: Path) -> None:
+    shutil.copytree(REPO_ROOT / "docs", tmp_path / "docs")
+    css_path = tmp_path / "docs" / "languages" / "css.md"
+    text = css_path.read_text(encoding="utf-8")
+    head, rest = text.split("## Edge-Case Checklist", 1)
+    _, tail = rest.split("## Verification Gate", 1)
+    thin = "## Edge-Case Checklist\n\n- one\n- two\n\n## Verification Gate"
+    css_path.write_text(head + thin + tail, encoding="utf-8")
+
+    errors: list[str] = vlg.validate_language_guidance(tmp_path)
+    assert any("css.md" in err and "at least 5" in err for err in errors)
+
+
+def test_edge_case_protocol_doc_is_required(tmp_path: Path) -> None:
+    shutil.copytree(REPO_ROOT / "docs", tmp_path / "docs")
+    (tmp_path / "docs" / "workflow" / "edge-case-protocol.md").unlink()
+
+    errors: list[str] = vlg.validate_language_guidance(tmp_path)
+    assert any("edge-case-protocol.md" in err for err in errors)

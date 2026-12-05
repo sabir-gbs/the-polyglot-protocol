@@ -18,8 +18,11 @@ kebab-case and do not include dates.
 11. `## Algorithmic Complexity And Dynamic Programming`
 12. `## Senior Architecture Decisions`
 13. `## Concurrency Parallelism And Hardware Acceleration`
-14. `## Verification Gate` *(required for Tier-1 guides: copy-paste binary PASS/FAIL commands)*
-15. `## Universal Guardrails` (linking `universal-guardrails.md`,
+14. `## Edge-Case Checklist` *(required for Tier-1 guides: at least 5 bullets
+    naming language-specific runtime edge cases to test; feeds the matrix in
+    `docs/workflow/edge-case-protocol.md`)*
+15. `## Verification Gate` *(required for Tier-1 guides: copy-paste binary PASS/FAIL commands)*
+16. `## Universal Guardrails` (linking `universal-guardrails.md`,
     `top-llm-coding-nuances.md`, and `do-not-generate-policy.md`)
 
 ## Token Budget & Writing Rules

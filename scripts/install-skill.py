@@ -80,6 +80,7 @@ KEEP_WORKFLOW_FILES: frozenset[str] = frozenset(
     {
         "artifact-group-audit-workflow.md",
         "dev-workflow.md",
+        "edge-case-protocol.md",
         "role-resolution.md",
         "small-model-execution-loop.md",
     }

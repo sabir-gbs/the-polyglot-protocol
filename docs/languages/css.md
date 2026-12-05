@@ -114,6 +114,24 @@ Treat GPU acceleration as browser compositing: prefer `transform` and `opacity`
 animations, avoid layout-triggering animations, and use `will-change` sparingly
 to prevent excessive GPU memory consumption.
 
+## Edge-Case Checklist
+
+Add these rows to the edge-case matrix in
+`docs/workflow/edge-case-protocol.md`. Each names an input to test and the
+runtime bug it catches.
+
+- Content extremes: empty, one item, hundreds of items, and long unbroken
+  strings (`overflow-wrap: anywhere`).
+- Widths of `320px`, each breakpoint value exactly (`min-width: 768px`
+  includes `768`), and a very wide screen.
+- Text zoom at `200%`: nothing is clipped or overlapped.
+- `prefers-reduced-motion`, `prefers-color-scheme`, and forced colors (high
+  contrast) modes.
+- `dir="rtl"`: logical properties (`margin-inline-start`) flip correctly.
+- Images or web fonts that fail to load: fallback fonts apply and
+  `aspect-ratio` prevents layout shift.
+- `:focus-visible` styles exist for every interactive element.
+
 ## Verification Gate
 
 Run the project's locked local CSS lint and build scripts (if `GATES.md`

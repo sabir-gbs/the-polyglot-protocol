@@ -125,6 +125,24 @@ Prefer `std::jthread`, `std::stop_token`, `std::scoped_lock`, and bounded
 queues over detached threads or manual lock/unlock pairs. Verify concurrent
 code under `-fsanitize=thread` and benchmark before adding SIMD/GPU paths.
 
+## Edge-Case Checklist
+
+Add these rows to the edge-case matrix in
+`docs/workflow/edge-case-protocol.md`. Each names an input to test and the
+runtime bug it catches.
+
+- `v.size() - 1` on an empty vector: unsigned wrap; check `empty()` first.
+- `front()`, `back()`, or `*begin()` on an empty container: undefined behavior.
+- `push_back` or `erase` while iterating: iterator invalidation; use the
+  erase-remove idiom or index carefully.
+- A `std::string_view` or reference to a temporary: dangling after the full
+  expression ends.
+- `std::numeric_limits<int>::min()` and `max()` inputs: signed overflow is
+  undefined behavior, as in C.
+- Self-assignment, self-move, and use of a moved-from object: state stays valid.
+- A throwing path: the object state is unchanged after the exception (strong
+  guarantee) and no resource leaks; run tests under ASan and UBSan.
+
 ## Verification Gate
 
 Configure, build, and execute the exact same sanitizer-instrumented test target

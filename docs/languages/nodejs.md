@@ -142,6 +142,27 @@ Node.js excels at concurrent I/O on a single event loop. Offload measured
 CPU-bound work (crypto, compression, image/ML processing) to `node:worker_threads`
 with bounded pool size and explicit timeouts.
 
+## Edge-Case Checklist
+
+Add these rows to the edge-case matrix in
+`docs/workflow/edge-case-protocol.md`. Each names an input to test and the
+runtime bug it catches.
+
+- A multi-byte character split across two stream chunks: decode with
+  `setEncoding("utf8")` or `StringDecoder`, not chunk-by-chunk `toString()`.
+- A slow consumer: `write()` returns `false`; wait for `"drain"` or use
+  `stream.pipeline` so memory stays bounded.
+- `ENOENT`, `EACCES`, an empty file, and a path with `..`: each gives a clear
+  error and never reads outside the allowed root.
+- Env vars `"0"` and `"false"`: both are truthy strings; parse them explicitly.
+- `SIGINT` / `SIGTERM` and an uncaught rejection: cleanup runs and the exit code
+  is non-zero (`process.exitCode`).
+- A timeout with `AbortSignal.timeout(ms)`: the timer, listeners, and sockets
+  are released after abort.
+- `Buffer.byteLength(s)` versus `s.length`: size limits must count bytes.
+- Coverage: `node --test --experimental-test-coverage` if the project uses
+  `node:test`.
+
 ## Verification Gate
 
 Run all applicable project scripts (if `GATES.md` exists, it replaces this
