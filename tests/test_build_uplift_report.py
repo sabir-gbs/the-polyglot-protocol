@@ -60,7 +60,7 @@ def _record(
             "duration_ms": 1000,
             "calls": 2,
         },
-        "gates": {},
+        "gates": {"G4_tests": {"status": "PASS", "evidence": "hidden tests ok"}},
     }
 
 
@@ -434,3 +434,128 @@ def test_headline_states_excluded_pair_count(tmp_path: Path) -> None:
     text = _build(_make_run(tmp_path, rows))
     assert "1 excluded" in text
     assert "Method and limits" in text.split("## Edge cases")[0]
+
+
+def _leak(pair: str, leaks: dict[str, list[str]]) -> dict[str, object]:
+    """Build the pair-level ``LEAK`` record ``review-pairs.py`` writes."""
+    record = _review(pair, "judge", None, status="LEAK")
+    record["attempts"] = 0
+    record["leaks"] = leaks
+    return record
+
+
+def test_leak_pairs_are_excluded_from_review_and_counted_per_arm(
+    tmp_path: Path,
+) -> None:
+    run = _make_run(tmp_path)  # A is treatment in every pair
+    good = {"A": dict.fromkeys(CRITERIA, 4), "B": dict.fromkeys(CRITERIA, 2)}
+    stale = {"A": dict.fromkeys(CRITERIA, 0), "B": dict.fromkeys(CRITERIA, 0)}
+    leak = _leak("t1-s2", {"A": ["polyglot marker in src/x.py"], "B": []})
+    _write_jsonl(
+        run / "reviews.jsonl",
+        [
+            _review("t1-s1", "auditor_a", good),
+            # A stale OK review of a leaking pair must not reach the scores.
+            _review("t1-s2", "auditor_a", stale),
+            leak,
+            leak,  # the same pair twice still counts once
+        ],
+    )
+    text = _build(run)
+    assert "| auditor_a | correctness | 2.00 | 4.00 |" in text
+    assert "LEAK pairs excluded from review: 1" in text
+    assert "baseline 0, treatment 1" in text
+    assert "t1-s2: treatment side: polyglot marker in src/x.py" in text
+    assert "t1-s2 judge: LEAK" not in text
+
+
+def test_runtime_uses_only_pairs_where_both_arms_passed_g4(tmp_path: Path) -> None:
+    rows = _base_records()
+    for row in rows:
+        if row["pair_id"] == "t1-s2" and row["arm"] == "treatment":
+            row["gates"] = {"G4_tests": {"status": "FAIL", "evidence": "wrong"}}
+    run = _make_run(tmp_path, rows)
+    meas = []
+    for seed, (b_cpu, t_cpu) in {1: (10.0, 8.0), 2: (20.0, 2.0)}.items():
+        for arm, cpu in (("baseline", b_cpu), ("treatment", t_cpu)):
+            row = _measurement("t1", seed, arm, cpu, 1000, cpu * 10)
+            # Repeat spread around the median: the report must use the median.
+            row["cpu_s"] = {"median": cpu, "min": cpu - 1, "max": cpu + 50}
+            meas.append(row)
+    _write_jsonl(run / "measurements.jsonl", meas)
+    text = _build(run)
+    assert "| t1 | bench | cpu_s | 1 | 10.00 | 8.00 | -2.00 |" in text
+    assert "| t1 | bench | lines_per_s | 1 | 100.00 | 80.00 | -20.00 |" in text
+    assert "t1-s2: not both arms passed G4" in text
+
+
+def test_total_spend_adds_builder_usage_crashed_trials_and_ledger(
+    tmp_path: Path,
+) -> None:
+    rows = _base_records()  # 8 trials at $0.50 each
+    rows[0]["usage"] = None
+    usage = dict(rows[1]["usage"])  # type: ignore[call-overload]
+    usage["cost_usd"] = None
+    rows[1]["usage"] = usage
+    run = _make_run(tmp_path, rows)
+    _write_jsonl(
+        run / "records.crashed.jsonl",
+        [
+            {
+                "task_id": "t1",
+                "arm": "baseline",
+                "seed": 3,
+                "pair_id": "t1-s3",
+                "model_id": "model-x",
+                "error": "boom",
+                "usage": {
+                    "cost_usd": 0.25,
+                    "input_tokens": 1,
+                    "output_tokens": 1,
+                    "duration_ms": 1,
+                    "calls": 1,
+                },
+            },
+            {
+                "task_id": "t1",
+                "arm": "treatment",
+                "seed": 3,
+                "pair_id": "t1-s3",
+                "model_id": "model-x",
+                "error": "boom",
+                "usage": None,
+            },
+        ],
+    )
+    _write_jsonl(
+        run / "spend.jsonl",
+        [
+            {
+                "stage": "review",
+                "role": "auditor_a",
+                "model_id": "m",
+                "cost_usd": 0.75,
+                "estimated": True,
+            },
+            {
+                "stage": "judge",
+                "role": "judge",
+                "model_id": "m",
+                "cost_usd": 2.0,
+                "estimated": False,
+            },
+        ],
+    )
+    text: str = report_mod.build_report(run, unknown_trial_usd=2.0)
+    # 6 x $0.50 + 2 unknown x $2.00 + crashed $0.25 + 1 unknown x $2.00
+    # + ledger $2.75 = $12.00.
+    assert "Total spend: $12.00" in text
+    assert "3 trial(s) with unknown cost counted at $2.00 each" in text
+    assert "--unknown-trial-usd" in text
+
+
+def test_cli_accepts_unknown_trial_ceiling(tmp_path: Path) -> None:
+    run = _make_run(tmp_path)
+    code = report_mod.main(["--run-dir", str(run), "--unknown-trial-usd", "1.5"])
+    assert code == 0
+    assert "$1.50" in (run / "report.md").read_text(encoding="utf-8")

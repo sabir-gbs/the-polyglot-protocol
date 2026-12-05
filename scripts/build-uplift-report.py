@@ -10,7 +10,13 @@ same raw data gives the same bytes.
 Pairs are joined by ``pair_id``. A pair with a ``BLOCKED`` arm or a missing
 arm is excluded from the uplift but always listed under "Method and limits"
 with its reason; a pair whose build failed stays in the uplift as a failure
-and is listed too.
+and is listed too. A pair with a ``LEAK`` review record (its blinded copies
+revealed their arm) is excluded from the review sections and counted per arm.
+Runtime and KPI comparisons use only pairs where both arms passed ``G4``, and
+each measurement's median over its repeats. Total spend adds builder usage
+from ``records.jsonl`` (a trial with unknown cost is charged
+``--unknown-trial-usd``), crashed trials from ``records.crashed.jsonl``, and
+the review ledger ``spend.jsonl``.
 
 Usage:
     python3 scripts/build-uplift-report.py --run-dir evals/results/<run-name>
@@ -47,6 +53,7 @@ SEVERITIES: tuple[str, ...] = ("CRITICAL", "HIGH", "MEDIUM", "LOW")
 AUDITOR_ROLES: tuple[str, str] = ("auditor_a", "auditor_b")
 TOP_FINDINGS = 10
 DISAGREEMENT_GAP = 2
+DEFAULT_UNKNOWN_TRIAL_USD = 3.00
 
 Record = dict[str, object]
 PairKey = tuple[str, str, str]
@@ -345,11 +352,51 @@ def _median(values: list[float]) -> float:
     return float(statistics.median(values))
 
 
-def _runtime(measurements: list[Record]) -> list[str]:
-    """Render runtime medians per arm and paired differences per command."""
+def _g4_passed(records: list[Record]) -> set[tuple[str, str, str, str]]:
+    """Return ``(model, task, pair_id, arm)`` for every trial whose G4 passed."""
+    passed: set[tuple[str, str, str, str]] = set()
+    for record in records:
+        gates = _dict(record.get("gates"))
+        g4 = [_dict(gates[n]) for n in sorted(gates) if n.startswith("G4")]
+        if g4 and _str(g4[0].get("status")) == "PASS":
+            passed.add(
+                (
+                    _str(record.get("model_id"), "unknown"),
+                    _str(record.get("task_id"), "unknown"),
+                    _str(record.get("pair_id")),
+                    _str(record.get("arm")),
+                )
+            )
+    return passed
+
+
+def _runtime(measurements: list[Record], records: list[Record]) -> list[str]:
+    """Render runtime medians per arm and paired differences per command.
+
+    Only pairs where both arms passed ``G4`` are compared, so a fast but wrong
+    submission never improves a runtime or KPI number. Each measurement row
+    already holds the median over its repeats.
+
+    Args:
+        measurements: Rows from ``measurements.jsonl``.
+        records: Trial records (for each trial's ``G4`` status).
+
+    Returns:
+        Report lines for the Runtime section.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(M log M + N), over measurements and records.
+
+    Space complexity:
+        O(M + N).
+    """
     lines = ["## Runtime", ""]
     if not measurements:
         return [*lines, "No measurements recorded.", ""]
+    g4_ok = _g4_passed(records)
     by_cmd: dict[tuple[str, str], dict[str, dict[str, Record]]] = defaultdict(
         lambda: defaultdict(dict)
     )
@@ -364,15 +411,30 @@ def _runtime(measurements: list[Record]) -> list[str]:
             continue
         by_cmd[(task, name)][pair][arm] = row
     lines += [
-        "Medians are over pairs where both arms measured OK; the difference is "
-        "the median of per-pair treatment minus baseline.",
+        "Medians are over pairs where both arms passed G4 and measured OK; each "
+        "value is the median over that measurement's repeats, and the "
+        "difference is the median of per-pair treatment minus baseline.",
         "",
         "| Task | Command | Metric | Pairs | Baseline | Treatment | Paired diff |",
         "| --- | --- | --- | --- | --- | --- | --- |",
     ]
+    skipped: list[str] = []
     for (task, name), pairs in sorted(by_cmd.items()):
-        both = {p: a for p, a in sorted(pairs.items()) if all(x in a for x in ARMS)}
+        both: dict[str, dict[str, Record]] = {}
+        for pair, arms in sorted(pairs.items()):
+            if not all(x in arms for x in ARMS):
+                continue
+            if all(
+                (_str(arms[x].get("model_id"), "unknown"), task, pair, x) in g4_ok
+                for x in ARMS
+            ):
+                both[pair] = arms
+            else:
+                skipped.append(f"{task} {name} {pair}: not both arms passed G4")
         lines += _runtime_rows(task, name, both)
+    if skipped:
+        lines += ["", "Pairs left out of the runtime comparison:", ""]
+        lines += [f"- {entry}" for entry in sorted(skipped)]
     if failures:
         lines += [
             "",
@@ -495,6 +557,74 @@ def _leaks(run_dir: Path) -> list[str]:
                 names = ", ".join(sorted(str(i) for i in items))
                 found.append(f"{path.parent.name} side {side}: {names}")
     return found
+
+
+def _leak_pairs(reviews: list[Record]) -> dict[str, dict[str, list[str]]]:
+    """Return ``{pair_id: {side: [leak, ...]}}`` for pairs with a ``LEAK`` record.
+
+    Args:
+        reviews: Rows from ``reviews.jsonl``.
+
+    Returns:
+        One entry per pair id, however many ``LEAK`` records it has; leak
+        lists from repeated records are merged without duplicates.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(R + K log K), over reviews and leak items.
+
+    Space complexity:
+        O(K).
+    """
+    found: dict[str, dict[str, set[str]]] = {}
+    for review in reviews:
+        if _str(review.get("status")) != "LEAK":
+            continue
+        sides = found.setdefault(_str(review.get("pair_id")), {"A": set(), "B": set()})
+        leaks = _dict(review.get("leaks"))
+        for side in ("A", "B"):
+            items = leaks.get(side)
+            if isinstance(items, list):
+                sides[side].update(str(item) for item in items)
+    return {
+        pair: {side: sorted(items) for side, items in sides.items()}
+        for pair, sides in found.items()
+    }
+
+
+def _leak_section(
+    leaks: dict[str, dict[str, list[str]]], mappings: dict[str, dict[str, str]]
+) -> list[str]:
+    """Render LEAK pairs excluded from review, with the count per arm."""
+    lines = ["", "### Pairs excluded from review (LEAK)", ""]
+    if not leaks:
+        return [*lines, "None."]
+    per_arm: dict[str, int] = defaultdict(int)
+    entries: list[str] = []
+    for pair in sorted(leaks):
+        mapping = mappings.get(pair, {})
+        for side in ("A", "B"):
+            items = leaks[pair][side]
+            if not items:
+                continue
+            arm = mapping.get(side) if mapping.get(side) in ARMS else None
+            per_arm[arm or "unmapped"] += 1
+            label = f"{arm} side" if arm else f"side {side} (no sealed mapping)"
+            entries.append(f"- {pair}: {label}: {', '.join(items)}")
+        if not any(leaks[pair].values()):
+            entries.append(f"- {pair}: LEAK record without leak lists")
+    counts = ", ".join(f"{arm} {per_arm[arm]}" for arm in ARMS)
+    if per_arm["unmapped"]:
+        counts += f", unmapped {per_arm['unmapped']}"
+    lines += [
+        f"LEAK pairs excluded from review: {len(leaks)} (leaking sides by arm: "
+        f"{counts}). Their gate results stay in the uplift; no reviewer saw them.",
+        "",
+        *entries,
+    ]
+    return lines
 
 
 def _ok_reviews(reviews: list[Record], roles: tuple[str, ...]) -> list[Record]:
@@ -714,36 +844,89 @@ def _insights(reviews: list[Record]) -> list[str]:
     ]
 
 
-def _cost(run_dir: Path, records: list[Record]) -> list[str]:
-    """Render spend per stage from the ledger plus builder usage per arm."""
+def _trial_costs(rows: list[Record]) -> tuple[float, int]:
+    """Return ``(known cost, unknown count)`` for trials' ``usage.cost_usd``.
+
+    A trial whose ``usage`` or ``usage.cost_usd`` is missing or null counts
+    as unknown; the caller charges each one the per-trial ceiling.
+    """
+    known = 0.0
+    unknown = 0
+    for row in rows:
+        cost = _num(_dict(row.get("usage")).get("cost_usd"))
+        if cost is None:
+            unknown += 1
+        else:
+            known += cost
+    return known, unknown
+
+
+def _cost(run_dir: Path, records: list[Record], unknown_trial_usd: float) -> list[str]:
+    """Render total spend (builds, crashed builds, reviews) and usage per arm.
+
+    Args:
+        run_dir: Run directory holding the optional ``spend.jsonl`` and
+            ``records.crashed.jsonl``.
+        records: Trial records.
+        unknown_trial_usd: Ceiling charged for a trial with unknown cost.
+
+    Returns:
+        Report lines for the Cost section.
+
+    Raises:
+        ValueError: If a JSONL line is not an object.
+
+    Time complexity:
+        O(N + C + L), over records, crashed trials, and ledger rows.
+
+    Space complexity:
+        O(C + L).
+    """
     lines = ["## Cost", ""]
     ledger = _read_jsonl(run_dir / "spend.jsonl")
-    if ledger:
-        confirmed: dict[str, float] = defaultdict(float)
-        estimated: dict[str, float] = defaultdict(float)
-        for row in ledger:
-            amount = _num(row.get("cost_usd")) or 0.0
-            bucket = estimated if row.get("estimated") is True else confirmed
-            bucket[_str(row.get("stage"), "unknown")] += amount
-        lines += ["| Stage | Spend |", "| --- | --- |"]
-        for stage in sorted(set(confirmed) | set(estimated)):
-            if estimated[stage] and confirmed[stage]:
-                both_total = _money(confirmed[stage] + estimated[stage])
-                cell = f"{both_total} ({_money(estimated[stage])} estimated)"
-            elif estimated[stage]:
-                cell = f"{_money(estimated[stage])} (estimated)"
-            else:
-                cell = _money(confirmed[stage])
-            lines.append(f"| {stage} | {cell} |")
-        total = sum(confirmed.values()) + sum(estimated.values())
-        note = (
-            f" (includes {_money(sum(estimated.values()))} estimated)"
-            if estimated
-            else ""
-        )
-        lines += ["", f"Total spend: {_money(total)}{note}.", ""]
-    else:
-        lines += ["No spend ledger found.", ""]
+    crashed = _read_jsonl(run_dir / "records.crashed.jsonl")
+    confirmed: dict[str, float] = defaultdict(float)
+    estimated: dict[str, float] = defaultdict(float)
+    builds = (
+        ("build (trial records)", records),
+        ("build (crashed trials)", crashed),
+    )
+    unknown_total = 0
+    for stage, rows in builds:
+        known, unknown = _trial_costs(rows)
+        confirmed[stage] += known
+        estimated[stage] += unknown * unknown_trial_usd
+        unknown_total += unknown
+    for row in ledger:
+        amount = _num(row.get("cost_usd")) or 0.0
+        bucket = estimated if row.get("estimated") is True else confirmed
+        bucket[_str(row.get("stage"), "unknown")] += amount
+    lines += ["| Stage | Spend |", "| --- | --- |"]
+    order = [stage for stage, _ in builds] + sorted(
+        (set(confirmed) | set(estimated)) - {stage for stage, _ in builds}
+    )
+    for stage in order:
+        if estimated[stage] and confirmed[stage]:
+            both_total = _money(confirmed[stage] + estimated[stage])
+            cell = f"{both_total} ({_money(estimated[stage])} estimated)"
+        elif estimated[stage]:
+            cell = f"{_money(estimated[stage])} (estimated)"
+        else:
+            cell = _money(confirmed[stage])
+        lines.append(f"| {stage} | {cell} |")
+    total = sum(confirmed.values()) + sum(estimated.values())
+    est_total = sum(estimated.values())
+    note = f" (includes {_money(est_total)} estimated)" if est_total else ""
+    lines += [
+        "",
+        f"Total spend: {_money(total)}{note}.",
+        "",
+        f"{unknown_total} trial(s) with unknown cost counted at "
+        f"{_money(unknown_trial_usd)} each (`--unknown-trial-usd`).",
+        "",
+    ]
+    if not ledger:
+        lines += ["No review spend ledger (`spend.jsonl`) found.", ""]
     lines += ["Builder usage per arm (from trial records):", ""]
     lines += ["| Arm | Trials | Input tokens | Output tokens | Calls | Cost |"]
     lines += ["| --- | --- | --- | --- | --- | --- |"]
@@ -820,9 +1003,10 @@ def _limits(
         f"{_str(r.get('pair_id'))} {_str(r.get('role'))}: {_str(r.get('status'))} "
         f"after {r.get('attempts')} attempt(s)"
         for r in reviews
-        if _str(r.get("status")) != "OK"
+        if _str(r.get("status")) not in {"OK", "LEAK"}
     )
     lines += [f"- {entry}" for entry in bad] if bad else ["None."]
+    lines += _leak_section(_leak_pairs(reviews), _load_mappings(run_dir))
     lines += ["", "### Edge-case count unknown", ""]
     lines += (
         [f"- {entry}: edge-case count unknown" for entry in unknown_edge]
@@ -873,6 +1057,7 @@ def build_report(
     *,
     builder_effort: str = "not recorded",
     timeout_seconds: str = "not recorded",
+    unknown_trial_usd: float = DEFAULT_UNKNOWN_TRIAL_USD,
 ) -> str:
     """Build the full report text for ``run_dir``.
 
@@ -880,6 +1065,8 @@ def build_report(
         run_dir: Run directory holding ``records.jsonl`` and optional files.
         builder_effort: Builder effort setting to state under limits.
         timeout_seconds: Per-trial timeout to state under limits.
+        unknown_trial_usd: Spend charged for a build trial whose cost is
+            unknown (null ``usage`` or ``usage.cost_usd``).
 
     Returns:
         Markdown report text; identical for identical inputs.
@@ -916,13 +1103,22 @@ def build_report(
         for r in reviews
         if _str(r.get("pair_id")) not in mappings
     )
+    # A leaking pair was never reviewed blind, so none of its reviews count.
+    leak_ids = set(_leak_pairs(reviews))
+    reviewed = [r for r in reviews if _str(r.get("pair_id")) not in leak_ids]
     lines += _headline(eligible, len(excluded))
     lines += _edge_cases(eligible, totals)
-    lines += _runtime(measurements)
-    lines += _review_scores(reviews, mappings)
-    lines += _guess_section(reviews, mappings)
-    lines += _findings(reviews, mappings)
-    lines += _cost(run_dir, records)
+    lines += _runtime(measurements, records)
+    lines += _review_scores(reviewed, mappings)
+    if leak_ids:
+        lines += [
+            f"{len(leak_ids)} LEAK pair(s) are left out of the review sections "
+            "(see Method and limits).",
+            "",
+        ]
+    lines += _guess_section(reviewed, mappings)
+    lines += _findings(reviewed, mappings)
+    lines += _cost(run_dir, records, unknown_trial_usd)
     lines += _limits(
         run_dir,
         records,
@@ -945,6 +1141,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--builder-effort", default="not recorded")
     parser.add_argument("--timeout-seconds", default="not recorded")
+    parser.add_argument(
+        "--unknown-trial-usd",
+        type=float,
+        default=DEFAULT_UNKNOWN_TRIAL_USD,
+        help="spend charged for a build trial whose cost is unknown",
+    )
     return parser
 
 
@@ -973,6 +1175,7 @@ def main(argv: list[str] | None = None) -> int:
             run_dir,
             builder_effort=args.builder_effort,
             timeout_seconds=args.timeout_seconds,
+            unknown_trial_usd=args.unknown_trial_usd,
         )
     except FileNotFoundError as error:
         print(f"error: {error}", file=sys.stderr)
