@@ -223,7 +223,7 @@ language guidance validation: PASS
 language files: 24 (tier-1: 14, tier-2: 10)
 language readmes: 24
 operational files: 13
-eval tasks: 18
+eval tasks: 23
 workspace validation: PASS
 ```
 
@@ -267,9 +267,10 @@ Each coding environment adapter also has a README:
 ## Project Status
 
 - Structural & contract validation: `PASS` (`python3 scripts/validate-workspace.py`)
-- Executable eval grader self-check: `PASS` for all 18 tasks in the Docker CI
-  job (`python3 scripts/grade-eval.py --verify-self --strict`); hosts without
-  Go, JDK, .NET, or PostgreSQL report those tasks as `BLOCKED`
+- Executable eval grader self-check: `PASS` for 18 tasks in the Docker CI
+  job (`python3 scripts/grade-eval.py --verify-self --strict`); the 5 protocol
+  uplift benchmark tasks (`14`-`18`) pass locally and have not yet run in CI;
+  hosts without Go, JDK, .NET, or PostgreSQL report those tasks as `BLOCKED`
 - Live LLM A/B trial results: one exploratory pilot is published (18 trials:
   1 seed x 6 tasks x 3 arms, every arm at 100%). It is below the `>= 5` paired
   trials per task required for uplift claims, so no model-uplift result is

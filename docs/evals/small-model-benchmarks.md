@@ -162,12 +162,15 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   with a stub `docker` binary; it has not yet been exercised end to end with a
   real agent image.
 
-## Task-By-Gate Coverage Matrix (18 Concrete Tasks: 12 Core + 3 Held-Out Unseen-Domain + 3 Edge-Case)
+## Task-By-Gate Coverage Matrix (23 Concrete Tasks: 12 Core + 8 Held-Out Unseen-Domain + 3 Edge-Case)
 
 No task leaves language or database engine open to self-selection. Tasks `01`–`10b`
-cover all 14 Tier-1 cards; tasks `11`–`13` are **held-out unseen-domain tasks**
+cover all 14 Tier-1 cards; tasks `11`–`18` are **held-out unseen-domain tasks**
 whose APIs and domains do not appear in any Tier-1 card worked example (isolating
-generalization from worked-example transfer).
+generalization from worked-example transfer). Tasks `14`–`18` are the protocol
+uplift benchmark tasks: each also has a `measure` block that
+`scripts/measure-submission.py` uses to time grader-owned `bench/` inputs (see
+[protocol-uplift-benchmark-design.md](../workflow/protocol-uplift-benchmark-design.md)).
 Tasks `19`–`21` are **edge-case tasks**: their hidden tests concentrate on
 runtime boundaries (empty input, limit and limit+1, `i64` overflow, sort-order
 ties, Unicode normalization and malformed UTF-8, exact exit codes and
@@ -198,7 +201,7 @@ coverage as well as pass or fail.
 | `14-python-log-query` | held-out | `python.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 | `15-rust-text-diff` | held-out | `rust.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 | `16-c-base64-codec` | held-out | `c.md` | Yes | Yes | Yes | Yes | Yes | Yes |
-| `17-cpp-order-book` | held-out (uplift pilot) | `cpp.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `17-cpp-order-book` | held-out | `cpp.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 | `18-ts-semver-resolver` | held-out | `typescript.md`, `nodejs.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 | `19-python-word-rank` | edge-case | `python.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 | `20-rust-range-merge` | edge-case | `rust.md` | Yes | Yes | Yes | Yes | Yes | Yes |
@@ -207,9 +210,10 @@ coverage as well as pass or fail.
 ## Benchmark Status
 
 - **Grader self-check (`reference/` PASS, `faulty/` FAIL at `G4_tests`)**:
-  `14/18` tasks verified live locally (`01`, `02`, `03`, `04`, `05`, `06`, `07`,
-  `10a`, `11`, `12`, `13`, `19`, `20`, `21` — all `6/6 PASS` on `reference/` and
-  `5/6 FAIL` at `G4_tests` on `faulty/`); `4/18` (`08`, `09a`, `09b`, `10b`) require Docker /
+  `19/23` tasks verified live locally (`01`, `02`, `03`, `04`, `05`, `06`, `07`,
+  `10a`, `11`, `12`, `13`, `14`, `15`, `16`, `17`, `18`, `19`, `20`, `21` — all
+  `6/6 PASS` on `reference/` and `5/6 FAIL` at `G4_tests` on `faulty/`);
+  `4/23` (`08`, `09a`, `09b`, `10b`) require Docker /
   CI (`--verify-self --strict`) where Go, JDK 21, .NET 10 SDK, and PostgreSQL 16
   are installed. The `docker-eval-matrix` CI job verified all `15/15` in strict
   mode (zero `BLOCKED`) at harness `2.1.0`.
