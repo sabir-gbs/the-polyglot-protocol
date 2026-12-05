@@ -17,6 +17,9 @@ from pathlib import Path
 from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[1]
+# Match ``scripts/run-trial.py`` defaults.
+DEFAULT_AGENT_TIMEOUT_S = 300
+DEFAULT_EFFORT = "medium"
 
 
 def _load_sibling(script_name: str, root: Path = ROOT) -> ModuleType:
@@ -72,6 +75,28 @@ def build_schedule(
     return schedule
 
 
+def _keep_dirs(
+    schedule: list[tuple[str, str, int, str]], keep_root: Path | None
+) -> list[Path | None]:
+    """Return each scheduled trial's kept-workspace folder (or None).
+
+    Raises:
+        FileExistsError: If any folder already exists, so a rerun never mixes
+            new workspaces with old ones.
+    """
+    if keep_root is None:
+        return [None] * len(schedule)
+    dirs = [keep_root / task / pair / arm for task, arm, _seed, pair in schedule]
+    existing = [str(d) for d in dirs if d.exists()]
+    if existing:
+        msg = (
+            f"error: --keep-workspaces folders already exist: {existing[:3]}; "
+            "choose a new keep directory"
+        )
+        raise FileExistsError(msg)
+    return list(dirs)
+
+
 def run_ab_suite(
     tasks: list[str],
     arms: list[str],
@@ -89,6 +114,9 @@ def run_ab_suite(
     isolation: str = "home",
     shuffle_seed: int = 42,
     append: bool = False,
+    agent_timeout_seconds: int = DEFAULT_AGENT_TIMEOUT_S,
+    effort: str = DEFAULT_EFFORT,
+    keep_workspaces: Path | None = None,
     root: Path = ROOT,
 ) -> dict[str, object]:
     """Run all paired trials in ``schedule`` and return analyzed uplift summary.
@@ -110,6 +138,10 @@ def run_ab_suite(
         append: Allow adding records to a non-empty ``out_path`` (for example
             to add seeds to an earlier run). Off by default so a rerun never
             silently mixes into old results.
+        agent_timeout_seconds: Wall-clock limit for each agent attempt.
+        effort: Builder reasoning effort passed to every trial.
+        keep_workspaces: Optional directory; each finished workspace is copied
+            to ``<keep_workspaces>/<task_id>/<pair_id>/<arm>/``.
         root: Repository root directory.
 
     Returns:
@@ -118,7 +150,8 @@ def run_ab_suite(
     Raises:
         RuntimeError: If a trial emits a schema-invalid record.
         FileExistsError: If ``out_path`` already holds records and ``append``
-            is False.
+            is False, or a kept-workspace folder for this schedule already
+            exists (checked before any trial runs).
 
     Time complexity:
         O(T * S * A * R), where R <= 4 attempts per trial.
@@ -140,12 +173,15 @@ def run_ab_suite(
     trial_mod = _load_sibling("run-trial.py", root)
     analyzer_mod = _load_sibling("analyze-results.py", root)
     schedule = build_schedule(tasks, arms, seeds, shuffle_seed=shuffle_seed)
+    keep_dirs = _keep_dirs(schedule, keep_workspaces)
     records: list[dict[str, object]] = []
 
     if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    for task_id, arm, seed, pair_id in schedule:
+    for (task_id, arm, seed, pair_id), keep_dir in zip(
+        schedule, keep_dirs, strict=True
+    ):
         rec: dict[str, object] = trial_mod.run_single_trial(
             task_id,
             arm,
@@ -160,6 +196,9 @@ def run_ab_suite(
             docker_image=docker_image,
             docker_network=docker_network,
             isolation=isolation,
+            agent_timeout_seconds=agent_timeout_seconds,
+            effort=effort,
+            keep_workspace=keep_dir,
             root=root,
         )
         records.append(rec)
@@ -219,6 +258,24 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="add records to an existing non-empty --out file instead of refusing",
     )
+    parser.add_argument(
+        "--agent-timeout-seconds",
+        type=int,
+        default=DEFAULT_AGENT_TIMEOUT_S,
+        help=f"wall-clock limit per agent attempt (default: {DEFAULT_AGENT_TIMEOUT_S})",
+    )
+    parser.add_argument(
+        "--effort",
+        default=DEFAULT_EFFORT,
+        help=f"builder reasoning effort as EVAL_EFFORT (default: {DEFAULT_EFFORT})",
+    )
+    parser.add_argument(
+        "--keep-workspaces",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="copy each finished workspace to DIR/<task>/<pair_id>/<arm>/",
+    )
     return parser
 
 
@@ -251,6 +308,9 @@ def _run_from_args(args: argparse.Namespace) -> dict[str, object]:
         docker_network=args.docker_network,
         isolation=args.isolation,
         append=args.append,
+        agent_timeout_seconds=args.agent_timeout_seconds,
+        effort=args.effort,
+        keep_workspaces=args.keep_workspaces,
         root=ROOT,
     )
 

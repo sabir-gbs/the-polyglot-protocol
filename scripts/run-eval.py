@@ -30,6 +30,8 @@ VALID_ARMS: frozenset[str] = frozenset({"baseline", "baseline-retry", "treatment
 BASE_TREATMENT_FILES: tuple[str, ...] = (
     "SKILL.md",
     "docs/workflow/small-model-execution-loop.md",
+    "docs/workflow/edge-case-protocol.md",
+    "docs/languages/pre-codegen-checklist.md",
     "docs/languages/do-not-generate-policy.md",
 )
 MD_LINK_RE = re.compile(r"(!?)\[([^\]]+)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
@@ -154,6 +156,8 @@ def _render_agents_md(arm: str) -> str:
             "# Workspace Instructions\n\n"
             "Follow `.polyglot-context/SKILL.md`, "
             "`.polyglot-context/docs/workflow/small-model-execution-loop.md`, "
+            "`.polyglot-context/docs/workflow/edge-case-protocol.md`, "
+            "`.polyglot-context/docs/languages/pre-codegen-checklist.md`, "
             "`.polyglot-context/docs/languages/do-not-generate-policy.md`, "
             "and the language cards under `.polyglot-context/docs/languages/`.\n"
             "Implement the exact contract in `PROMPT.md` and satisfy `GATES.md`.\n"

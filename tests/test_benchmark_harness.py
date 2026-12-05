@@ -1,0 +1,442 @@
+"""Tests for the protocol-uplift benchmark harness additions.
+
+Covers the treatment bundle (edge-case protocol and pre-codegen checklist),
+the ``EDGE_CASES`` line parser and the ``usage`` / ``edge_cases`` record
+fields in ``grade-eval.py``, builder usage accounting in
+``claude-trial-agent.py`` and ``run-trial.py``, and ``--keep-workspaces`` in
+``run-ab-suite.py``. No real model CLI is called; stubs on ``PATH`` stand in.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from conftest import REPO_ROOT, load_script
+
+runner = load_script("run-eval.py")
+grader = load_script("grade-eval.py")
+trial_driver = load_script("run-trial.py")
+ab_suite = load_script("run-ab-suite.py")
+
+SQL_TASK = "10a-sql-sqlite-ledger"
+SQL_TASK_DIR = REPO_ROOT / "evals" / "tasks" / SQL_TASK
+EDGE_PROTOCOL = ".polyglot-context/docs/workflow/edge-case-protocol.md"
+CHECKLIST = ".polyglot-context/docs/languages/pre-codegen-checklist.md"
+USAGE_LINE = {
+    "cost_usd": 0.12,
+    "input_tokens": 10,
+    "output_tokens": 5,
+    "duration_ms": 900,
+}
+
+
+def _make_executable(path: Path, body: str) -> None:
+    """Write a Python script with a shebang and mark it executable."""
+    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+
+
+def _reference_record() -> dict[str, object]:
+    """Grade the SQL reference solution and return a valid record."""
+    return dict(
+        grader.grade_submission(
+            SQL_TASK_DIR,
+            SQL_TASK_DIR / "reference",
+            arm="reference",
+            root=REPO_ROOT,
+        )
+    )
+
+
+# --- treatment bundle -------------------------------------------------------
+
+
+def test_treatment_bundle_includes_edge_case_protocol_and_checklist(
+    tmp_path: Path,
+) -> None:
+    treat_ws = tmp_path / "treatment"
+    base_ws = tmp_path / "baseline"
+    treat_ctx = runner.provision_workspace(
+        "01-python-ledger-cli", "treatment", treat_ws, root=REPO_ROOT
+    )
+    runner.provision_workspace(
+        "01-python-ledger-cli", "baseline", base_ws, root=REPO_ROOT
+    )
+
+    assert (treat_ws / EDGE_PROTOCOL).is_file()
+    assert (treat_ws / CHECKLIST).is_file()
+    assert "docs/workflow/edge-case-protocol.md" in treat_ctx["loaded_files"]
+    assert "docs/languages/pre-codegen-checklist.md" in treat_ctx["loaded_files"]
+    treat_agents = (treat_ws / "AGENTS.md").read_text(encoding="utf-8")
+    assert EDGE_PROTOCOL in treat_agents
+    assert CHECKLIST in treat_agents
+
+    assert not (base_ws / EDGE_PROTOCOL).exists()
+    assert not (base_ws / CHECKLIST).exists()
+    base_agents = (base_ws / "AGENTS.md").read_text(encoding="utf-8")
+    assert "edge-case-protocol" not in base_agents
+    assert "pre-codegen-checklist" not in base_agents
+
+
+# --- grade-eval.py: EDGE_CASES and record fields ----------------------------
+
+
+def test_edge_cases_line_is_parsed_from_g4_output() -> None:
+    ok = "running 20 tests\nHIDDEN_OK abc123\nEDGE_CASES 17/20\n"
+    assert grader.parse_edge_cases(ok) == {"passed": 17, "total": 20}
+    assert grader.parse_edge_cases("running 20 tests\nHIDDEN_OK abc\n") is None
+    assert grader.parse_edge_cases("HIDDEN_OK abc\nEDGE_CASES 3/2\n") is None
+    # The last matching line wins, so an earlier line cannot override it.
+    assert grader.parse_edge_cases("EDGE_CASES 20/20\nEDGE_CASES 4/20\n") == {
+        "passed": 4,
+        "total": 20,
+    }
+    # A graded record always carries the field; tasks without the line give None.
+    assert _reference_record()["edge_cases"] is None
+
+
+def test_grade_submission_records_edge_cases_from_full_g4_stdout(
+    tmp_path: Path,
+) -> None:
+    task_dir = tmp_path / "edge-task"
+    for sub in ("scaffold", "hidden-tests", "reference"):
+        (task_dir / sub).mkdir(parents=True)
+    (task_dir / "prompt.md").write_text("# Edge\n", encoding="utf-8")
+    (task_dir / "scaffold" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (task_dir / "reference" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    # Long output pushes the last line past the evidence clip limit, and a
+    # forged line on stderr must not count.
+    (task_dir / "hidden-tests" / "check.py").write_text(
+        "import os, sys\n"
+        "print('EDGE_CASES 99/99', file=sys.stderr)\n"
+        "for i in range(500):\n"
+        "    print(f'case {i} ok')\n"
+        "print('HIDDEN_OK ' + os.environ['POLYGLOT_HIDDEN_NONCE'])\n"
+        "print('EDGE_CASES 13/14')\n",
+        encoding="utf-8",
+    )
+    manifest = {
+        "id": "edge-task",
+        "cards": [],
+        "required_files": ["app.py"],
+        "locked_files": [],
+        "source_globs": ["app.py"],
+        "banned_patterns": [],
+        "gates": {
+            "G1_build": {"applicable": True, "command": "python3 -m py_compile app.py"},
+            "G2_lint": {"applicable": False, "command": ""},
+            "G3_types_sanitizers": {"applicable": False, "command": ""},
+            "G4_tests": {"applicable": True, "command": "python3 check.py"},
+        },
+    }
+    (task_dir / "task.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    rec = grader.grade_submission(
+        task_dir, task_dir / "reference", arm="reference", root=REPO_ROOT
+    )
+    assert rec["gates"]["G4_tests"]["status"] == "PASS", rec["gates"]
+    assert rec["edge_cases"] == {"passed": 13, "total": 14}
+    assert grader.validate_record_invariants(rec) == []
+
+
+def test_record_accepts_usage_and_edge_cases_fields() -> None:
+    rec = _reference_record()
+    assert grader.validate_record_invariants(rec) == []
+
+    filled = {
+        **rec,
+        "usage": {**USAGE_LINE, "calls": 1},
+        "edge_cases": {"passed": 17, "total": 20},
+    }
+    assert grader.validate_record_invariants(filled) == []
+
+    unknown_cost = {**filled, "usage": {**USAGE_LINE, "cost_usd": None, "calls": 1}}
+    assert grader.validate_record_invariants(unknown_cost) == []
+
+    nulls = {**rec, "usage": None, "edge_cases": None}
+    assert grader.validate_record_invariants(nulls) == []
+
+    negative = {**filled, "usage": {**USAGE_LINE, "input_tokens": -1, "calls": 1}}
+    assert any("usage" in e for e in grader.validate_record_invariants(negative))
+
+    inverted = {**filled, "edge_cases": {"passed": 3, "total": 2}}
+    assert any("edge_cases" in e for e in grader.validate_record_invariants(inverted))
+
+
+# --- claude-trial-agent.py --------------------------------------------------
+
+
+def test_trial_agent_writes_usage_line_and_prints_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    for name in ("AGENTS.md", "PROMPT.md", "GATES.md"):
+        (ws / name).write_text(f"# {name}\n", encoding="utf-8")
+    argv_log = tmp_path / "claude-argv.json"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    cli_json = {
+        "result": "done",
+        "total_cost_usd": 0.12,
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+        "duration_ms": 900,
+    }
+    _make_executable(
+        fake_bin / "claude",
+        "import json, sys\n"
+        "sys.stdin.read()\n"
+        f"open({str(argv_log)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+        f"print(json.dumps({cli_json!r}))\n",
+    )
+    usage_file = tmp_path / "usage.jsonl"
+    env = dict(os.environ)
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env['PATH']}"
+    env["POLYGLOT_USAGE_FILE"] = str(usage_file)
+    env.pop("EVAL_EFFORT", None)
+    env.pop("EVAL_ATTEMPT", None)
+
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "claude-trial-agent.py")],
+        cwd=ws,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "done"
+    lines = usage_file.read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line) for line in lines] == [USAGE_LINE]
+    argv = json.loads(argv_log.read_text(encoding="utf-8"))
+    assert argv[argv.index("--effort") + 1] == "medium"
+    assert argv[argv.index("--output-format") + 1] == "json"
+    assert argv[argv.index("--permission-mode") + 1] == "bypassPermissions"
+
+
+def test_trial_agent_survives_unparsable_cli_output(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    for name in ("AGENTS.md", "PROMPT.md", "GATES.md"):
+        (ws / name).write_text(f"# {name}\n", encoding="utf-8")
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    _make_executable(
+        fake_bin / "claude",
+        "import sys\nsys.stdin.read()\nprint('not json at all')\n",
+    )
+    usage_file = tmp_path / "usage.jsonl"
+    env = dict(os.environ)
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env['PATH']}"
+    env["POLYGLOT_USAGE_FILE"] = str(usage_file)
+
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "claude-trial-agent.py")],
+        cwd=ws,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "not json at all" in proc.stdout
+    line = json.loads(usage_file.read_text(encoding="utf-8"))
+    assert line["cost_usd"] is None
+    assert (line["input_tokens"], line["output_tokens"]) == (0, 0)
+    assert isinstance(line["duration_ms"], int)
+    assert line["duration_ms"] >= 0
+
+
+# --- run-trial.py -----------------------------------------------------------
+
+
+def test_trial_record_sums_usage_over_repairs(tmp_path: Path) -> None:
+    agent = tmp_path / "usage_agent.py"
+    seen = tmp_path / "seen-env.jsonl"
+    agent.write_text(
+        "import json, os, shutil\n"
+        "from pathlib import Path\n"
+        "ws = Path.cwd()\n"
+        "attempt = int(os.environ['EVAL_ATTEMPT'])\n"
+        f"src = Path({str(SQL_TASK_DIR)!r}) / ('faulty' if attempt == 0 "
+        "else 'reference')\n"
+        "shutil.copy2(src.parent / 'reference' / 'sql' / 'up.sql', "
+        "ws / 'sql' / 'up.sql')\n"
+        "shutil.copy2(src.parent / 'reference' / 'sql' / 'down.sql', "
+        "ws / 'sql' / 'down.sql')\n"
+        "shutil.copy2(src / 'sql' / 'query.sql', ws / 'sql' / 'query.sql')\n"
+        "usage_file = Path(os.environ['POLYGLOT_USAGE_FILE'])\n"
+        "assert not usage_file.is_relative_to(ws), usage_file\n"
+        "with usage_file.open('a') as fh:\n"
+        f"    fh.write(json.dumps({USAGE_LINE!r}) + '\\n')\n"
+        f"with open({str(seen)!r}, 'a') as fh:\n"
+        "    fh.write(json.dumps(os.environ.get('EVAL_EFFORT')) + '\\n')\n",
+        encoding="utf-8",
+    )
+    rec = trial_driver.run_single_trial(
+        SQL_TASK,
+        "treatment",
+        f"{sys.executable} {agent}",
+        model_id="mock-model",
+        provider="local-test",
+        effort="high",
+        root=REPO_ROOT,
+    )
+    assert rec["overall_status"] == "PASS", rec["gates"]
+    assert rec["repair_iterations"] == 1
+    usage = rec["usage"]
+    assert isinstance(usage, dict)
+    assert usage["cost_usd"] == pytest.approx(0.24)
+    assert usage["input_tokens"] == 20
+    assert usage["output_tokens"] == 10
+    assert usage["duration_ms"] == 1800
+    assert usage["calls"] == 2
+    assert grader.validate_record_invariants(rec) == []
+    assert seen.read_text(encoding="utf-8").splitlines() == ['"high"', '"high"']
+
+
+def test_trial_record_usage_is_null_without_usage_lines() -> None:
+    rec = trial_driver.run_single_trial(
+        SQL_TASK,
+        "baseline",
+        "true",
+        model_id="mock-model",
+        provider="local-test",
+        max_repairs=0,
+        root=REPO_ROOT,
+    )
+    assert rec["usage"] is None
+    assert grader.validate_record_invariants(rec) == []
+
+
+def test_docker_sandbox_mounts_usage_file_writable(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    fb = tmp_path / "fb.txt"
+    fb.write_text("", encoding="utf-8")
+    usage = tmp_path / "usage.jsonl"
+    usage.write_text("", encoding="utf-8")
+    cmd = trial_driver.build_docker_sandbox_cmd(
+        "img",
+        ["agent"],
+        workspace=ws,
+        feedback_file=fb,
+        attempt=0,
+        user="1000:1000",
+        usage_file=usage,
+    )
+    assert f"{usage.resolve()}:/tmp/usage.jsonl" in cmd
+    assert "POLYGLOT_USAGE_FILE=/tmp/usage.jsonl" in cmd
+
+
+def test_timed_out_call_makes_trial_cost_unknown(tmp_path: Path) -> None:
+    # The first attempt reports its usage; the second is killed by the
+    # timeout before it can, so the trial's total cost is unknown, not low.
+    agent = tmp_path / "slow_agent.py"
+    agent.write_text(
+        "import json, os, time\n"
+        "from pathlib import Path\n"
+        "if os.environ['EVAL_ATTEMPT'] == '0':\n"
+        "    with Path(os.environ['POLYGLOT_USAGE_FILE']).open('a') as fh:\n"
+        f"        fh.write(json.dumps({USAGE_LINE!r}) + '\\n')\n"
+        "else:\n"
+        "    time.sleep(10)\n",
+        encoding="utf-8",
+    )
+    rec = trial_driver.run_single_trial(
+        SQL_TASK,
+        "baseline",
+        f"{sys.executable} {agent}",
+        model_id="mock-model",
+        provider="local-test",
+        max_repairs=1,
+        agent_timeout_seconds=2,
+        root=REPO_ROOT,
+    )
+    usage = rec["usage"]
+    assert isinstance(usage, dict)
+    assert usage["cost_usd"] is None
+    assert usage["calls"] == 2
+    assert usage["input_tokens"] == 10
+    assert usage["duration_ms"] == 900 + 2000
+    assert grader.validate_record_invariants(rec) == []
+
+
+# --- run-ab-suite.py --------------------------------------------------------
+
+
+def test_keep_workspaces_copies_each_arm(tmp_path: Path) -> None:
+    agent = tmp_path / "suite_agent.py"
+    seen = tmp_path / "seen-effort.txt"
+    agent.write_text(
+        "import os, shutil\nfrom pathlib import Path\nws = Path.cwd()\n"
+        f"src = Path({str(SQL_TASK_DIR / 'reference')!r})\n"
+        "for f in ('up.sql', 'down.sql', 'query.sql'):\n"
+        "    shutil.copy2(src / 'sql' / f, ws / 'sql' / f)\n"
+        f"with open({str(seen)!r}, 'a') as fh:\n"
+        "    fh.write(os.environ.get('EVAL_EFFORT', '') + '\\n')\n",
+        encoding="utf-8",
+    )
+    keep = tmp_path / "kept"
+    code = ab_suite.main(
+        [
+            "--tasks",
+            SQL_TASK,
+            "--seeds",
+            "0",
+            "--agent-cmd",
+            f"{sys.executable} {agent}",
+            "--model-id",
+            "mock-model",
+            "--provider",
+            "local-test",
+            "--out",
+            str(tmp_path / "records.jsonl"),
+            "--keep-workspaces",
+            str(keep),
+            "--agent-timeout-seconds",
+            "120",
+            "--effort",
+            "low",
+        ]
+    )
+    assert code == 0
+    pair_dir = keep / SQL_TASK / f"{SQL_TASK}:seed-0"
+    for arm in ("baseline", "treatment"):
+        kept_query = pair_dir / arm / "sql" / "query.sql"
+        assert (
+            kept_query.read_bytes()
+            == (SQL_TASK_DIR / "reference" / "sql" / "query.sql").read_bytes()
+        )
+    assert (pair_dir / "treatment" / ".polyglot-context").is_dir()
+    assert not (pair_dir / "baseline" / ".polyglot-context").exists()
+    assert seen.read_text(encoding="utf-8").splitlines() == ["low", "low"]
+
+    # A rerun into the same keep directory is refused before any trial runs.
+    with pytest.raises(FileExistsError, match="keep"):
+        ab_suite.run_ab_suite(
+            [SQL_TASK],
+            ["baseline", "treatment"],
+            [0],
+            "true",
+            model_id="mock-model",
+            provider="local-test",
+            keep_workspaces=keep,
+            root=REPO_ROOT,
+        )
+
+
+def test_suite_parser_defaults_for_timeout_and_effort() -> None:
+    required = ["--tasks", SQL_TASK, "--agent-cmd", "true", "--model-id", "m"]
+    args = ab_suite.build_parser().parse_args(
+        [*required, "--provider", "p", "--out", "x.jsonl"]
+    )
+    assert args.agent_timeout_seconds == 300
+    assert args.effort == "medium"
+    assert args.keep_workspaces is None

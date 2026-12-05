@@ -3,14 +3,26 @@
 Invokes ``claude -p`` in strict project-only mode (``--setting-sources project
 --disable-slash-commands --no-session-persistence``) so user-global skills and
 settings never contaminate Baseline or Treatment arms.
+
+The CLI runs with ``--output-format json``. The adapter prints the model's
+final ``result`` text and, when ``POLYGLOT_USAGE_FILE`` is set, appends one
+JSON usage line per call (``cost_usd``, ``input_tokens``, ``output_tokens``,
+``duration_ms``) so the trial driver can sum builder spend.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
+import sys
+import time
 from pathlib import Path
+
+USAGE_FILE_ENV = "POLYGLOT_USAGE_FILE"
+EFFORT_ENV = "EVAL_EFFORT"
+DEFAULT_EFFORT = "medium"
 
 
 def build_prompt_text(workspace: Path, feedback_file: Path | None, attempt: int) -> str:
@@ -38,11 +50,114 @@ def build_prompt_text(workspace: Path, feedback_file: Path | None, attempt: int)
     return "\n\n---\n\n".join(parts)
 
 
+def _count(value: object) -> int | None:
+    """Return ``value`` when it is a non-negative int (not a bool), else None."""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _result_payload(stdout: str) -> dict[str, object] | None:
+    """Return the CLI's final result object from its JSON stdout, or None."""
+    try:
+        parsed: object = json.loads(stdout)
+    except ValueError:
+        return None
+    if isinstance(parsed, dict):
+        return parsed
+    # Some CLI modes print a list of events; the final result is the last one.
+    if isinstance(parsed, list):
+        for item in reversed(parsed):
+            if isinstance(item, dict) and "result" in item:
+                return item
+    return None
+
+
+def parse_cli_output(stdout: str, elapsed_ms: int) -> tuple[str, dict[str, object]]:
+    """Split ``claude --output-format json`` stdout into result text and usage.
+
+    Missing or unparsable JSON never raises: the raw stdout is returned as the
+    text and the usage line has ``cost_usd`` null and zero tokens.
+
+    Args:
+        stdout: Everything the CLI printed to stdout.
+        elapsed_ms: Wall-clock time the adapter measured for the call, used
+            when the CLI does not report ``duration_ms``.
+
+    Returns:
+        ``(text, usage)``, where ``usage`` has the keys ``cost_usd``,
+        ``input_tokens``, ``output_tokens``, and ``duration_ms``.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(N), where N is the stdout length.
+
+    Space complexity:
+        O(N) for the parsed JSON.
+    """
+    payload = _result_payload(stdout)
+    if payload is None:
+        return stdout, {
+            "cost_usd": None,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "duration_ms": elapsed_ms,
+        }
+    raw_cost = payload.get("total_cost_usd")
+    cost = (
+        float(raw_cost)
+        if isinstance(raw_cost, (int, float))
+        and not isinstance(raw_cost, bool)
+        and raw_cost >= 0
+        else None
+    )
+    raw_usage = payload.get("usage")
+    tokens = raw_usage if isinstance(raw_usage, dict) else {}
+    duration = _count(payload.get("duration_ms"))
+    result = payload.get("result")
+    return (result if isinstance(result, str) else stdout), {
+        "cost_usd": cost,
+        "input_tokens": _count(tokens.get("input_tokens")) or 0,
+        "output_tokens": _count(tokens.get("output_tokens")) or 0,
+        "duration_ms": duration if duration is not None else elapsed_ms,
+    }
+
+
+def append_usage_line(usage: dict[str, object], usage_file: Path) -> None:
+    """Append one JSON usage line to ``usage_file``, creating parents.
+
+    Args:
+        usage: Usage mapping from ``parse_cli_output``.
+        usage_file: JSONL file the trial driver reads after the trial.
+
+    Returns:
+        None.
+
+    Raises:
+        OSError: If the file cannot be written.
+
+    Time complexity:
+        O(1).
+
+    Space complexity:
+        O(1).
+    """
+    usage_file.parent.mkdir(parents=True, exist_ok=True)
+    with usage_file.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(usage) + "\n")
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build CLI argument parser for ``claude-trial-agent.py``."""
     parser = argparse.ArgumentParser(description="Claude CLI trial agent adapter.")
     parser.add_argument("--model", default="claude-haiku-5-5")
-    parser.add_argument("--effort", default="low")
+    parser.add_argument(
+        "--effort",
+        default=os.environ.get(EFFORT_ENV) or DEFAULT_EFFORT,
+        help=f"reasoning effort (default: ${EFFORT_ENV}, else {DEFAULT_EFFORT})",
+    )
     return parser
 
 
@@ -62,22 +177,37 @@ def main(argv: list[str] | None = None) -> int:
         args.model,
         "--effort",
         args.effort,
+        "--output-format",
+        "json",
         "--setting-sources",
         "project",
         "--disable-slash-commands",
         "--no-session-persistence",
         "--allowedTools",
         "Read,Write,Edit,Bash,Glob,Grep",
+        # The builder may act freely, but only inside its own trial workspace.
         "--permission-mode",
         "bypassPermissions",
     ]
-    proc = subprocess.run(  # noqa: S603
-        cmd,
-        input=prompt_text,
-        cwd=workspace,
-        text=True,
-        check=False,
-    )
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(  # noqa: S603
+            cmd,
+            input=prompt_text,
+            cwd=workspace,
+            text=True,
+            stdout=subprocess.PIPE,
+            check=False,
+        )
+    except FileNotFoundError:
+        print("error: claude CLI not found on PATH", file=sys.stderr)
+        return 127
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    text, usage = parse_cli_output(proc.stdout, elapsed_ms)
+    print(text)
+    usage_env = os.environ.get(USAGE_FILE_ENV)
+    if usage_env:
+        append_usage_line(usage, Path(usage_env))
     return proc.returncode
 
 

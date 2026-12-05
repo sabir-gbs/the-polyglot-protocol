@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -29,6 +30,23 @@ from types import ModuleType
 ROOT = Path(__file__).resolve().parents[1]
 MAX_REPAIRS = 3
 DEFAULT_AGENT_TIMEOUT_S = 300
+DEFAULT_EFFORT = "medium"
+# The agent appends one JSON usage line per model call to this file.
+USAGE_FILE_ENV = "POLYGLOT_USAGE_FILE"
+DOCKER_USAGE_PATH = "/tmp/usage.jsonl"  # noqa: S108
+USAGE_COUNT_KEYS: tuple[str, ...] = ("input_tokens", "output_tokens", "duration_ms")
+# Build output and tool caches left out of kept workspaces (not the submission).
+KEEP_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        "target",
+    }
+)
 DOCKER_MEMORY = "4g"
 DOCKER_PIDS_LIMIT = 512
 DOCKER_CPUS = "2"
@@ -51,6 +69,7 @@ DOCKER_EVAL_ENV: tuple[str, ...] = (
     "EVAL_TEMPERATURE",
     "EVAL_MAX_OUTPUT_TOKENS",
     "EVAL_SEED",
+    "EVAL_EFFORT",
 )
 
 
@@ -284,13 +303,19 @@ def _format_agent_command(
     prompt: Path,
     feedback: Path,
     attempt: int,
+    effort: str = DEFAULT_EFFORT,
 ) -> list[str]:
-    """Expand ``{workspace}``, ``{prompt}``, ``{feedback}``, ``{attempt}`` safely."""
+    """Expand the agent command template's placeholders safely.
+
+    Placeholders: ``{workspace}``, ``{prompt}``, ``{feedback}``, ``{attempt}``,
+    and ``{effort}``.
+    """
     rendered = template.format(
         workspace=shlex.quote(str(workspace)),
         prompt=shlex.quote(str(prompt)),
         feedback=shlex.quote(str(feedback)),
         attempt=attempt,
+        effort=shlex.quote(effort),
     )
     return shlex.split(rendered)
 
@@ -405,6 +430,7 @@ def build_docker_sandbox_cmd(
     user: str | None = None,
     read_only_mounts: list[Path] | None = None,
     forward_env: list[str] | None = None,
+    usage_file: Path | None = None,
     memory: str = DOCKER_MEMORY,
     pids_limit: int = DOCKER_PIDS_LIMIT,
     cpus: str = DOCKER_CPUS,
@@ -429,6 +455,8 @@ def build_docker_sandbox_cmd(
         user: ``uid:gid`` to run as; defaults to the invoking host user.
         read_only_mounts: Host paths mounted read-only at the same path.
         forward_env: Environment variable names to forward by name.
+        usage_file: Existing host usage JSONL file, mounted writable at
+            ``/tmp/usage.jsonl`` and named in ``POLYGLOT_USAGE_FILE``.
         memory: Memory and memory+swap limit.
         pids_limit: Maximum process count.
         cpus: CPU quota.
@@ -457,6 +485,9 @@ def build_docker_sandbox_cmd(
     cmd += _bind(feedback_file.resolve(), "/tmp/feedback.txt", read_only=True)  # noqa: S108
     for mount in read_only_mounts or []:
         cmd += _bind(mount, str(mount), read_only=True)
+    if usage_file is not None:
+        cmd += _bind(usage_file.resolve(), DOCKER_USAGE_PATH, read_only=False)
+        cmd += ["-e", f"{USAGE_FILE_ENV}={DOCKER_USAGE_PATH}"]
     for name in forward_env or []:
         cmd += ["-e", name]
     return [
@@ -527,6 +558,155 @@ def _build_agent_env(
     return env, forward
 
 
+def _usage_line(raw: str) -> tuple[float | None, list[int]] | None:
+    """Parse one usage JSONL line into ``(cost_usd, counts)``.
+
+    ``counts`` follows ``USAGE_COUNT_KEYS``. Returns None when the line is not
+    a usage object with non-negative counts and a non-negative or null cost.
+    """
+    try:
+        line: object = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(line, dict):
+        return None
+    counts: list[int] = []
+    for key in USAGE_COUNT_KEYS:
+        value = line.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        counts.append(value)
+    cost = line.get("cost_usd")
+    if cost is None:
+        return None, counts
+    if isinstance(cost, bool) or not isinstance(cost, (int, float)) or cost < 0:
+        return None
+    return float(cost), counts
+
+
+def summarize_usage(usage_file: Path) -> dict[str, object] | None:
+    """Sum the per-call usage lines an agent wrote during one trial.
+
+    Lines that are not valid usage objects are skipped. ``cost_usd`` is null
+    when any counted call had an unknown cost, because a partial sum would
+    understate spend.
+
+    Args:
+        usage_file: JSONL file named by ``POLYGLOT_USAGE_FILE``.
+
+    Returns:
+        ``{"cost_usd", "input_tokens", "output_tokens", "duration_ms",
+        "calls"}``, or None when the file is missing or holds no valid line.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(N), where N is the file size.
+
+    Space complexity:
+        O(N) for the file text.
+    """
+    if not usage_file.is_file():
+        return None
+    totals = [0] * len(USAGE_COUNT_KEYS)
+    cost_total: float | None = 0.0
+    calls = 0
+    for raw in usage_file.read_text(encoding="utf-8").splitlines():
+        parsed = _usage_line(raw) if raw.strip() else None
+        if parsed is None:
+            continue
+        cost, counts = parsed
+        calls += 1
+        totals = [a + b for a, b in zip(totals, counts, strict=True)]
+        # One unknown cost makes the trial's total unknown.
+        cost_total = None if cost is None or cost_total is None else cost_total + cost
+    if calls == 0:
+        return None
+    return {
+        "cost_usd": None if cost_total is None else round(cost_total, 6),
+        **dict(zip(USAGE_COUNT_KEYS, totals, strict=True)),
+        "calls": calls,
+    }
+
+
+def record_timed_out_call(usage_file: Path, timeout_seconds: int) -> None:
+    """Append an unknown-cost usage line for an agent call killed by timeout.
+
+    The killed agent never wrote its own line, but the model may still have
+    billed for the call, so the trial's cost must read as unknown, not low.
+
+    Args:
+        usage_file: Trial usage JSONL file.
+        timeout_seconds: Timeout that ended the call, recorded as its duration.
+
+    Returns:
+        None.
+
+    Raises:
+        OSError: If the file cannot be written.
+
+    Time complexity:
+        O(1).
+
+    Space complexity:
+        O(1).
+    """
+    line = {
+        "cost_usd": None,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "duration_ms": timeout_seconds * 1000,
+    }
+    # Start on a fresh line if the killed agent left a half-written one.
+    text = usage_file.read_text(encoding="utf-8") if usage_file.is_file() else ""
+    lead = "\n" if text and not text.endswith("\n") else ""
+    with usage_file.open("a", encoding="utf-8") as fh:
+        fh.write(lead + json.dumps(line) + "\n")
+
+
+def _ignore_build_dirs(directory: str, names: list[str]) -> set[str]:
+    """``copytree`` ignore hook: skip real build/cache dirs, keep symlinks."""
+    base = Path(directory)
+    return {
+        name
+        for name in names
+        if name in KEEP_SKIP_DIRS
+        and (base / name).is_dir()
+        and not (base / name).is_symlink()
+    }
+
+
+def keep_workspace_copy(workspace: Path, dest: Path) -> None:
+    """Copy a finished trial workspace to ``dest`` for later measurement.
+
+    Symlinks (such as a shared ``node_modules``) are copied as links, and
+    build output and tool caches (``target/``, ``__pycache__/``, ...) are left
+    out because they are not part of the submission.
+
+    Args:
+        workspace: Trial workspace after the last agent attempt.
+        dest: Destination directory; must not exist yet.
+
+    Returns:
+        None.
+
+    Raises:
+        FileExistsError: If ``dest`` already exists.
+
+    Time complexity:
+        O(B), where B is the copied byte size.
+
+    Space complexity:
+        O(B) on disk.
+    """
+    if dest.exists():
+        msg = f"error: keep-workspace destination already exists: {dest}"
+        raise FileExistsError(msg)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(workspace, dest, symlinks=True, ignore=_ignore_build_dirs)
+
+
 def run_single_trial(
     task_id: str,
     arm: str,
@@ -544,6 +724,8 @@ def run_single_trial(
     docker_image: str | None = None,
     docker_network: str = "none",
     isolation: str = "home",
+    effort: str = DEFAULT_EFFORT,
+    keep_workspace: Path | None = None,
     root: Path = ROOT,
 ) -> dict[str, object]:
     """Execute one isolated trial (1 initial attempt + up to ``max_repairs``).
@@ -552,25 +734,37 @@ def run_single_trial(
         task_id: Task identifier under ``evals/tasks/``.
         arm: ``baseline`` or ``treatment``.
         agent_cmd: Command template executed in the workspace; receives
-            ``EVAL_PROMPT_FILE``, ``EVAL_FEEDBACK_FILE``, ``EVAL_ATTEMPT``, and
-            isolated ``HOME`` / ``XDG_CONFIG_HOME`` / ``CODEX_HOME``.
+            ``EVAL_PROMPT_FILE``, ``EVAL_FEEDBACK_FILE``, ``EVAL_ATTEMPT``,
+            ``EVAL_EFFORT``, ``POLYGLOT_USAGE_FILE``, and isolated ``HOME`` /
+            ``XDG_CONFIG_HOME`` / ``CODEX_HOME``.
         model_id: Model identifier for provenance.
         provider: Model provider for provenance.
         cohort: Model size cohort.
         temperature: Sampling temperature.
         max_output_tokens: Output token budget.
         seed: Optional seed.
+        pair_id: Optional ``<task>:seed-<n>`` key shared by paired arms.
         max_repairs: Maximum repair iterations (capped at 3).
+        agent_timeout_seconds: Wall-clock limit for each agent attempt.
+        docker_image: Optional sandbox image.
+        docker_network: Sandbox network mode.
+        isolation: ``home`` or ``cli-native`` (``docker`` when sandboxed).
+        effort: Builder reasoning effort, exported as ``EVAL_EFFORT`` and the
+            ``{effort}`` template placeholder.
+        keep_workspace: Optional directory that receives a copy of the final
+            workspace; it must not exist yet.
         root: Repository root directory.
 
     Returns:
         Final ``EvalRecord`` dictionary with truthful ``initial_attempt_passed``
-        and ``repair_iterations``.
+        and ``repair_iterations``, plus ``usage`` summed over every agent call
+        (null when the agent wrote no usage line).
 
     Raises:
         ValueError: If ``max_repairs`` exceeds 3.
         RuntimeError: If grader-owned files change during an agent attempt or
             the trial emits a schema-invalid record.
+        FileExistsError: If ``keep_workspace`` already exists.
 
     Time complexity:
         O(R * T), where R <= 4 attempts and T is agent + grading runtime.
@@ -594,6 +788,9 @@ def run_single_trial(
         isolated_home.mkdir()
         feedback_file = tmp_root / "feedback.txt"
         feedback_file.write_text("", encoding="utf-8")
+        # Outside the workspace, so usage lines are never graded or blinded.
+        usage_file = tmp_root / "usage.jsonl"
+        usage_file.write_text("", encoding="utf-8")
 
         ctx = runner.provision_workspace(
             task_id, arm, workspace, context_out=context_file, root=root
@@ -616,9 +813,11 @@ def run_single_trial(
                 "EVAL_TEMPERATURE": str(temperature),
                 "EVAL_MAX_OUTPUT_TOKENS": str(max_output_tokens),
                 **({"EVAL_SEED": str(seed)} if seed is not None else {}),
+                "EVAL_EFFORT": effort,
             },
             docker_network=docker_network if docker_image else None,
         )
+        env[USAGE_FILE_ENV] = str(usage_file)
 
         initial_passed: int | None = None
         last_record: dict[str, object] = {}
@@ -635,6 +834,7 @@ def run_single_trial(
                 prompt=prompt_arg,
                 feedback=fb_arg,
                 attempt=attempt,
+                effort=effort,
             )
             container_name: str | None = None
             if docker_image:
@@ -649,14 +849,17 @@ def run_single_trial(
                     container_name=container_name,
                     read_only_mounts=external_symlink_targets(workspace),
                     forward_env=docker_forward,
+                    usage_file=usage_file,
                 )
-            _invoke_agent(
+            _exit_code, timed_out = _invoke_agent(
                 cmd,
                 workspace=workspace,
                 env=env,
                 timeout_seconds=agent_timeout_seconds,
                 container_name=container_name,
             )
+            if timed_out:
+                record_timed_out_call(usage_file, agent_timeout_seconds)
             _assert_grader_files_unchanged(
                 guarded_paths, expected_digest, attempt=attempt, task_id=task_id
             )
@@ -693,10 +896,13 @@ def run_single_trial(
             )
 
         last_record["repair_iterations"] = repairs_used
+        last_record["usage"] = summarize_usage(usage_file)
         inv_errors = grader.validate_record_invariants(last_record)
         if inv_errors:
             msg = f"error: trial emitted schema-invalid record: {inv_errors}"
             raise RuntimeError(msg)
+        if keep_workspace is not None:
+            keep_workspace_copy(workspace, keep_workspace)
         return last_record
 
 
@@ -739,6 +945,17 @@ def build_parser() -> argparse.ArgumentParser:
         default="home",
         help="home=temp HOME isolation; cli-native=rely on CLI --setting-sources flags",
     )
+    parser.add_argument(
+        "--agent-timeout-seconds",
+        type=int,
+        default=DEFAULT_AGENT_TIMEOUT_S,
+        help=f"wall-clock limit per agent attempt (default: {DEFAULT_AGENT_TIMEOUT_S})",
+    )
+    parser.add_argument(
+        "--effort",
+        default=DEFAULT_EFFORT,
+        help=f"builder reasoning effort as EVAL_EFFORT (default: {DEFAULT_EFFORT})",
+    )
     parser.add_argument("--out", type=Path, help="JSONL file to append trial record")
     return parser
 
@@ -761,6 +978,8 @@ def main(argv: list[str] | None = None) -> int:
         docker_image=args.docker_image,
         docker_network=args.docker_network,
         isolation=args.isolation,
+        agent_timeout_seconds=args.agent_timeout_seconds,
+        effort=args.effort,
         root=ROOT,
     )
     if args.out is not None:
