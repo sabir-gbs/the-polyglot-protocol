@@ -45,9 +45,9 @@ that result required three fixes found only once every toolchain ran:
 
 ## Open Items
 
-- The 09b prompt does not disclose that `G3` builds with
-  `AnalysisLevel=latest-recommended`; agents will hit the same CA rules the
-  reference did.
+- Resolved on `fix/eval-prompt-fairness`: the 09b prompt now discloses that
+  `G3` builds with `AnalysisLevel=latest-recommended`, and the command is a
+  public command in `GATES.md`.
 - Residual risk documented in `docs/evals/small-model-benchmarks.md`: in-process
   submissions can still read the nonce through obfuscated code, and host-mode
   trials can modify unguarded paths.
