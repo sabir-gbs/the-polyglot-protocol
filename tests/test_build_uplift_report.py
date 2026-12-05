@@ -596,3 +596,24 @@ def test_build_rows_in_spend_ledger_are_not_counted_twice(tmp_path: Path) -> Non
     assert "1 `build` row(s) in `spend.jsonl` ignored" in text
     spend = load_script("uplift-spend.py")
     assert spend.campaign_total([run], 1.0) == pytest.approx(5.0)
+
+
+def test_judged_none_counts_zero_findings_not_auditor_fallback(
+    tmp_path: Path,
+) -> None:
+    run = _make_run(tmp_path)
+    base = {"evidence": "code", "description": "auditor-only nit"}
+    auditor = _review(
+        "t1-s1",
+        "auditor_a",
+        None,
+        findings=[{"severity": "LOW", "side": "A", "location": "x:1", **base}],
+    )
+    # The judge ran and wrote JUDGED NONE: an OK record with no judged items.
+    none_judge = _review("t1-s1", "judge", None, judged=[])
+    _write_jsonl(run / "reviews.jsonl", [auditor, none_judge])
+    text = _build(run)
+    assert "1 pair(s) where the judge found no merged finding (JUDGED NONE)" in text
+    top = text.split("Top 10 findings")[1].split("##")[0]
+    assert "auditor-only nit" not in top
+    assert "No findings recorded." in top

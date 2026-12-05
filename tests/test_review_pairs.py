@@ -154,6 +154,49 @@ def test_valid_judge_output_parses() -> None:
     ]
 
 
+JUDGE_NONE_TEXT = (
+    "Neither auditor found a real defect.\n"
+    "JUDGED NONE\n"
+    "INSIGHT 1 :: A and B both pass every hidden test.\n"
+)
+
+
+def test_judged_none_means_no_merged_finding() -> None:
+    result = _mod().parse_judge_output(JUDGE_NONE_TEXT)
+    assert result.judged == []
+    assert result.insights == [
+        {"rank": 1, "text": "A and B both pass every hidden test."}
+    ]
+
+
+def test_judge_prompt_documents_judged_none() -> None:
+    prompt = (REPO_ROOT / "evals" / "review" / "judge-prompt.md").read_text(
+        encoding="utf-8"
+    )
+    assert "JUDGED NONE" in prompt
+
+
+JUDGE_NONE_MUTATIONS: dict[str, Callable[[str], str]] = {
+    "NONE beside a finding": lambda t: t.replace(
+        "JUDGED NONE\n", "JUDGED NONE\nJUDGED LOW A src/x.py:1 agreed :: nit\n"
+    ),
+    "NONE twice": lambda t: t.replace("JUDGED NONE\n", "JUDGED NONE\nJUDGED NONE\n"),
+    "NONE without insights": lambda t: "\n".join(
+        line for line in t.splitlines() if not line.startswith("INSIGHT")
+    ),
+    "NONE with trailing text": lambda t: t.replace("JUDGED NONE", "JUDGED NONE found"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(JUDGE_NONE_MUTATIONS))
+def test_judged_none_contract_errors(case: str) -> None:
+    mod = _mod()
+    bad = JUDGE_NONE_MUTATIONS[case](JUDGE_NONE_TEXT)
+    assert bad != JUDGE_NONE_TEXT
+    with pytest.raises(mod.ContractError):
+        mod.parse_judge_output(bad)
+
+
 JUDGE_MUTATIONS: dict[str, Callable[[str], str]] = {
     "zero JUDGED lines": lambda t: "\n".join(
         line for line in t.splitlines() if not line.startswith("JUDGED")

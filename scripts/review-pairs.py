@@ -115,6 +115,8 @@ JUDGED_RE = re.compile(
     r"(?P<location>\S+:\d+) (?P<agreement>agreed|sol-only|opus-only) "
     r":: (?P<description>\S.*)$"
 )
+# The judge's explicit "no merged finding" line; it must be the only JUDGED line.
+JUDGED_NONE = "JUDGED NONE"
 INSIGHT_RE = re.compile(r"^INSIGHT (?P<rank>\d+) :: (?P<text>\S.*)$")
 # Arm names and the protocol's name must never reach a reviewer. Substring
 # match on purpose: it also catches "baseline-retry", workspace paths such as
@@ -341,19 +343,22 @@ def _parse_insight(line: str, expected_rank: int) -> dict[str, object]:
 def parse_judge_output(text: str) -> JudgeResult:
     """Parse a judge answer against the judge line contract.
 
-    Contract: one or more ``JUDGED`` lines and 1 to 10 ``INSIGHT`` lines whose
-    ranks run ``1..n`` in order. Other lines are ignored unless they start
-    with a contract keyword, in which case they must parse.
+    Contract: one or more ``JUDGED`` lines, or exactly one ``JUDGED NONE``
+    line (no merged finding) and no other ``JUDGED`` line, plus 1 to 10
+    ``INSIGHT`` lines whose ranks run ``1..n`` in order. Other lines are
+    ignored unless they start with a contract keyword, in which case they
+    must parse.
 
     Args:
         text: The judge's final answer.
 
     Returns:
-        Parsed judged findings and insights.
+        Parsed judged findings (empty for ``JUDGED NONE``) and insights.
 
     Raises:
-        ContractError: On any malformed contract line, no ``JUDGED`` line, or
-            a wrong number or order of ``INSIGHT`` lines.
+        ContractError: On any malformed contract line, no ``JUDGED`` line,
+            ``JUDGED NONE`` next to another ``JUDGED`` line, or a wrong number
+            or order of ``INSIGHT`` lines.
 
     Time complexity:
         O(L), where L is the answer length.
@@ -363,16 +368,22 @@ def parse_judge_output(text: str) -> JudgeResult:
     """
     judged: list[dict[str, str]] = []
     insights: list[dict[str, object]] = []
+    none_lines = 0
     for line in _contract_lines(text, JUDGE_KEYWORD_RE):
-        if line.startswith("JUDGED "):
+        if line == JUDGED_NONE:
+            none_lines += 1
+        elif line.startswith("JUDGED "):
             judged.append(_parse_judged(line))
         elif line.startswith("INSIGHT "):
             insights.append(_parse_insight(line, len(insights) + 1))
         else:
             msg = f"malformed contract line: {line!r}"
             raise ContractError(msg)
-    if not judged:
-        msg = "expected at least one JUDGED line"
+    if none_lines and (judged or none_lines > 1):
+        msg = f"{JUDGED_NONE} must be the only JUDGED line"
+        raise ContractError(msg)
+    if not judged and not none_lines:
+        msg = f"expected at least one JUDGED line (or {JUDGED_NONE})"
         raise ContractError(msg)
     if not 1 <= len(insights) <= MAX_INSIGHTS:
         msg = f"expected 1 to {MAX_INSIGHTS} INSIGHT lines, got {len(insights)}"

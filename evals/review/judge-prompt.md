@@ -51,6 +51,7 @@ tables, or code fences, and do not add any other decoration.
 
 ```text
 JUDGED <CRITICAL|HIGH|MEDIUM|LOW> <A|B> <path>:<line> <agreed|sol-only|opus-only> :: <description>
+JUDGED NONE
 INSIGHT <rank> :: <one sentence>
 ```
 
@@ -58,6 +59,9 @@ Rules:
 
 - At least one `JUDGED` line. `<path>` is relative to that version's folder
   and has no spaces. The description follows ` :: ` on the same line.
+- When no finding survives the merge and your checks, write the single line
+  `JUDGED NONE` instead, and no other `JUDGED` line. Do not invent a finding
+  to fill the list.
 - Between 1 and 10 `INSIGHT` lines, ranked `1`, `2`, `3`, and so on, in that
   order with no gaps.
 - Do not start any other line with `JUDGED` or `INSIGHT`.

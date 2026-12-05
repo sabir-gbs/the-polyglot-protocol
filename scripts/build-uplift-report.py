@@ -788,6 +788,14 @@ def _findings(reviews: list[Record], mappings: dict[str, dict[str, str]]) -> lis
     if not top:
         lines.append("No findings recorded.")
     lines += [f"- {entry}" for entry in top]
+    judges = _ok_reviews(reviews, ("judge",))
+    none_pairs = sorted({_str(r.get("pair_id")) for r in judges if not r.get("judged")})
+    if none_pairs:
+        lines += [
+            "",
+            f"{len(none_pairs)} pair(s) where the judge found no merged finding "
+            f"(JUDGED NONE): {', '.join(none_pairs)}.",
+        ]
     lines += _insights(reviews, mappings)
     return [*lines, ""]
 
@@ -795,11 +803,16 @@ def _findings(reviews: list[Record], mappings: dict[str, dict[str, str]]) -> lis
 def _top_findings(
     reviews: list[Record], mappings: dict[str, dict[str, str]]
 ) -> list[str]:
-    """Return the top findings, most severe first, as report lines."""
+    """Return the top findings, most severe first, as report lines.
+
+    The judge's merged findings are used whenever a judge review is OK, even
+    when every judge wrote ``JUDGED NONE`` (zero findings); auditor findings
+    are used only when no judge review is OK.
+    """
     judge = _ok_reviews(reviews, ("judge",))
     source_key, source = (
         ("judged", judge)
-        if any(r.get("judged") for r in judge)
+        if judge
         else (
             "findings",
             _ok_reviews(reviews, AUDITOR_ROLES),
