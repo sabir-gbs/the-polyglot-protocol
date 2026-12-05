@@ -538,3 +538,8 @@ def test_suite_parser_defaults_for_timeout_and_effort() -> None:
     assert args.agent_timeout_seconds == 300
     assert args.effort == "medium"
     assert args.keep_workspaces is None
+
+
+def test_harness_version_marks_usage_and_edge_case_fields() -> None:
+    # Records with ``usage`` and ``edge_cases`` come from harness 2.2.0 or later.
+    assert grader.HARNESS_VERSION == "2.2.0"

@@ -31,7 +31,7 @@ from typing import NotRequired, TypedDict, TypeGuard
 
 ROOT = Path(__file__).resolve().parents[1]
 EVALS_DIR = ROOT / "evals" / "tasks"
-HARNESS_VERSION = "2.1.0"
+HARNESS_VERSION = "2.2.0"
 
 
 def load_expected_eval_tasks(root: Path = ROOT) -> frozenset[str]:
