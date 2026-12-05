@@ -41,7 +41,7 @@ When several statuses apply, the first one in this list is returned:
    `out_cap == 0`, and `err_offset` may always be `NULL`.
 2. `B64_ERR_OVERFLOW`: a size the call depends on does not fit in `size_t`.
    For the update functions this includes the number of held bytes or
-   symbols plus `in_len`.
+   symbols plus `in_len`, and the required capacity computed from that sum.
 3. `B64_ERR_BUFFER_TOO_SMALL`: `out_cap` is below the call's required
    capacity (defined per function below). `*out_len` is then set to that
    required capacity.
@@ -151,7 +151,7 @@ reuse.
   `out` are the same address.
 
 The status, `*out_len`, `*err_offset`, and output bytes must be the same as
-with separate buffers. No other overlap between `in` and `out` is supported,
+with separate buffers. A refused call leaves the buffer unchanged. No other overlap between `in` and `out` is supported,
 and the streaming functions are never called with overlapping buffers.
 
 ### Examples
