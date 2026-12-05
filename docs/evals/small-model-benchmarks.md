@@ -185,6 +185,7 @@ generalization from worked-example transfer).
 | `11-python-cron-window` | held-out | `python.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 | `12-rust-kv-wal` | held-out | `rust.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 | `13-ts-rate-limiter` | held-out | `typescript.md`, `nodejs.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `15-rust-text-diff` | held-out | `rust.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 
 ## Benchmark Status
 

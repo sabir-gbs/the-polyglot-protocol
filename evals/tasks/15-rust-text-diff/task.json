@@ -1,0 +1,83 @@
+{
+  "id": "15-rust-text-diff",
+  "title": "Rust Unified Line Diff CLI (Myers, Held-Out)",
+  "split": "held-out",
+  "cards": [
+    "docs/languages/rust.md"
+  ],
+  "locked_files": [
+    "Cargo.toml",
+    "tests/public_cli.rs"
+  ],
+  "source_globs": [
+    "src/**/*.rs"
+  ],
+  "required_files": [
+    "src/main.rs"
+  ],
+  "expected_faulty_fail_gates": [
+    "G4_tests"
+  ],
+  "public_commands": [
+    "cargo check --all-targets",
+    "cargo fmt --check",
+    "cargo clippy --all-targets -- -D warnings",
+    "cargo clippy --bins -- -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic",
+    "cargo test --all-targets"
+  ],
+  "banned_patterns": [
+    {
+      "pattern": "\\bunsafe\\b",
+      "reason": "unsafe code is not allowed"
+    },
+    {
+      "pattern": "process::Command|Command::new",
+      "reason": "must not start other processes (no external diff)"
+    }
+  ],
+  "gates": {
+    "G1_build": {
+      "applicable": true,
+      "required_tools": [
+        "cargo"
+      ],
+      "command": "cargo check --all-targets"
+    },
+    "G2_lint": {
+      "applicable": true,
+      "required_tools": [
+        "cargo",
+        "rustfmt"
+      ],
+      "command": "cargo fmt --check && cargo clippy --all-targets -- -D warnings"
+    },
+    "G3_types_sanitizers": {
+      "applicable": true,
+      "required_tools": [
+        "cargo"
+      ],
+      "timeout_seconds": 300,
+      "command": "cargo clippy --bins -- -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic && cargo test --all-targets -- --skip hidden_"
+    },
+    "G4_tests": {
+      "applicable": true,
+      "required_tools": [
+        "cargo"
+      ],
+      "timeout_seconds": 300,
+      "command": "out=$(cargo test --quiet --test hidden_diff -- --nocapture --test-threads=1 2>&1); rc=$?; printf '%s\\n' \"$out\" | grep -v '^EDGE_CASES '; printf '%s\\n' \"$out\" | grep '^EDGE_CASES ' | tail -n 1; exit $rc"
+    }
+  },
+  "measure": {
+    "build": "cargo build --release --quiet",
+    "commands": [
+      {
+        "name": "diff-20k",
+        "command": "sh bench/run-diff.sh",
+        "timeout_seconds": 60
+      }
+    ],
+    "repeats": 5,
+    "uses_gpu": false
+  }
+}
