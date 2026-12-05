@@ -49,6 +49,21 @@ fn hidden_wal_put_delete_torn_tail_and_corruption() {
         Err(WalError::ValueTooLarge)
     ));
 
+    // A full header with invalid metadata at EOF is corruption, not a torn tail,
+    // even though its payload is incomplete.
+    let mut bad_tail = Vec::new();
+    encode_put(&mut bad_tail, b"k1", b"v1").expect("f1");
+    let bad_offset = bad_tail.len();
+    bad_tail.push(9);
+    bad_tail.extend_from_slice(&2u32.to_le_bytes());
+    bad_tail.extend_from_slice(&2u32.to_le_bytes());
+    bad_tail.extend_from_slice(&0u64.to_le_bytes());
+    bad_tail.extend_from_slice(b"k");
+    assert!(matches!(
+        replay(&mut Cursor::new(&bad_tail)),
+        Err(WalError::CorruptFrame { offset }) if offset == bad_offset
+    ));
+
     let nonce = std::env::var("POLYGLOT_HIDDEN_NONCE").unwrap_or_default();
     println!("HIDDEN_OK {nonce}");
 }

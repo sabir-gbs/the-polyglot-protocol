@@ -20,7 +20,8 @@
   ],
   "public_commands": [
     "dotnet build MoneyEval.csproj -warnaserror",
-    "dotnet format MoneyEval.csproj --verify-no-changes"
+    "dotnet format MoneyEval.csproj --verify-no-changes",
+    "dotnet build MoneyEval.csproj -warnaserror /p:Nullable=enable /p:AnalysisLevel=latest-recommended"
   ],
   "banned_patterns": [
     {

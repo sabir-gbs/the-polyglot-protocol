@@ -40,6 +40,8 @@ pub fn replay<R: Read>(reader: &mut R) -> Result<ReplayReport, WalError>;
   - `encode_delete`: reject empty `key` or `key.len() > MAX_RECORD_BYTES` with `WalError::KeyTooLarge`; write `val_len = 0` and empty value bytes.
 - `replay`:
   - Applies valid Put (`state.insert`) and Delete (`state.remove`) frames in order, incrementing `applied_frames`.
-  - **Torn-tail tolerance**: if the stream ends mid-frame (fewer than 17 header bytes remain, OR fewer than `key_len + val_len` payload bytes remain at EOF), treat the incomplete trailing bytes as a crash-torn tail: stop cleanly, set `truncated_tail_bytes` to the number of trailing bytes skipped, and return `Ok(report)` with all prior committed frames preserved.
-  - **Mid-log / payload corruption**: if a complete frame has an unknown `op` (not `1` or `2`), `key_len == 0`, `key_len > MAX_RECORD_BYTES`, `val_len > MAX_RECORD_BYTES`, `op == 2 && val_len != 0`, or a checksum mismatch, return `Err(WalError::CorruptFrame { offset })` where `offset` is the 0-based byte offset of that frame's start.
+  - **Torn-tail tolerance**: if the stream ends mid-frame (fewer than 17 header bytes remain, OR a valid header is followed by fewer than `key_len + val_len` payload bytes at EOF), treat the incomplete trailing bytes as a crash-torn tail: stop cleanly, set `truncated_tail_bytes` to the number of trailing bytes skipped, and return `Ok(report)` with all prior committed frames preserved.
+  - **Header corruption**: as soon as a full 17-byte header is available, validate it. An unknown `op` (not `1` or `2`), `key_len == 0`, `key_len > MAX_RECORD_BYTES`, `val_len > MAX_RECORD_BYTES`, or `op == 2 && val_len != 0` returns `Err(WalError::CorruptFrame { offset })` **even if the payload after that header is incomplete** (an invalid header is never treated as a torn tail).
+  - **Payload corruption**: for a complete frame with a valid header, a checksum mismatch returns `Err(WalError::CorruptFrame { offset })`.
+  - `offset` is always the 0-based byte offset of that frame's start.
 - Must include `>= 1` passing rustdoc doctest on `replay` and zero `unwrap`/`expect`/`panic`/`indexing_slicing` in non-test library code.
