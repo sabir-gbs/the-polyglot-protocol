@@ -1,0 +1,187 @@
+"""Tests for ``scripts/measure-submission.py`` and the ``measure`` manifest block."""
+
+from __future__ import annotations
+
+import json
+import shlex
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from conftest import load_script
+
+ms = load_script("measure-submission.py")
+vlg = load_script("validate-language-guidance.py")
+
+PY = json.dumps(sys.executable)
+
+
+def make_task(
+    tmp_path: Path, commands: list[dict[str, Any]], **extra: Any
+) -> tuple[Path, Path]:
+    task_dir = tmp_path / "task"
+    (task_dir / "scaffold").mkdir(parents=True)
+    (task_dir / "bench").mkdir()
+    measure: dict[str, Any] = {"commands": commands, "repeats": 5, "uses_gpu": False}
+    measure.update(extra)
+    manifest = {"id": "t", "locked_files": [], "measure": measure}
+    (task_dir / "task.json").write_text(json.dumps(manifest), encoding="utf-8")
+    submission = tmp_path / "sub"
+    submission.mkdir()
+    return task_dir, submission
+
+
+def run(task_dir: Path, submission: Path) -> list[dict[str, Any]]:
+    records = ms.measure_submission(
+        task_dir, submission, arm="baseline", pair_id="p1", seed=1, model_id="m"
+    )
+    return [dict(r) for r in records]
+
+
+def cmd(code: str, timeout: int = 30, name: str = "c") -> dict[str, Any]:
+    quoted = shlex.quote(code)
+    return {
+        "name": name,
+        "command": f"{PY} -c {quoted}",
+        "timeout_seconds": timeout,
+    }
+
+
+def test_records_median_min_max_for_each_metric(tmp_path: Path) -> None:
+    code = (
+        "b = bytearray(50*1024*1024); b[::4096] = b'x'*len(b[::4096]); "
+        "print('KPI ops 1000 ops/s')"
+    )
+    task_dir, sub = make_task(tmp_path, [cmd(code)])
+    (rec,) = run(task_dir, sub)
+    assert rec["status"] == "OK"
+    assert rec["repeats"] == 5
+    assert rec["max_rss_kib"]["median"] >= 40000
+    assert rec["kpis"]["ops"] == {"median": 1000.0, "unit": "ops/s"}
+    assert set(rec["wall_s"]) == {"median", "min", "max"}
+    assert rec["gpu_mem_mib"] is None
+    assert rec["task_id"] == "t"
+    assert rec["arm"] == "baseline"
+
+
+def test_peak_rss_is_isolated_per_repeat(tmp_path: Path) -> None:
+    code = (
+        "import pathlib\n"
+        "p = pathlib.Path('count.txt')\n"
+        "n = int(p.read_text()) + 1 if p.exists() else 1\n"
+        "p.write_text(str(n))\n"
+        "size = 200 if n == 1 else 1\n"
+        "b = bytearray(size*1024*1024); b[::4096] = b'x'*len(b[::4096])\n"
+    )
+    task_dir, sub = make_task(tmp_path, [cmd(code)])
+    (rec,) = run(task_dir, sub)
+    assert rec["status"] == "OK"
+    assert rec["max_rss_kib"]["max"] >= 150000
+    assert rec["max_rss_kib"]["median"] < 100000
+
+
+def test_failed_repeat_is_recorded_not_timed(tmp_path: Path) -> None:
+    code = (
+        "import pathlib, sys\n"
+        "p = pathlib.Path('count.txt')\n"
+        "n = int(p.read_text()) + 1 if p.exists() else 1\n"
+        "p.write_text(str(n))\n"
+        "sys.exit(1 if n == 3 else 0)\n"
+    )
+    task_dir, sub = make_task(tmp_path, [cmd(code)])
+    (rec,) = run(task_dir, sub)
+    assert rec["status"] == "FAILED"
+    assert "exit code 1" in str(rec["error"])
+    assert rec["wall_s"] is None
+    assert rec["cpu_s"] is None
+    assert rec["max_rss_kib"] is None
+
+
+def test_timeout_is_failed(tmp_path: Path) -> None:
+    task_dir, sub = make_task(
+        tmp_path, [cmd("import time; time.sleep(30)", timeout=1)], repeats=2
+    )
+    (rec,) = run(task_dir, sub)
+    assert rec["status"] == "FAILED"
+    assert "timeout" in str(rec["error"])
+    assert rec["wall_s"] is None
+
+
+def test_build_failure_skips_commands(tmp_path: Path) -> None:
+    task_dir, sub = make_task(
+        tmp_path,
+        [cmd("pass", name="a"), cmd("pass", name="b")],
+        build=f"{PY} -c \"import sys; print('boom'); sys.exit(2)\"",
+    )
+    records = run(task_dir, sub)
+    assert [r["status"] for r in records] == ["SKIPPED", "SKIPPED"]
+    assert all("build" in str(r["error"]) for r in records)
+    assert all(r["wall_s"] is None for r in records)
+
+
+def test_task_without_measure_returns_no_records(tmp_path: Path) -> None:
+    task_dir, sub = make_task(tmp_path, [])
+    (task_dir / "task.json").write_text('{"id": "t"}', encoding="utf-8")
+    assert run(task_dir, sub) == []
+
+
+def test_bench_and_locked_files_are_copied(tmp_path: Path) -> None:
+    check = (
+        "import pathlib; assert pathlib.Path('bench/a.txt').exists(); "
+        "assert pathlib.Path('lock.txt').read_text() == 'good'"
+    )
+    task_dir, sub = make_task(tmp_path, [cmd(check)], repeats=1)
+    (task_dir / "bench" / "a.txt").write_text("x", encoding="utf-8")
+    (task_dir / "scaffold" / "lock.txt").write_text("good", encoding="utf-8")
+    manifest = json.loads((task_dir / "task.json").read_text(encoding="utf-8"))
+    manifest["locked_files"] = ["lock.txt"]
+    (task_dir / "task.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (sub / "lock.txt").write_text("tampered", encoding="utf-8")
+    (rec,) = run(task_dir, sub)
+    assert rec["status"] == "OK", rec["error"]
+
+
+def test_gpu_memory_sampled_with_mock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_dir, sub = make_task(
+        tmp_path, [cmd("import time; time.sleep(0.6)")], repeats=1, uses_gpu=True
+    )
+    monkeypatch.setattr(ms, "query_gpu_processes", lambda: {4242: 321})
+    monkeypatch.setattr(ms, "process_tree", lambda root_pid: {root_pid, 4242})
+    (rec,) = run(task_dir, sub)
+    assert rec["gpu_mem_mib"] == {"median": 321.0, "min": 321.0, "max": 321.0}
+
+
+def test_missing_nvidia_smi_records_null_and_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_dir, sub = make_task(tmp_path, [cmd("pass")], repeats=1, uses_gpu=True)
+    monkeypatch.setattr(ms, "query_gpu_processes", lambda: None)
+    (rec,) = run(task_dir, sub)
+    assert rec["status"] == "OK"
+    assert rec["gpu_mem_mib"] is None
+    assert "nvidia-smi" in str(rec["error"])
+
+
+def test_manifest_measure_block_is_validated() -> None:
+    good: dict[str, object] = {
+        "commands": [{"name": "a", "command": "x", "timeout_seconds": 5}],
+        "repeats": 3,
+        "uses_gpu": False,
+    }
+    check = vlg._validate_measure_block
+    assert check("t", good) == []
+    assert any("repeats" in e for e in check("t", {**good, "repeats": 0}))
+    assert any("commands" in e for e in check("t", {**good, "commands": []}))
+    dup = [
+        {"name": "a", "command": "x", "timeout_seconds": 5},
+        {"name": "a", "command": "y", "timeout_seconds": 5},
+    ]
+    assert any("duplicate" in e for e in check("t", {**good, "commands": dup}))
+    assert any("uses_gpu" in e for e in check("t", {**good, "uses_gpu": "no"}))
+    errors = vlg._validate_eval_manifest(
+        vlg.ROOT, "01-python-ledger-cli", {"id": "01-python-ledger-cli", "measure": 5}
+    )[0]
+    assert any("measure must be" in e for e in errors)

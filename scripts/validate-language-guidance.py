@@ -703,11 +703,61 @@ def _validate_manifest_lists(task_id: str, manifest: dict[str, object]) -> list[
     return errors
 
 
+def _validate_measure_commands(task_id: str, raw_commands: object) -> list[str]:
+    """Validate ``measure.commands``: non-empty, unique names, timeouts."""
+    if not isinstance(raw_commands, list) or not raw_commands:
+        return [f"eval task {task_id}: measure.commands must be a non-empty list"]
+    errors: list[str] = []
+    seen: set[str] = set()
+    for entry in raw_commands:
+        if not isinstance(entry, dict):
+            errors.append(f"eval task {task_id}: measure.commands entries are objects")
+            continue
+        name = entry.get("name")
+        command = entry.get("command")
+        timeout = entry.get("timeout_seconds")
+        if not isinstance(name, str) or not name.strip():
+            errors.append(f"eval task {task_id}: measure command needs a name")
+        elif name in seen:
+            errors.append(f"eval task {task_id}: duplicate measure command name {name}")
+        else:
+            seen.add(name)
+        if not isinstance(command, str) or not command.strip():
+            errors.append(
+                f"eval task {task_id}: measure command {name!r} needs command"
+            )
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout < 1:
+            errors.append(
+                f"eval task {task_id}: measure command {name!r} "
+                "timeout_seconds must be a positive integer"
+            )
+    return errors
+
+
+def _validate_measure_block(task_id: str, raw_measure: object) -> list[str]:
+    """Validate the optional ``measure`` block of a task manifest."""
+    if not isinstance(raw_measure, dict):
+        return [f"eval task {task_id}: measure must be a JSON object"]
+    errors: list[str] = []
+    build = raw_measure.get("build")
+    if build is not None and (not isinstance(build, str) or not build.strip()):
+        errors.append(f"eval task {task_id}: measure.build must be a non-empty string")
+    repeats = raw_measure.get("repeats")
+    if isinstance(repeats, bool) or not isinstance(repeats, int) or repeats < 1:
+        errors.append(f"eval task {task_id}: measure.repeats must be an integer >= 1")
+    if not isinstance(raw_measure.get("uses_gpu", False), bool):
+        errors.append(f"eval task {task_id}: measure.uses_gpu must be a boolean")
+    errors.extend(_validate_measure_commands(task_id, raw_measure.get("commands")))
+    return errors
+
+
 def _validate_eval_manifest(
     root: Path, task_id: str, manifest: dict[str, object]
 ) -> tuple[list[str], set[str]]:
     """Validate ``task.json`` metadata, card paths, regexes, and gate commands."""
     errors: list[str] = []
+    if "measure" in manifest:
+        errors.extend(_validate_measure_block(task_id, manifest["measure"]))
     if manifest.get("id") != task_id:
         errors.append(f"eval task {task_id}: task.json id mismatch")
 
