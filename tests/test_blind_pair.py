@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from conftest import load_script
@@ -87,6 +88,56 @@ def test_leak_scan_flags_protocol_markers(tmp_path: Path) -> None:
 def test_clean_copy_has_empty_leaks(tmp_path: Path) -> None:
     mapping, _ = run(tmp_path)
     assert mapping["leaks"] == {"A": [], "B": []}
+
+
+def test_build_folders_only_stripped_at_root(tmp_path: Path) -> None:
+    base = make_arm(tmp_path / "base")
+    treat = make_arm(tmp_path / "treat")
+    for arm in (base, treat):
+        (arm / "src" / "build").mkdir()
+        (arm / "src" / "build" / "real.py").write_text("x = 1\n", encoding="utf-8")
+        (arm / "src" / "__pycache__").mkdir()
+        (arm / "src" / "__pycache__" / "c.pyc").write_text("c", encoding="utf-8")
+    out = tmp_path / "out"
+    blind.blind_pair(base, treat, pair_id="p", seed=1, out_dir=out)
+    for side in ("A", "B"):
+        assert (out / side / "src" / "build" / "real.py").is_file()
+        assert not (out / side / "src" / "__pycache__").exists()
+        assert not (out / side / "build").exists()
+
+
+def test_leak_markers_use_word_boundaries(tmp_path: Path) -> None:
+    mapping, _ = run(tmp_path, comment="# scored run of the tests\n")
+    assert mapping["leaks"] == {"A": [], "B": []}
+    mapping, _ = run(
+        tmp_path / "again", comment="# the RED run first\n", pair_id="p2", seed=2
+    )
+    leaks = mapping["leaks"]
+    assert isinstance(leaks, dict)
+    assert any("red run" in item for side in leaks.values() for item in side)
+
+
+def test_copies_do_not_keep_source_mtime(tmp_path: Path) -> None:
+    base = make_arm(tmp_path / "base")
+    treat = make_arm(tmp_path / "treat")
+    for arm in (base, treat):
+        os.utime(arm / "src" / "main.py", (1_000_000_000, 1_000_000_000))
+    out = tmp_path / "out"
+    blind.blind_pair(base, treat, pair_id="p", seed=1, out_dir=out)
+    for side in ("A", "B"):
+        assert (out / side / "src" / "main.py").stat().st_mtime > 1_500_000_000
+
+
+def test_cli_main_writes_mapping(tmp_path: Path) -> None:
+    base = make_arm(tmp_path / "base")
+    treat = make_arm(tmp_path / "treat")
+    out = tmp_path / "nested" / "out"
+    args = ["--pair-id", "p9", "--seed", "3", "--baseline", str(base)]
+    args += ["--treatment", str(treat), "--out", str(out)]
+    assert blind.main(args) == 0
+    mapping = json.loads((out / "sealed-mapping.json").read_text(encoding="utf-8"))
+    assert mapping["pair_id"] == "p9"
+    assert (out / "A" / "src" / "main.py").is_file()
 
 
 def test_mapping_file_is_outside_review_folders(tmp_path: Path) -> None:

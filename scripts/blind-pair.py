@@ -11,24 +11,20 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import re
 import shutil
 import sys
 from pathlib import Path
 
 MAPPING_NAME = "sealed-mapping.json"
 
-# Folders removed from every copy (protocol context and build output).
+# Folders removed at any depth (protocol context and tool caches).
 STRIPPED_DIRS: frozenset[str] = frozenset(
-    {
-        ".polyglot-context",
-        ".git",
-        "target",
-        "node_modules",
-        "__pycache__",
-        "build",
-        "dist",
-    }
+    {".polyglot-context", ".git", "node_modules", "__pycache__"}
 )
+# Build output folders removed only at the submission root, so a real source
+# folder such as ``src/build/`` is kept.
+ROOT_ONLY_STRIPPED_DIRS: frozenset[str] = frozenset({"target", "build", "dist"})
 # Exact file names removed from every copy.
 STRIPPED_FILES: frozenset[str] = frozenset({"AGENTS.md", "GATES.md", "PROMPT.md"})
 # File name patterns removed from every copy.
@@ -44,6 +40,14 @@ LEAK_MARKERS: tuple[str, ...] = (
     "g4 tests",
     ".polyglot-context",
     "small-model-execution-loop",
+)
+
+
+# One pattern per marker; letters and digits may not touch the match, so
+# "scored run" does not trigger the "red run" marker.
+LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (m, re.compile(rf"(?<![a-z0-9]){re.escape(m)}(?![a-z0-9])", re.IGNORECASE))
+    for m in LEAK_MARKERS
 )
 
 
@@ -72,20 +76,21 @@ def assign_sides(pair_id: str, seed: int) -> dict[str, str]:
     return {"A": "baseline", "B": "treatment"}
 
 
-def _is_stripped(path: Path) -> bool:
+def _is_stripped(path: Path, *, at_root: bool) -> bool:
     """Return True when a file or folder name is on the removal list."""
     name = path.name
     if path.is_dir() and not path.is_symlink():
-        return name in STRIPPED_DIRS
+        return name in STRIPPED_DIRS or (at_root and name in ROOT_ONLY_STRIPPED_DIRS)
     return name in STRIPPED_FILES or any(path.match(g) for g in STRIPPED_GLOBS)
 
 
-def _copy_clean(source: Path, dest: Path) -> None:
+def _copy_clean(source: Path, dest: Path, *, at_root: bool = True) -> None:
     """Copy ``source`` into ``dest`` while skipping stripped names.
 
     Args:
         source: Folder to copy.
         dest: Folder to create.
+        at_root: True for the submission root, where build folders are removed.
 
     Returns:
         None.
@@ -101,13 +106,15 @@ def _copy_clean(source: Path, dest: Path) -> None:
     """
     dest.mkdir(parents=True)
     for entry in sorted(source.iterdir()):
-        if _is_stripped(entry):
+        if _is_stripped(entry, at_root=at_root):
             continue
         target = dest / entry.name
         if entry.is_dir() and not entry.is_symlink():
-            _copy_clean(entry, target)
+            _copy_clean(entry, target, at_root=False)
         else:
-            shutil.copy2(entry, target, follow_symlinks=False)
+            # Copy bytes and mode only; timestamps could hint at run order.
+            shutil.copyfile(entry, target)
+            shutil.copymode(entry, target)
 
 
 def scan_leaks(folder: Path) -> list[str]:
@@ -135,12 +142,11 @@ def scan_leaks(folder: Path) -> list[str]:
         data = path.read_bytes()
         if b"\0" in data:
             continue  # binary file
-        text = data.decode("utf-8", errors="ignore").lower()
+        text = data.decode("utf-8", errors="ignore")
         rel = path.relative_to(folder).as_posix()
         # The file name itself can also reveal the protocol.
-        haystack_name = rel.lower()
-        for marker in LEAK_MARKERS:
-            if marker in text or marker in haystack_name:
+        for marker, pattern in LEAK_PATTERNS:
+            if pattern.search(text) or pattern.search(rel):
                 found.append(f"{rel}: {marker}")
     return found
 
