@@ -1,0 +1,93 @@
+{
+  "id": "14-python-log-query",
+  "title": "Python JSON Lines Log Query CLI With Exact Percentiles (Held-Out)",
+  "split": "held-out",
+  "cards": [
+    "docs/languages/python.md"
+  ],
+  "locked_files": [
+    "pyproject.toml"
+  ],
+  "source_globs": [
+    "src/**/*.py"
+  ],
+  "required_files": [
+    "src/log_query.py",
+    "tests/test_log_query.py"
+  ],
+  "expected_faulty_fail_gates": [
+    "G4_tests"
+  ],
+  "public_commands": [
+    "python3 -m py_compile src/log_query.py tests/test_log_query.py",
+    "ruff check src tests",
+    "mypy --strict src",
+    "pytest tests/ -q"
+  ],
+  "banned_patterns": [
+    {
+      "pattern": "\\beval\\s*\\(",
+      "reason": "eval prohibited"
+    },
+    {
+      "pattern": "\\bexec\\s*\\(",
+      "reason": "exec prohibited"
+    },
+    {
+      "pattern": "shell\\s*=\\s*True",
+      "reason": "shell=True prohibited"
+    },
+    {
+      "pattern": "except\\s*:",
+      "reason": "bare except prohibited"
+    },
+    {
+      "pattern": "type:\\s*ignore",
+      "reason": "unapproved type: ignore prohibited"
+    }
+  ],
+  "gates": {
+    "G1_build": {
+      "applicable": true,
+      "required_tools": [
+        "python3"
+      ],
+      "command": "python3 -m py_compile src/log_query.py tests/test_log_query.py"
+    },
+    "G2_lint": {
+      "applicable": true,
+      "required_tools": [
+        "ruff"
+      ],
+      "command": "ruff check src tests"
+    },
+    "G3_types_sanitizers": {
+      "applicable": true,
+      "required_tools": [
+        "mypy"
+      ],
+      "command": "mypy --strict src"
+    },
+    "G4_tests": {
+      "applicable": true,
+      "required_tools": [
+        "python3",
+        "pytest"
+      ],
+      "command": "exec python3 hidden_tests/run_hidden.py",
+      "timeout_seconds": 180
+    }
+  },
+  "measure": {
+    "build": "python3 bench/gen-logs.py --lines 200000 --seed 14 --out bench/logs-200k.jsonl",
+    "commands": [
+      {
+        "name": "query-200k",
+        "command": "python3 bench/run-bench.py bench/logs-200k.jsonl",
+        "timeout_seconds": 120
+      }
+    ],
+    "repeats": 5,
+    "uses_gpu": false
+  }
+}

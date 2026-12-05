@@ -15,6 +15,7 @@
     "11-python-cron-window",
     "12-rust-kv-wal",
     "13-ts-rate-limiter",
+    "14-python-log-query",
     "19-python-word-rank",
     "20-rust-range-merge",
     "21-c-utf8-validator"
@@ -22,7 +23,8 @@
   "held_out_tasks": [
     "11-python-cron-window",
     "12-rust-kv-wal",
-    "13-ts-rate-limiter"
+    "13-ts-rate-limiter",
+    "14-python-log-query"
   ],
   "edge_case_tasks": [
     "19-python-word-rank",

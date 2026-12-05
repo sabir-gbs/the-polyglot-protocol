@@ -195,6 +195,7 @@ coverage as well as pass or fail.
 | `11-python-cron-window` | held-out | `python.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 | `12-rust-kv-wal` | held-out | `rust.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 | `13-ts-rate-limiter` | held-out | `typescript.md`, `nodejs.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `14-python-log-query` | held-out | `python.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 | `19-python-word-rank` | edge-case | `python.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 | `20-rust-range-merge` | edge-case | `rust.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 | `21-c-utf8-validator` | edge-case | `c.md` | Yes | Yes | Yes | Yes | Yes | Yes |
