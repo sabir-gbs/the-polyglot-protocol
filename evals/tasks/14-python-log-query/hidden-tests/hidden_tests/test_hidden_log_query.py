@@ -40,16 +40,20 @@ class Result:
 
 
 def run_cli(
-    tmp_path: Path, data: bytes | None, *args: str, stdin: bytes | None = None
+    tmp_path: Path,
+    data: bytes | None,
+    *args: str,
+    stdin: bytes | None = None,
+    cwd: Path | None = None,
 ) -> Result:
-    argv = [sys.executable, str(CLI)]
+    argv = [sys.executable, str(CLI.resolve())]
     if data is not None:
         log = tmp_path / "input.jsonl"
         log.write_bytes(data)
         argv.append(str(log))
     argv.extend(args)
     proc = subprocess.run(  # noqa: S603
-        argv, input=stdin, capture_output=True, check=False, timeout=60
+        argv, input=stdin, capture_output=True, check=False, timeout=60, cwd=cwd
     )
     return Result(
         code=proc.returncode,
@@ -68,6 +72,8 @@ def rec(ts: str, **fields: Any) -> dict[str, Any]:
 
 
 T0 = "2026-01-01T00:00:00Z"
+# 5000 digits: 10**4999 + 1.
+HUGE = "1" + "0" * 4998 + "1"
 
 
 # --------------------------------------------------------------------------
@@ -252,6 +258,11 @@ def test_edge_malformed_structure_and_timestamps(tmp_path: Path) -> None:
         b'{"ts": "2026-01-01T00:00:00Z", "ms": 1}',  # 10 group missing
         b'{"ts": "2026-01-01T00:00:00Z", "svc": 7, "ms": 1}',  # 11 group not str
         good,  # 12 ok
+        b'{"ts": "2026-01-01T00:00:00Z", "svc": "\\ud800", "ms": 1}',  # 13 lone
+        b'{"ts": "2026-01-01T00:00:00Z", "svc": "api\\udc00", "ms": 1}',  # 14 lone
+        b'{"ts": "2026-01-01T00:00:00Z", "svc": "\\ude00\\ud83d", "ms": 1}',  # 15
+        # 16 ok: an unpaired surrogate outside the group field is harmless.
+        b'{"ts": "2026-01-01T00:00:00Z", "svc": "api", "ms": 1, "note": "\\ud800"}',
     ]
     res = run_cli(
         tmp_path, b"\n".join(lines) + b"\n", "--group-by", "svc", "--metric", "ms"
@@ -260,10 +271,10 @@ def test_edge_malformed_structure_and_timestamps(tmp_path: Path) -> None:
     assert res.rows() == [
         {
             "group": "api",
-            "count": 2,
+            "count": 3,
             "min": "1",
             "max": "1",
-            "sum": "2",
+            "sum": "3",
             "p50": "1",
             "p90": "1",
             "p99": "1",
@@ -271,9 +282,9 @@ def test_edge_malformed_structure_and_timestamps(tmp_path: Path) -> None:
     ]
     err = res.stderr_lines()
     assert [line.split(":", 1)[0] for line in err[:-1]] == [
-        f"line {n}" for n in range(2, 12)
+        f"line {n}" for n in [*range(2, 12), 13, 14, 15]
     ]
-    assert err[-1] == "malformed lines: 10"
+    assert err[-1] == "malformed lines: 13"
 
 
 @edge_case
@@ -536,6 +547,11 @@ def test_edge_unicode_field_names_and_values(tmp_path: Path) -> None:
         '"région": "Bretagne", "délai": 100}',
         '{"ts": "2026-01-01T00:00:00Z", "服务": "café ☕", '
         '"région": "Île-de-France", "délai": 1}',
+        # A surrogate pair escape is one character (U+1F600), same as raw text.
+        '{"ts": "2026-01-01T00:00:00Z", "服务": "\\ud83d\\ude00", '
+        '"région": "Île-de-France", "délai": 7}',
+        '{"ts": "2026-01-01T00:00:00Z", "服务": "😀", '
+        '"région": "Île-de-France", "délai": 2}',
     ]
     data = ("\n".join(lines) + "\n").encode("utf-8")
     res = run_cli(
@@ -553,6 +569,7 @@ def test_edge_unicode_field_names_and_values(tmp_path: Path) -> None:
     assert res.code == 0, res.stderr
     assert res.rows() == [
         {"group": "検索", "count": 2, "min": "3", "max": "5", "sum": "8", "p50": "3"},
+        {"group": "😀", "count": 2, "min": "2", "max": "7", "sum": "9", "p50": "2"},
         {
             "group": "café ☕",
             "count": 1,
@@ -564,6 +581,7 @@ def test_edge_unicode_field_names_and_values(tmp_path: Path) -> None:
     ]
     assert "検索".encode() in res.stdout_bytes
     assert "café ☕".encode() in res.stdout_bytes
+    assert "😀".encode() in res.stdout_bytes
     assert b"\\u" not in res.stdout_bytes
 
 
@@ -596,7 +614,12 @@ def test_edge_numbers_beyond_float_precision(tmp_path: Path) -> None:
         '{"ts": "2026-01-01T00:00:00Z", "g": "zeros", "v": 1.50}',
         '{"ts": "2026-01-01T00:00:00Z", "g": "zeros", "v": 2.50}',
         '{"ts": "2026-01-01T00:00:00Z", "g": "zeros", "v": 3E+2}',
+        # Integers longer than 4300 digits are valid JSON numbers too.
+        f'{{"ts": "2026-01-01T00:00:00Z", "g": "huge", "v": {HUGE}}}',
+        '{"ts": "2026-01-01T00:00:00Z", "g": "huge", "v": 0.5}',
     ]
+    # ... and in a field that is not the metric, the line is still valid.
+    lines[3] = lines[3][:-1] + f', "id": {"7" * 5000}}}'
     data = ("\n".join(lines) + "\n").encode("utf-8")
     res = run_cli(
         tmp_path, data, "--group-by", "g", "--metric", "v", "--percentiles", "50"
@@ -627,11 +650,20 @@ def test_edge_numbers_beyond_float_precision(tmp_path: Path) -> None:
             "sum": "304.00",
             "p50": "2.50",
         },
+        {
+            "group": "huge",
+            "count": 2,
+            "min": "0.5",
+            "max": HUGE,
+            "sum": HUGE[:-1] + "1.5",
+            "p50": "0.5",
+        },
     ]
+    assert res.stderr == ""
 
 
 @edge_case
-def test_edge_usage_errors_exit_2_without_output(tmp_path: Path) -> None:
+def test_edge_command_line_rules_and_usage_errors(tmp_path: Path) -> None:
     data = jl(rec(T0, svc="api", ms=1))
     bad_invocations: list[tuple[str, ...]] = [
         ("--since", "2026-01-01T00:00:00"),  # naive
@@ -647,12 +679,36 @@ def test_edge_usage_errors_exit_2_without_output(tmp_path: Path) -> None:
         ("--where", "svc"),
         ("--where", "=api"),
         ("--no-such-option",),
+        ("--group", "svc"),  # abbreviation of --group-by
+        ("--metric", "ms", "--percent", "50"),  # abbreviation of --percentiles
+        ("--metric",),  # option without its value
+        ("second.jsonl",),  # two INPUT arguments
     ]
     for extra in bad_invocations:
         res = run_cli(tmp_path, data, *extra)
         assert res.code == 2, (extra, res.code, res.stderr)
         assert res.stdout == "", extra
         assert res.stderr.strip() != "", extra
+
+    # --opt=VALUE is the same as --opt VALUE.
+    inline = run_cli(
+        tmp_path, data, "--group-by=svc", "--metric=ms", "--percentiles=50"
+    )
+    assert inline.code == 0, inline.stderr
+    assert inline.rows() == [
+        {"group": "api", "count": 1, "min": "1", "max": "1", "sum": "1", "p50": "1"}
+    ]
+
+    # "--" ends the options, so an INPUT whose name starts with "-" can be read.
+    (tmp_path / "-dash.jsonl").write_bytes(jl(rec(T0, svc="x"), rec(T0, svc="x")))
+    dashed = run_cli(
+        tmp_path, None, "--group-by", "svc", "--", "-dash.jsonl", cwd=tmp_path
+    )
+    assert dashed.code == 0, dashed.stderr
+    assert dashed.rows() == [{"group": "x", "count": 2}]
+    as_option = run_cli(tmp_path, None, "-dash.jsonl", cwd=tmp_path)
+    assert as_option.code == 2
+    assert as_option.stdout == ""
 
     missing = run_cli(tmp_path, None, str(tmp_path / "does-not-exist.jsonl"))
     assert missing.code == 2

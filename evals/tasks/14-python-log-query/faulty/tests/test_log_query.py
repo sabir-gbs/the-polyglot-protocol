@@ -150,3 +150,67 @@ def test_missing_file_exit_2(tmp_path: Path) -> None:
     assert code == 2
     assert rows == []
     assert "cannot open" in err
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("--group", "svc"),
+        ("--metric", "ms", "--percent", "50"),
+        ("--metric",),
+        ("extra.jsonl",),
+    ],
+)
+def test_strict_option_spelling_and_one_input(args: tuple[str, ...]) -> None:
+    code, rows, err = query(line(svc="a", ms=1), *args)
+    assert (code, rows) == (2, [])
+    assert err.startswith("error: ")
+
+
+def test_inline_values_and_double_dash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = line(svc="a", ms=2) + line(svc="a", ms=3)
+    code, rows, _ = query(data, "--group-by=svc", "--metric=ms", "--percentiles=50")
+    assert code == 0
+    assert rows[0] == {
+        "group": "a",
+        "count": 2,
+        "min": "2",
+        "max": "3",
+        "sum": "5",
+        "p50": "2",
+    }
+    (tmp_path / "-dash.jsonl").write_bytes(data)
+    monkeypatch.chdir(tmp_path)
+    out, err = io.BytesIO(), io.BytesIO()
+    assert run(["--", "-dash.jsonl"], io.BytesIO(), out, err) == 0
+    assert out.getvalue() == b'{"group":null,"count":2}\n'
+    assert run(["-dash.jsonl"], io.BytesIO(), io.BytesIO(), io.BytesIO()) == 2
+
+
+def test_unpaired_surrogate_group_is_malformed() -> None:
+    data = (
+        f'{{"ts": "{TS}", "svc": "\\ud800"}}\n'
+        f'{{"ts": "{TS}", "svc": "\\ude00\\ud83d"}}\n'
+        f'{{"ts": "{TS}", "svc": "\\ud83d\\ude00", "note": "\\udc00"}}\n'
+    ).encode()
+    code, rows, err = query(data, "--group-by", "svc")
+    assert code == 0
+    assert rows == [{"group": "\U0001f600", "count": 1}]
+    assert err.splitlines() == [
+        "line 1: group field 'svc' has an unpaired surrogate",
+        "line 2: group field 'svc' has an unpaired surrogate",
+        "malformed lines: 2",
+    ]
+
+
+def test_integers_of_any_length() -> None:
+    huge = "9" * 5000
+    data = (
+        f'{{"ts": "{TS}", "v": {huge}}}\n{{"ts": "{TS}", "v": 1, "id": {huge}}}\n'
+    ).encode()
+    code, rows, err = query(data, "--metric", "v", "--percentiles", "100")
+    assert (code, err) == (0, "")
+    assert rows[0]["max"] == huge
+    assert rows[0]["sum"] == "1" + "0" * 5000

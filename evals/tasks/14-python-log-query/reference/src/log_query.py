@@ -10,7 +10,6 @@ Exit codes: 0 when at least one group is printed, 1 when no record is kept,
 
 from __future__ import annotations
 
-import argparse
 import json
 import math
 import re
@@ -20,7 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import MAX_EMAX, MAX_PREC, MIN_EMIN, Context, Decimal
 from fractions import Fraction
-from typing import BinaryIO, NoReturn
+from typing import BinaryIO
 
 EXIT_OK = 0
 EXIT_NO_RECORDS = 1
@@ -69,23 +68,78 @@ class Group:
     values: list[Decimal] = field(default_factory=list)
 
 
-class _Parser(argparse.ArgumentParser):
-    """Argument parser that raises ``UsageError`` instead of exiting."""
+OPTIONS = frozenset(
+    {"--since", "--until", "--where", "--group-by", "--metric", "--percentiles"}
+)
+END_OF_OPTIONS = "--"
+STDIN_PATH = "-"
 
-    def error(self, message: str) -> NoReturn:
-        raise UsageError(message)
+
+@dataclass
+class RawArgs:
+    """Command-line values before validation."""
+
+    input: str
+    values: dict[str, str]
+    where: list[str]
 
 
-def _build_parser() -> _Parser:
-    parser = _Parser(prog="log_query", add_help=True)
-    parser.add_argument("input", help="JSON Lines file, or - for stdin")
-    parser.add_argument("--since", help="inclusive start (aware ISO-8601)")
-    parser.add_argument("--until", help="exclusive end (aware ISO-8601)")
-    parser.add_argument("--where", action="append", default=[], metavar="FIELD=VALUE")
-    parser.add_argument("--group-by", dest="group_by", metavar="FIELD")
-    parser.add_argument("--metric", metavar="FIELD")
-    parser.add_argument("--percentiles", metavar="LIST")
-    return parser
+def split_argv(argv: Sequence[str]) -> RawArgs:
+    """Split arguments into options and the single INPUT.
+
+    Options are matched by their full name only (no abbreviations). A value
+    comes after ``=`` in the same argument or is the next argument, taken as
+    is. ``--`` ends the options; ``-`` alone is the stdin INPUT.
+
+    Args:
+        argv: Arguments without the program name.
+
+    Returns:
+        The INPUT path, the last value of each option, and every ``--where``.
+
+    Raises:
+        UsageError: On an unknown option, a missing value, or not exactly one
+            INPUT.
+
+    Time complexity:
+        O(len(argv)).
+
+    Space complexity:
+        O(len(argv)).
+    """
+    positional: list[str] = []
+    values: dict[str, str] = {}
+    where: list[str] = []
+    index = 0
+    options_done = False
+    while index < len(argv):
+        arg = argv[index]
+        index += 1
+        if options_done or arg == STDIN_PATH or not arg.startswith("-"):
+            positional.append(arg)
+            continue
+        if arg == END_OF_OPTIONS:
+            options_done = True
+            continue
+        name, sep, inline = arg.partition("=")
+        if name not in OPTIONS:
+            raise UsageError(f"unknown option {name!r}")
+        if sep:
+            value = inline
+        elif index < len(argv):
+            value = argv[index]
+            index += 1
+        else:
+            raise UsageError(f"option {name} needs a value")
+        if name == "--where":
+            where.append(value)
+        else:
+            values[name] = value
+    if not positional:
+        raise UsageError("missing INPUT (a file path, or - for stdin)")
+    if len(positional) > 1:
+        raise UsageError(f"expected one INPUT, got {len(positional)}")
+    return RawArgs(input=positional[0], values=values, where=where)
 
 
 def parse_aware_timestamp(text: str) -> datetime | None:
@@ -190,27 +244,29 @@ def parse_query(argv: Sequence[str]) -> tuple[str, Query]:
     Space complexity:
         O(len(argv)).
     """
-    args = _build_parser().parse_args(list(argv))
-    since = _parse_bound("since", args.since)
-    until = _parse_bound("until", args.until)
+    raw = split_argv(argv)
+    since = _parse_bound("since", raw.values.get("--since"))
+    until = _parse_bound("until", raw.values.get("--until"))
     if since is not None and until is not None and since >= until:
         msg = "--since must be earlier than --until"
         raise UsageError(msg)
-    if args.percentiles is not None and args.metric is None:
+    metric = raw.values.get("--metric")
+    percentile_text = raw.values.get("--percentiles")
+    if percentile_text is not None and metric is None:
         msg = "--percentiles requires --metric"
         raise UsageError(msg)
     percentiles: tuple[tuple[str, Fraction], ...] = ()
-    if args.metric is not None:
-        percentiles = parse_percentiles(args.percentiles or DEFAULT_PERCENTILES)
+    if metric is not None:
+        percentiles = parse_percentiles(percentile_text or DEFAULT_PERCENTILES)
     query = Query(
         since=since,
         until=until,
-        where=_parse_where(args.where),
-        group_by=args.group_by,
-        metric=args.metric,
+        where=_parse_where(raw.where),
+        group_by=raw.values.get("--group-by"),
+        metric=metric,
         percentiles=percentiles,
     )
-    return str(args.input), query
+    return raw.input, query
 
 
 def _reject_constant(name: str) -> Decimal:
@@ -227,8 +283,9 @@ def decode_line(raw: bytes, query: Query) -> tuple[datetime, dict[str, object]]:
         query: Active query (decides group and metric checks).
 
     Returns:
-        Tuple of ``(aware timestamp, decoded object)``. JSON numbers with a
-        fraction or exponent decode to ``Decimal``; integers stay ``int``.
+        Tuple of ``(aware timestamp, decoded object)``. Every JSON number
+        decodes to an exact ``Decimal``, so integers of any length are fine
+        (``int`` parsing would reject more than 4300 digits).
 
     Raises:
         MalformedLineError: When any validation rule fails.
@@ -245,7 +302,10 @@ def decode_line(raw: bytes, query: Query) -> tuple[datetime, dict[str, object]]:
         raise MalformedLineError("invalid UTF-8") from exc
     try:
         obj: object = json.loads(
-            text, parse_float=Decimal, parse_constant=_reject_constant
+            text,
+            parse_float=Decimal,
+            parse_int=Decimal,
+            parse_constant=_reject_constant,
         )
     except (ValueError, RecursionError) as exc:
         raise MalformedLineError(f"invalid JSON ({exc})") from exc
@@ -257,10 +317,16 @@ def decode_line(raw: bytes, query: Query) -> tuple[datetime, dict[str, object]]:
     ts = parse_aware_timestamp(ts_raw)
     if ts is None:
         raise MalformedLineError(f"ts is not a timestamp with a UTC offset: {ts_raw!r}")
-    if query.group_by is not None and not isinstance(obj.get(query.group_by), str):
-        raise MalformedLineError(
-            f"group field {query.group_by!r} missing or not a string"
-        )
+    if query.group_by is not None:
+        group = obj.get(query.group_by)
+        if not isinstance(group, str):
+            raise MalformedLineError(
+                f"group field {query.group_by!r} missing or not a string"
+            )
+        if not is_utf8_text(group):
+            raise MalformedLineError(
+                f"group field {query.group_by!r} has an unpaired surrogate"
+            )
     if query.metric is not None and metric_value(obj, query.metric) is None:
         raise MalformedLineError(f"metric {query.metric!r} missing or not a number")
     return ts, obj
@@ -269,16 +335,19 @@ def decode_line(raw: bytes, query: Query) -> tuple[datetime, dict[str, object]]:
 def metric_value(obj: dict[str, object], name: str) -> Decimal | None:
     """Return the field as an exact ``Decimal``, or None if it is not a number.
 
-    Booleans are excluded even though ``bool`` subclasses ``int``.
+    Numbers decode to ``Decimal`` only, so ``true`` and ``false`` are excluded.
     """
     value = obj.get(name)
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return Decimal(value)
-    if isinstance(value, Decimal):
-        return value
-    return None
+    return value if isinstance(value, Decimal) else None
+
+
+def is_utf8_text(text: str) -> bool:
+    """Return True unless ``text`` holds an unpaired surrogate (no UTF-8 form)."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def record_matches(ts: datetime, obj: dict[str, object], query: Query) -> bool:
