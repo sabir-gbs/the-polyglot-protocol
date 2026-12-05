@@ -1,15 +1,17 @@
+using System.Collections.Frozen;
+
 namespace MoneyEval;
 
 public sealed class Money : IEquatable<Money>
 {
-    private static readonly IReadOnlyDictionary<string, int> CurrencyScales =
+    private static readonly FrozenDictionary<string, int> CurrencyScales =
         new Dictionary<string, int>(StringComparer.Ordinal)
         {
             ["USD"] = 2,
             ["EUR"] = 2,
             ["JPY"] = 0,
             ["KWD"] = 3,
-        };
+        }.ToFrozenDictionary(StringComparer.Ordinal);
 
     public decimal Amount { get; }
     public string Currency { get; }
