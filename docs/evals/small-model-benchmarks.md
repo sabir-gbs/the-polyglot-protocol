@@ -57,10 +57,11 @@ python3 scripts/run-trial.py --task 01-python-ledger-cli --arm treatment --agent
 # 4. Grade a completed submission directly and record JSONL evidence
 python3 scripts/grade-eval.py --task 01-python-ledger-cli --submission /tmp/eval-treat --arm treatment --model-id "<exact-model-id>" --provider "<provider>" --cohort small-fast --out results.jsonl
 
-# 5. Run counterbalanced paired A/B suite across tasks & seeds (supports baseline, baseline-retry, treatment)
+# 5. Run counterbalanced paired A/B suite across tasks & seeds (supports baseline, baseline-retry, treatment).
+#    Refuses a non-empty --out file unless --append is given, so reruns never mix into old results.
 python3 scripts/run-ab-suite.py --tasks 01-python-ledger-cli 05-rust-log-aggregator --arms baseline baseline-retry treatment --seeds 0 1 2 3 4 --agent-cmd "<agent-cli> --cwd {workspace} --prompt {prompt}" --model-id "<exact-model-id>" --provider "<provider>" --cohort small-fast --out results.jsonl
 
-# 6. Summarize paired A/B uplift (pass@1, final pass, mean +/- stddev, sign test)
+# 6. Summarize paired A/B uplift (pass@1, final pass, mean +/- stddev, task-clustered CI, sign tests)
 python3 scripts/analyze-results.py results.jsonl
 ```
 
@@ -74,8 +75,16 @@ python3 scripts/analyze-results.py results.jsonl
    `.polyglot-context/` bundle (`SKILL.md`, `small-model-execution-loop.md`,
    `do-not-generate-policy.md`, and `task.json` `cards[]`). Context metadata
    is written outside the workspace (`<workspace>.context.json`). For full
-   filesystem isolation against reading `evals/tasks/*/reference/`, run the
-   agent in a disposable container mounting only the provisioned workspace.
+   filesystem isolation against reading `evals/tasks/*/reference/`, pass
+   `--docker-image` so the agent runs in a disposable container that mounts
+   only the provisioned workspace (writable), the feedback file, and shared
+   `node_modules` targets (read-only). The container runs as the host user
+   with all capabilities dropped and memory, CPU, and PID limits; a timeout
+   kills and removes the container, not just the `docker run` client. Agent
+   credentials (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and similar) are
+   forwarded by name only when `--docker-network` is not `none`, because an
+   API-backed agent needs a network (for example `--docker-network bridge`).
+   The image must contain the agent CLI.
 2. **Non-interactive rule**: Zero user turns. `scripts/run-trial.py` executes
    the agent non-interactively with a per-attempt timeout (killing the process
    group on timeout and grading the workspace state).
@@ -84,7 +93,10 @@ python3 scripts/analyze-results.py results.jsonl
    feedback delivers identical failing public gate diagnostics (`G1`–`G3`, `G5`,
    `G6`) to both arms while withholding `G4` hidden-test internals (reporting
    only that hidden acceptance failed) so hidden tests stay hidden across
-   repairs.
+   repairs. Build, lint, and type gates also compile the hidden tests (for
+   example `cargo clippy --all-targets`), so any diagnostic that points into a
+   hidden-test file is replaced by a redaction note before it reaches the
+   agent.
 4. **Statistical Reporting**: Record exact `model_id`, `provider`, `cohort`
    (`small-fast`, `mid-tier`, `frontier-control`), `temperature`,
    `max_output_tokens`, `seed`, `protocol_git_sha`, `starter_sha256`,
@@ -92,7 +104,12 @@ python3 scripts/analyze-results.py results.jsonl
    `instructions_sha256`, `initial_attempt_passed`, and `repair_iterations`.
    Run `>= 5` paired trials per task when publishing model uplift and analyze
    with `scripts/analyze-results.py` (mean ± stddev, `pass@1`, final pass rate,
-   paired delta, and exact two-sided sign test).
+   paired delta, a task-clustered bootstrap 95% confidence interval, and exact
+   two-sided sign tests over pairs and over per-task mean deltas). Baseline and
+   treatment are joined by `pair_id`, so a dropped or `BLOCKED` trial removes
+   only its own pair; a file holding two records for the same `pair_id` and
+   arm is rejected as mixed runs. Seeds of one task are correlated, so prefer
+   the task-level interval and sign test when judging significance.
 
 ## Unified 6-Gate Binary Scorecard & 4-State Taxonomy
 
@@ -138,11 +155,11 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
 - **Residual risk**: submission code still runs in the same process as the
   hidden tests, so a deliberately obfuscated submission can still read the
   nonce at runtime; host-mode trials can also modify files outside the guarded
-  paths (for example toolchains). The `--docker-image` sandbox is the intended
-  mitigation but still has known gaps (timeouts stop only the `docker run`
-  client, files are created as root, no memory or PID limits, no credential
-  pass-through), so treat host-mode results as evidence against
-  non-adversarial agents only.
+  paths (for example toolchains), so treat host-mode results as evidence
+  against non-adversarial agents only and use the `--docker-image` sandbox for
+  adversarial or published runs. The sandbox path is covered by unit tests
+  with a stub `docker` binary; it has not yet been exercised end to end with a
+  real agent image.
 
 ## Task-By-Gate Coverage Matrix (15 Concrete Tasks: 12 Core + 3 Held-Out Unseen-Domain)
 

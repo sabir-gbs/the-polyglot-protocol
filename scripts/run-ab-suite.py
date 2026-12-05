@@ -88,6 +88,7 @@ def run_ab_suite(
     docker_network: str = "none",
     isolation: str = "home",
     shuffle_seed: int = 42,
+    append: bool = False,
     root: Path = ROOT,
 ) -> dict[str, object]:
     """Run all paired trials in ``schedule`` and return analyzed uplift summary.
@@ -106,6 +107,9 @@ def run_ab_suite(
         docker_image: Optional Docker image for workspace-only filesystem sandbox.
         docker_network: Docker network mode when ``docker_image`` is set.
         shuffle_seed: Deterministic seed controlling arm order randomization.
+        append: Allow adding records to a non-empty ``out_path`` (for example
+            to add seeds to an earlier run). Off by default so a rerun never
+            silently mixes into old results.
         root: Repository root directory.
 
     Returns:
@@ -113,6 +117,8 @@ def run_ab_suite(
 
     Raises:
         RuntimeError: If a trial emits a schema-invalid record.
+        FileExistsError: If ``out_path`` already holds records and ``append``
+            is False.
 
     Time complexity:
         O(T * S * A * R), where R <= 4 attempts per trial.
@@ -120,6 +126,17 @@ def run_ab_suite(
     Space complexity:
         O(T * S * A) for collected records.
     """
+    if (
+        out_path is not None
+        and not append
+        and out_path.is_file()
+        and out_path.stat().st_size > 0
+    ):
+        msg = (
+            f"error: {out_path} already contains results; choose a new --out "
+            "file or pass --append to add to it"
+        )
+        raise FileExistsError(msg)
     trial_mod = _load_sibling("run-trial.py", root)
     analyzer_mod = _load_sibling("analyze-results.py", root)
     schedule = build_schedule(tasks, arms, seeds, shuffle_seed=shuffle_seed)
@@ -197,13 +214,29 @@ def build_parser() -> argparse.ArgumentParser:
         default="home",
     )
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument(
+        "--append",
+        action="store_true",
+        help="add records to an existing non-empty --out file instead of refusing",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point for ``run-ab-suite.py``."""
     args = build_parser().parse_args(argv)
-    summary = run_ab_suite(
+    try:
+        summary = _run_from_args(args)
+    except FileExistsError as exc:
+        print(exc)
+        return 2
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+def _run_from_args(args: argparse.Namespace) -> dict[str, object]:
+    """Run the suite described by parsed CLI ``args``."""
+    return run_ab_suite(
         args.tasks,
         args.arms,
         args.seeds,
@@ -217,10 +250,9 @@ def main(argv: list[str] | None = None) -> int:
         docker_image=args.docker_image,
         docker_network=args.docker_network,
         isolation=args.isolation,
+        append=args.append,
         root=ROOT,
     )
-    print(json.dumps(summary, indent=2))
-    return 0
 
 
 if __name__ == "__main__":

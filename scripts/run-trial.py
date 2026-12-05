@@ -16,16 +16,42 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
+import sys
 import tempfile
+import uuid
 from pathlib import Path
 from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_REPAIRS = 3
 DEFAULT_AGENT_TIMEOUT_S = 300
+DOCKER_MEMORY = "4g"
+DOCKER_PIDS_LIMIT = 512
+DOCKER_CPUS = "2"
+DOCKER_KILL_TIMEOUT_S = 30
+# Agent credentials and endpoints forwarded into the sandbox by name only
+# (``-e NAME``), so values never appear in the docker command line.
+DOCKER_AGENT_ENV: tuple[str, ...] = (
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+)
+DOCKER_EVAL_ENV: tuple[str, ...] = (
+    "EVAL_MODEL_ID",
+    "EVAL_PROVIDER",
+    "EVAL_TEMPERATURE",
+    "EVAL_MAX_OUTPUT_TOKENS",
+    "EVAL_SEED",
+)
 
 
 def _load_sibling(script_name: str, root: Path = ROOT) -> ModuleType:
@@ -121,8 +147,110 @@ def _assert_grader_files_unchanged(
         raise RuntimeError(msg)
 
 
-def _format_gate_feedback(record: dict[str, object]) -> str:
-    """Render deterministic repair feedback without leaking hidden-test internals."""
+HIDDEN_REDACTION_NOTE = (
+    "[redacted: diagnostic located in a grader-owned hidden test; make the public "
+    "API and behavior match PROMPT.md]"
+)
+_CONTINUATION_PREFIXES: tuple[str, ...] = (" ", "\t", "|", "-->", "=", "...")
+_GUTTER_RE = re.compile(r"^\s*\d+\s*[|:]")
+
+
+def hidden_test_tokens(task_dir: Path) -> list[str]:
+    """Return path tokens that identify a task's grader-owned hidden tests.
+
+    Tokens are each hidden file's path relative to the ``hidden-tests/``
+    overlay (as compilers print it), its basename, and its stem when the stem
+    names it as hidden (for example the cargo test-target name).
+
+    Args:
+        task_dir: Task directory containing ``hidden-tests/``.
+
+    Returns:
+        Unique tokens, longest first.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(F), where F is the hidden-test file count.
+
+    Space complexity:
+        O(F).
+    """
+    hidden_dir = task_dir / "hidden-tests"
+    tokens: set[str] = set()
+    if hidden_dir.is_dir():
+        for path in hidden_dir.rglob("*"):
+            if not path.is_file():
+                continue
+            tokens.add(path.relative_to(hidden_dir).as_posix())
+            tokens.add(path.name)
+            if "hidden" in path.stem.lower():
+                tokens.add(path.stem)
+    return sorted(tokens, key=lambda tok: (-len(tok), tok))
+
+
+def redact_hidden_diagnostics(text: str, tokens: list[str]) -> str:
+    """Drop compiler/linter diagnostics that point into hidden-test files.
+
+    Output is split into diagnostics: a line that starts at column 0 opens one,
+    and indented lines, numbered source-snippet gutters (``12 |``), ``-->``
+    locations, ``=`` notes, and ``...`` elisions continue it. Any diagnostic
+    that mentions a hidden-test token is replaced by one redaction note, so
+    quoted hidden-test source, assertion text, and identifiers never reach the
+    agent as repair feedback.
+
+    Args:
+        text: Gate evidence text.
+        tokens: Hidden-test path tokens from ``hidden_test_tokens``.
+
+    Returns:
+        ``text`` with hidden-test diagnostics replaced.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(L * T), where L is line count and T is token count.
+
+    Space complexity:
+        O(L).
+    """
+    if not tokens or not text:
+        return text
+    pattern = re.compile(
+        r"(?<![\w.-])(?:" + "|".join(re.escape(tok) for tok in tokens) + r")(?!\w)"
+    )
+    groups: list[list[str]] = []
+    for line in text.splitlines():
+        continues = bool(line.strip()) and (
+            line.startswith(_CONTINUATION_PREFIXES) or bool(_GUTTER_RE.match(line))
+        )
+        if continues and groups and groups[-1] and groups[-1][0].strip():
+            groups[-1].append(line)
+        else:
+            groups.append([line])
+    out: list[str] = []
+    for group in groups:
+        if any(pattern.search(line) for line in group):
+            if not out or out[-1] != HIDDEN_REDACTION_NOTE:
+                out.append(HIDDEN_REDACTION_NOTE)
+        else:
+            out.extend(group)
+    return "\n".join(out)
+
+
+def _format_gate_feedback(
+    record: dict[str, object], hidden_tokens: list[str] | None = None
+) -> str:
+    """Render deterministic repair feedback without leaking hidden-test internals.
+
+    ``G4_tests`` evidence is never forwarded. Other gates forward their evidence
+    with diagnostics that point into hidden-test files removed, because build,
+    lint, and type gates (for example ``cargo clippy --all-targets`` or ``tsc``)
+    also compile the hidden tests and quote their source in errors.
+    """
+    tokens = hidden_tokens or []
     gates = record.get("gates", {})
     if not isinstance(gates, dict):
         return ""
@@ -143,7 +271,8 @@ def _format_gate_feedback(record: dict[str, object]) -> str:
             lines.append(
                 f"[{name}] status={raw.get('status')} exit={raw.get('exit_code')}\n"
                 f"command: {raw.get('command')}\n"
-                f"evidence:\n{raw.get('evidence')}\n"
+                "evidence:\n"
+                f"{redact_hidden_diagnostics(str(raw.get('evidence')), tokens)}\n"
             )
     return "\n".join(lines)
 
@@ -166,14 +295,32 @@ def _format_agent_command(
     return shlex.split(rendered)
 
 
+def _kill_container(name: str) -> None:
+    """Stop and remove a sandbox container; killing the client alone leaves it."""
+    for args in (["docker", "kill", name], ["docker", "rm", "-f", name]):
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(  # noqa: S603
+                args,
+                capture_output=True,
+                check=False,
+                timeout=DOCKER_KILL_TIMEOUT_S,
+            )
+
+
 def _invoke_agent(
     cmd: list[str],
     *,
     workspace: Path,
     env: dict[str, str],
     timeout_seconds: int,
+    container_name: str | None = None,
 ) -> tuple[int | None, bool]:
-    """Run one agent turn in a process group; return ``(exit_code, timed_out)``."""
+    """Run one agent turn in a process group; return ``(exit_code, timed_out)``.
+
+    On timeout the whole process group is killed. When the turn runs in a
+    Docker sandbox, ``container_name`` is also killed and removed, because the
+    container keeps running after its ``docker run`` client dies.
+    """
     proc = subprocess.Popen(  # noqa: S603
         cmd,
         cwd=workspace,
@@ -186,8 +333,64 @@ def _invoke_agent(
         with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
         proc.wait()
+        if container_name is not None:
+            _kill_container(container_name)
         return None, True
     return proc.returncode, False
+
+
+def external_symlink_targets(workspace: Path) -> list[Path]:
+    """Return resolved targets of workspace symlinks that point outside it.
+
+    Provisioned TypeScript/JavaScript workspaces link ``node_modules`` to a
+    shared host directory; the sandbox mounts each such target read-only at
+    the same absolute path so the link resolves inside the container while the
+    shared dependencies stay immutable.
+
+    Args:
+        workspace: Provisioned trial workspace.
+
+    Returns:
+        Sorted unique external targets that exist.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(N), where N is the workspace entry count (symlinks are not followed).
+
+    Space complexity:
+        O(N).
+    """
+    root = workspace.resolve()
+    targets: set[Path] = set()
+    for dirpath, dirnames, filenames in os.walk(root):
+        base = Path(dirpath)
+        for name in [*dirnames, *filenames]:
+            item = base / name
+            if not item.is_symlink():
+                continue
+            resolved = item.resolve()
+            if resolved.exists() and not resolved.is_relative_to(root):
+                targets.add(resolved)
+    return sorted(targets)
+
+
+def _host_user() -> str | None:
+    """Return ``uid:gid`` of the invoking user, or None where unsupported."""
+    getuid = getattr(os, "getuid", None)
+    getgid = getattr(os, "getgid", None)
+    if getuid is None or getgid is None:
+        return None
+    return f"{getuid()}:{getgid()}"
+
+
+def _bind(source: Path, target: str, *, read_only: bool) -> list[str]:
+    """Render a ``-v`` bind mount, rejecting paths docker would mis-split."""
+    if ":" in str(source) or ":" in target:
+        msg = f"error: cannot bind-mount a path containing ':': {source}"
+        raise ValueError(msg)
+    return ["-v", f"{source}:{target}{':ro' if read_only else ''}"]
 
 
 def build_docker_sandbox_cmd(
@@ -198,17 +401,66 @@ def build_docker_sandbox_cmd(
     feedback_file: Path,
     attempt: int,
     network: str = "none",
+    container_name: str | None = None,
+    user: str | None = None,
+    read_only_mounts: list[Path] | None = None,
+    forward_env: list[str] | None = None,
+    memory: str = DOCKER_MEMORY,
+    pids_limit: int = DOCKER_PIDS_LIMIT,
+    cpus: str = DOCKER_CPUS,
 ) -> list[str]:
-    """Wrap ``inner_cmd`` in a disposable container mounting ONLY ``workspace``."""
+    """Wrap ``inner_cmd`` in a disposable, resource-limited container.
+
+    Only ``workspace`` is writable. The feedback file and any
+    ``read_only_mounts`` (shared dependencies) are mounted read-only. The
+    container runs as ``user`` (the host user by default, so files it writes
+    stay removable), drops all capabilities, and has memory, CPU, and process
+    limits. ``forward_env`` names are passed with ``-e NAME`` so docker copies
+    their values from the client environment without putting them in argv.
+
+    Args:
+        docker_image: Sandbox image.
+        inner_cmd: Agent command to run inside the container.
+        workspace: Host workspace mounted at ``/workspace``.
+        feedback_file: Host feedback file mounted at ``/tmp/feedback.txt``.
+        attempt: Zero-based attempt index.
+        network: Docker network mode.
+        container_name: Name used to kill the container on timeout.
+        user: ``uid:gid`` to run as; defaults to the invoking host user.
+        read_only_mounts: Host paths mounted read-only at the same path.
+        forward_env: Environment variable names to forward by name.
+        memory: Memory and memory+swap limit.
+        pids_limit: Maximum process count.
+        cpus: CPU quota.
+
+    Returns:
+        The full ``docker run`` argument list.
+
+    Raises:
+        ValueError: If a mounted path contains ``:``.
+    """
+    run_user = user if user is not None else _host_user()
+    cmd = ["docker", "run", "--rm", f"--network={network}"]
+    if container_name is not None:
+        cmd += ["--name", container_name]
+    if run_user is not None:
+        cmd += ["--user", run_user]
+    cmd += [
+        f"--memory={memory}",
+        f"--memory-swap={memory}",
+        f"--pids-limit={pids_limit}",
+        f"--cpus={cpus}",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+    ]
+    cmd += _bind(workspace.resolve(), "/workspace", read_only=False)
+    cmd += _bind(feedback_file.resolve(), "/tmp/feedback.txt", read_only=True)  # noqa: S108
+    for mount in read_only_mounts or []:
+        cmd += _bind(mount, str(mount), read_only=True)
+    for name in forward_env or []:
+        cmd += ["-e", name]
     return [
-        "docker",
-        "run",
-        "--rm",
-        f"--network={network}",
-        "-v",
-        f"{workspace.resolve()}:/workspace",
-        "-v",
-        f"{feedback_file.resolve()}:/tmp/feedback.txt:ro",
+        *cmd,
         "-w",
         "/workspace",
         "-e",
@@ -224,6 +476,55 @@ def build_docker_sandbox_cmd(
         docker_image,
         *inner_cmd,
     ]
+
+
+def _build_agent_env(
+    *,
+    root: Path,
+    workspace: Path,
+    feedback_file: Path,
+    isolated_home: Path | None,
+    eval_values: dict[str, str],
+    docker_network: str | None,
+) -> tuple[dict[str, str], list[str]]:
+    """Build the agent environment and the names to forward into a sandbox.
+
+    Args:
+        root: Repository root (its ``.venv/bin`` is prepended to ``PATH``).
+        workspace: Trial workspace.
+        feedback_file: Repair feedback file.
+        isolated_home: Temporary ``HOME`` for ``home`` isolation, else None.
+        eval_values: ``EVAL_*`` provenance values for the agent.
+        docker_network: Sandbox network mode, or None when not sandboxed.
+
+    Returns:
+        ``(env, forward_names)``. Agent credentials are forwarded only when the
+        sandbox has a network; with ``none`` they would be useless, so they stay
+        out and a warning explains why API-backed agents will fail.
+    """
+    env = dict(os.environ)
+    venv_bin = root / ".venv" / "bin"
+    if venv_bin.is_dir():
+        env["PATH"] = f"{venv_bin}{os.pathsep}{env.get('PATH', '')}"
+    if isolated_home is not None:
+        env["HOME"] = str(isolated_home)
+        env["XDG_CONFIG_HOME"] = str(isolated_home / ".config")
+        env["CODEX_HOME"] = str(isolated_home / ".codex")
+    env["EVAL_PROMPT_FILE"] = str(workspace / "PROMPT.md")
+    env["EVAL_GATES_FILE"] = str(workspace / "GATES.md")
+    env["EVAL_FEEDBACK_FILE"] = str(feedback_file)
+    env.update(eval_values)
+    forward = [name for name in DOCKER_EVAL_ENV if name in env]
+    if docker_network == "none":
+        print(
+            "warning: --docker-network none blocks model API access and agent "
+            "credentials are not forwarded; use --docker-network bridge for "
+            "API-backed agents",
+            file=sys.stderr,
+        )
+    elif docker_network is not None:
+        forward += [name for name in DOCKER_AGENT_ENV if name in env]
+    return env, forward
 
 
 def run_single_trial(
@@ -302,24 +603,22 @@ def run_single_trial(
         guarded_paths = _grader_owned_paths(root, task_dir)
         expected_digest = compute_integrity_digest(guarded_paths)
         recorded_isolation = "docker" if docker_image else isolation
+        hidden_tokens = hidden_test_tokens(task_dir)
 
-        env = dict(os.environ)
-        venv_bin = root / ".venv" / "bin"
-        if venv_bin.is_dir():
-            env["PATH"] = f"{venv_bin}{os.pathsep}{env.get('PATH', '')}"
-        if isolation == "home":
-            env["HOME"] = str(isolated_home)
-            env["XDG_CONFIG_HOME"] = str(isolated_home / ".config")
-            env["CODEX_HOME"] = str(isolated_home / ".codex")
-        env["EVAL_PROMPT_FILE"] = str(workspace / "PROMPT.md")
-        env["EVAL_GATES_FILE"] = str(workspace / "GATES.md")
-        env["EVAL_FEEDBACK_FILE"] = str(feedback_file)
-        env["EVAL_MODEL_ID"] = model_id
-        env["EVAL_PROVIDER"] = provider
-        env["EVAL_TEMPERATURE"] = str(temperature)
-        env["EVAL_MAX_OUTPUT_TOKENS"] = str(max_output_tokens)
-        if seed is not None:
-            env["EVAL_SEED"] = str(seed)
+        env, docker_forward = _build_agent_env(
+            root=root,
+            workspace=workspace,
+            feedback_file=feedback_file,
+            isolated_home=isolated_home if isolation == "home" else None,
+            eval_values={
+                "EVAL_MODEL_ID": model_id,
+                "EVAL_PROVIDER": provider,
+                "EVAL_TEMPERATURE": str(temperature),
+                "EVAL_MAX_OUTPUT_TOKENS": str(max_output_tokens),
+                **({"EVAL_SEED": str(seed)} if seed is not None else {}),
+            },
+            docker_network=docker_network if docker_image else None,
+        )
 
         initial_passed: int | None = None
         last_record: dict[str, object] = {}
@@ -337,7 +636,9 @@ def run_single_trial(
                 feedback=fb_arg,
                 attempt=attempt,
             )
+            container_name: str | None = None
             if docker_image:
+                container_name = f"polyglot-trial-{uuid.uuid4().hex[:12]}-a{attempt}"
                 cmd = build_docker_sandbox_cmd(
                     docker_image,
                     cmd,
@@ -345,12 +646,16 @@ def run_single_trial(
                     feedback_file=feedback_file,
                     attempt=attempt,
                     network=docker_network,
+                    container_name=container_name,
+                    read_only_mounts=external_symlink_targets(workspace),
+                    forward_env=docker_forward,
                 )
             _invoke_agent(
                 cmd,
                 workspace=workspace,
                 env=env,
                 timeout_seconds=agent_timeout_seconds,
+                container_name=container_name,
             )
             _assert_grader_files_unchanged(
                 guarded_paths, expected_digest, attempt=attempt, task_id=task_id
@@ -383,7 +688,9 @@ def run_single_trial(
             repairs_used = attempt
             if record["overall_status"] in {"PASS", "BLOCKED"}:
                 break
-            feedback_file.write_text(_format_gate_feedback(record), encoding="utf-8")
+            feedback_file.write_text(
+                _format_gate_feedback(record, hidden_tokens), encoding="utf-8"
+            )
 
         last_record["repair_iterations"] = repairs_used
         inv_errors = grader.validate_record_invariants(last_record)

@@ -15,7 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-INSTALLER_VERSION = "1.2.0"
+INSTALLER_VERSION = "1.3.0"
 
 DEFAULT_TARGETS: dict[str, Path] = {
     "codex": Path.home() / ".codex" / "skills" / "the-polyglot-protocol",
@@ -33,12 +33,27 @@ ALWAYS_EXCLUDED_NAMES: frozenset[str] = frozenset(
         ".pytest_cache",
         ".mypy_cache",
         ".ruff_cache",
+        # Local agent settings and machine state never belong in an install.
+        ".claude",
+        ".codex",
+        ".opencode",
+        ".idea",
+        ".vscode",
+        "node_modules",
+        ".DS_Store",
+        "Thumbs.db",
     }
 )
 
+# Secrets and local environment files (``.env``, ``.env.local``, ...).
+ALWAYS_EXCLUDED_PREFIXES: tuple[str, ...] = (".env",)
+ALWAYS_EXCLUDED_SUFFIXES: tuple[str, ...] = (".log", ".tmp", ".bak", ".pyc")
+
 DEV_ONLY_TOP_LEVEL: frozenset[str] = frozenset(
     {
+        ".dockerignore",
         ".github",
+        ".gitignore",
         "assets",
         "evals",
         "pyproject.toml",
@@ -107,7 +122,9 @@ def is_safe_existing_target(target: Path) -> bool:
 
     A directory is considered safe only when it is empty or already contains a
     ``SKILL.md`` whose YAML frontmatter declares exact
-    ``name: the-polyglot-protocol``.
+    ``name: the-polyglot-protocol`` and has no ``.git`` entry. Installs never
+    contain ``.git``, so a directory with one is a working clone (possibly
+    with uncommitted work) and is never replaced.
 
     Args:
         target: Existing directory path candidate.
@@ -128,6 +145,8 @@ def is_safe_existing_target(target: Path) -> bool:
         return False
     if not any(target.iterdir()):
         return True
+    if (target / ".git").exists() or (target / ".git").is_symlink():
+        return False
     skill_md = target / "SKILL.md"
     if not skill_md.is_file():
         return False
@@ -202,7 +221,13 @@ def build_ignore_filter(
 
     def _ignore(directory: str, names: list[str]) -> set[str]:
         current = Path(directory).resolve()
-        ignored = {name for name in names if name in ALWAYS_EXCLUDED_NAMES}
+        ignored = {
+            name
+            for name in names
+            if name in ALWAYS_EXCLUDED_NAMES
+            or name.startswith(ALWAYS_EXCLUDED_PREFIXES)
+            or name.endswith(ALWAYS_EXCLUDED_SUFFIXES)
+        }
         if include_dev:
             return ignored
         if current == resolved_source:
@@ -296,7 +321,8 @@ def copy_project(
             msg = (
                 f"error: refusing to delete unrelated non-empty directory: {target}\n"
                 "target must be empty or contain an existing "
-                "the-polyglot-protocol SKILL.md"
+                "the-polyglot-protocol SKILL.md install (a git clone is never "
+                "replaced)"
             )
             raise SystemExit(msg)
         if dry_run:
