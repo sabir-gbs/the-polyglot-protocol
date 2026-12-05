@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
 
@@ -612,7 +613,9 @@ def summarize_usage(usage_file: Path) -> dict[str, object] | None:
     totals = [0] * len(USAGE_COUNT_KEYS)
     cost_total: float | None = 0.0
     calls = 0
-    for raw in usage_file.read_text(encoding="utf-8").splitlines():
+    # Undecodable bytes only spoil their own line, never the whole summary.
+    text = usage_file.read_text(encoding="utf-8", errors="replace")
+    for raw in text.splitlines():
         parsed = _usage_line(raw) if raw.strip() else None
         if parsed is None:
             continue
@@ -663,6 +666,62 @@ def record_timed_out_call(usage_file: Path, timeout_seconds: int) -> None:
     lead = "\n" if text and not text.endswith("\n") else ""
     with usage_file.open("a", encoding="utf-8") as fh:
         fh.write(lead + json.dumps(line) + "\n")
+
+
+class TrialCrashedError(RuntimeError):
+    """A trial failed after it may have spent money on model calls.
+
+    The message is the original error's message. ``usage`` holds the spend
+    summed from the usage file before the trial directory was deleted (None
+    when no call wrote a usage line), so callers can still record it.
+    """
+
+    def __init__(self, message: str, *, usage: dict[str, object] | None) -> None:
+        """Store the original ``message`` and the crashed trial's ``usage``."""
+        super().__init__(message)
+        self.usage = usage
+
+
+@contextlib.contextmanager
+def _carry_usage_on_crash(usage_file: Path) -> Iterator[None]:
+    """Re-raise any error as ``TrialCrashedError`` carrying the trial's usage.
+
+    Args:
+        usage_file: Trial usage JSONL file; it must still exist on error.
+
+    Returns:
+        A context manager that yields nothing.
+
+    Raises:
+        TrialCrashedError: Wrapping any ``Exception`` raised inside the block.
+
+    Time complexity:
+        O(N) on error, where N is the usage file size; O(1) otherwise.
+
+    Space complexity:
+        O(N) on error.
+    """
+    try:
+        yield
+    except TrialCrashedError:
+        raise
+    except Exception as exc:
+        raise TrialCrashedError(str(exc), usage=summarize_usage(usage_file)) from exc
+
+
+def _keep_workspace_or_warn(workspace: Path, dest: Path) -> None:
+    """Copy the workspace to ``dest``; on failure warn instead of raising.
+
+    A failed copy (disk full, special files, an existing destination) must
+    not throw away a valid record that already carries its spend.
+    """
+    try:
+        keep_workspace_copy(workspace, dest)
+    except OSError as exc:
+        print(
+            f"warning: could not keep workspace at {dest}: {exc}",
+            file=sys.stderr,
+        )
 
 
 def _ignore_build_dirs(directory: str, names: list[str]) -> set[str]:
@@ -762,9 +821,11 @@ def run_single_trial(
 
     Raises:
         ValueError: If ``max_repairs`` exceeds 3.
-        RuntimeError: If grader-owned files change during an agent attempt or
-            the trial emits a schema-invalid record.
-        FileExistsError: If ``keep_workspace`` already exists.
+        TrialCrashedError: If anything fails after the trial directory exists,
+            for example grader-owned files changing during an agent attempt, a
+            grader error, or a schema-invalid record. It is a ``RuntimeError``
+            that keeps the original message and carries the trial's ``usage``.
+            A failed ``keep_workspace`` copy only prints a warning.
 
     Time complexity:
         O(R * T), where R <= 4 attempts and T is agent + grading runtime.
@@ -780,17 +841,22 @@ def run_single_trial(
     grader = _load_sibling("grade-eval.py", root)
     task_dir = root / "evals" / "tasks" / task_id
 
-    with tempfile.TemporaryDirectory(prefix="polyglot-trial-") as tmp:
-        tmp_root = Path(tmp)
+    with contextlib.ExitStack() as stack:
+        tmp_root = Path(
+            stack.enter_context(tempfile.TemporaryDirectory(prefix="polyglot-trial-"))
+        )
+        # Outside the workspace, so usage lines are never graded or blinded.
+        usage_file = tmp_root / "usage.jsonl"
+        usage_file.write_text("", encoding="utf-8")
+        # Entered last so it exits first: it reads the usage file before the
+        # temporary directory, and the spend it holds, is deleted.
+        stack.enter_context(_carry_usage_on_crash(usage_file))
         workspace = tmp_root / "workspace"
         context_file = tmp_root / "context.json"
         isolated_home = tmp_root / "home"
         isolated_home.mkdir()
         feedback_file = tmp_root / "feedback.txt"
         feedback_file.write_text("", encoding="utf-8")
-        # Outside the workspace, so usage lines are never graded or blinded.
-        usage_file = tmp_root / "usage.jsonl"
-        usage_file.write_text("", encoding="utf-8")
 
         ctx = runner.provision_workspace(
             task_id, arm, workspace, context_out=context_file, root=root
@@ -902,7 +968,7 @@ def run_single_trial(
             msg = f"error: trial emitted schema-invalid record: {inv_errors}"
             raise RuntimeError(msg)
         if keep_workspace is not None:
-            keep_workspace_copy(workspace, keep_workspace)
+            _keep_workspace_or_warn(workspace, keep_workspace)
         return last_record
 
 
@@ -964,24 +1030,29 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entry point for ``run-trial.py``."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    record = run_single_trial(
-        args.task,
-        args.arm,
-        args.agent_cmd,
-        model_id=args.model_id,
-        provider=args.provider,
-        cohort=args.cohort,
-        temperature=args.temperature,
-        max_output_tokens=args.max_output_tokens,
-        seed=args.seed,
-        pair_id=args.pair_id,
-        docker_image=args.docker_image,
-        docker_network=args.docker_network,
-        isolation=args.isolation,
-        agent_timeout_seconds=args.agent_timeout_seconds,
-        effort=args.effort,
-        root=ROOT,
-    )
+    try:
+        record = run_single_trial(
+            args.task,
+            args.arm,
+            args.agent_cmd,
+            model_id=args.model_id,
+            provider=args.provider,
+            cohort=args.cohort,
+            temperature=args.temperature,
+            max_output_tokens=args.max_output_tokens,
+            seed=args.seed,
+            pair_id=args.pair_id,
+            docker_image=args.docker_image,
+            docker_network=args.docker_network,
+            isolation=args.isolation,
+            agent_timeout_seconds=args.agent_timeout_seconds,
+            effort=args.effort,
+            root=ROOT,
+        )
+    except TrialCrashedError as exc:
+        # Show the spend so a crashed trial's cost is never invisible.
+        print(f"{exc}\ncrashed trial usage: {json.dumps(exc.usage)}", file=sys.stderr)
+        return 1
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         with args.out.open("a", encoding="utf-8") as fh:

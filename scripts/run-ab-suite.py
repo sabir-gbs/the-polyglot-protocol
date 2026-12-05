@@ -75,6 +75,38 @@ def build_schedule(
     return schedule
 
 
+def crashed_trials_path(out_path: Path) -> Path:
+    """Return the sidecar JSONL holding crashed trials next to ``out_path``.
+
+    For ``records.jsonl`` this is ``records.crashed.jsonl``. Each line is
+    ``{"task_id", "arm", "seed", "pair_id", "model_id", "error", "usage"}``,
+    where ``usage`` has the trial-record ``usage`` shape or is null.
+
+    Args:
+        out_path: The suite's records JSONL path.
+
+    Returns:
+        Sidecar path in the same directory.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(1).
+
+    Space complexity:
+        O(1).
+    """
+    return out_path.with_name(f"{out_path.stem}.crashed.jsonl")
+
+
+def _append_crashed_trial(path: Path, entry: dict[str, object]) -> None:
+    """Append one crashed-trial line to the sidecar file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\n")
+
+
 def _keep_dirs(
     schedule: list[tuple[str, str, int, str]], keep_root: Path | None
 ) -> list[Path | None]:
@@ -148,7 +180,9 @@ def run_ab_suite(
         Summary dictionary produced by ``scripts/analyze-results.py``.
 
     Raises:
-        RuntimeError: If a trial emits a schema-invalid record.
+        RuntimeError: If a trial crashes (``TrialCrashedError``, for example a
+            schema-invalid record or changed grader files). The trial's spend
+            is first appended to ``crashed_trials_path(out_path)``.
         FileExistsError: If ``out_path`` already holds records and ``append``
             is False, or a kept-workspace folder for this schedule already
             exists (checked before any trial runs).
@@ -182,25 +216,42 @@ def run_ab_suite(
     for (task_id, arm, seed, pair_id), keep_dir in zip(
         schedule, keep_dirs, strict=True
     ):
-        rec: dict[str, object] = trial_mod.run_single_trial(
-            task_id,
-            arm,
-            agent_cmd,
-            model_id=model_id,
-            provider=provider,
-            cohort=cohort,
-            temperature=temperature,
-            max_output_tokens=max_output_tokens,
-            seed=seed,
-            pair_id=pair_id,
-            docker_image=docker_image,
-            docker_network=docker_network,
-            isolation=isolation,
-            agent_timeout_seconds=agent_timeout_seconds,
-            effort=effort,
-            keep_workspace=keep_dir,
-            root=root,
-        )
+        try:
+            rec: dict[str, object] = trial_mod.run_single_trial(
+                task_id,
+                arm,
+                agent_cmd,
+                model_id=model_id,
+                provider=provider,
+                cohort=cohort,
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+                seed=seed,
+                pair_id=pair_id,
+                docker_image=docker_image,
+                docker_network=docker_network,
+                isolation=isolation,
+                agent_timeout_seconds=agent_timeout_seconds,
+                effort=effort,
+                keep_workspace=keep_dir,
+                root=root,
+            )
+        except trial_mod.TrialCrashedError as exc:
+            # Keep the crashed trial's spend before the suite stops.
+            if out_path is not None:
+                _append_crashed_trial(
+                    crashed_trials_path(out_path),
+                    {
+                        "task_id": task_id,
+                        "arm": arm,
+                        "seed": seed,
+                        "pair_id": pair_id,
+                        "model_id": model_id,
+                        "error": str(exc),
+                        "usage": exc.usage,
+                    },
+                )
+            raise
         records.append(rec)
         if out_path is not None:
             with out_path.open("a", encoding="utf-8") as fh:

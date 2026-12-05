@@ -368,6 +368,104 @@ def test_timed_out_call_makes_trial_cost_unknown(tmp_path: Path) -> None:
     assert grader.validate_record_invariants(rec) == []
 
 
+def _usage_writing_agent(tmp_path: Path) -> Path:
+    """Write a stub agent that only appends one usage line per call."""
+    agent = tmp_path / "usage_only_agent.py"
+    agent.write_text(
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "with Path(os.environ['POLYGLOT_USAGE_FILE']).open('a') as fh:\n"
+        f"    fh.write(json.dumps({USAGE_LINE!r}) + '\\n')\n",
+        encoding="utf-8",
+    )
+    return agent
+
+
+def _fail_integrity_check(*_args: object, **_kwargs: object) -> None:
+    """Stand-in for the grader-file check that always reports tampering."""
+    msg = "error: grader-owned files changed during agent attempt 0"
+    raise RuntimeError(msg)
+
+
+def test_crashed_trial_keeps_usage_on_the_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        trial_driver, "_assert_grader_files_unchanged", _fail_integrity_check
+    )
+    with pytest.raises(trial_driver.TrialCrashedError) as info:
+        trial_driver.run_single_trial(
+            SQL_TASK,
+            "baseline",
+            f"{sys.executable} {_usage_writing_agent(tmp_path)}",
+            model_id="mock-model",
+            provider="local-test",
+            root=REPO_ROOT,
+        )
+    assert info.value.usage == {**USAGE_LINE, "calls": 1}
+    # Still a RuntimeError with the original message, so old callers work.
+    assert isinstance(info.value, RuntimeError)
+    assert "grader-owned files changed" in str(info.value)
+
+
+def test_suite_records_spend_of_a_crashed_trial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        trial_driver, "_assert_grader_files_unchanged", _fail_integrity_check
+    )
+    real_load = ab_suite._load_sibling
+
+    def _load(name: str, root: Path = REPO_ROOT) -> object:
+        return trial_driver if name == "run-trial.py" else real_load(name, root)
+
+    monkeypatch.setattr(ab_suite, "_load_sibling", _load)
+    out = tmp_path / "records.jsonl"
+    with pytest.raises(trial_driver.TrialCrashedError):
+        ab_suite.run_ab_suite(
+            [SQL_TASK],
+            ["baseline", "treatment"],
+            [0],
+            f"{sys.executable} {_usage_writing_agent(tmp_path)}",
+            model_id="mock-model",
+            provider="local-test",
+            out_path=out,
+            root=REPO_ROOT,
+        )
+    crashed = [
+        json.loads(line)
+        for line in (tmp_path / "records.crashed.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    assert len(crashed) == 1
+    assert crashed[0]["task_id"] == SQL_TASK
+    assert crashed[0]["pair_id"] == f"{SQL_TASK}:seed-0"
+    assert crashed[0]["model_id"] == "mock-model"
+    assert crashed[0]["usage"] == {**USAGE_LINE, "calls": 1}
+    assert "grader-owned files changed" in crashed[0]["error"]
+
+
+def test_failed_keep_copy_warns_and_keeps_the_record(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("", encoding="utf-8")
+    rec = trial_driver.run_single_trial(
+        SQL_TASK,
+        "baseline",
+        f"{sys.executable} {_usage_writing_agent(tmp_path)}",
+        model_id="mock-model",
+        provider="local-test",
+        max_repairs=0,
+        keep_workspace=blocker / "kept",
+        root=REPO_ROOT,
+    )
+    assert rec["usage"] == {**USAGE_LINE, "calls": 1}
+    assert grader.validate_record_invariants(rec) == []
+    assert "warning: could not keep workspace" in capsys.readouterr().err
+
+
 # --- run-ab-suite.py --------------------------------------------------------
 
 
