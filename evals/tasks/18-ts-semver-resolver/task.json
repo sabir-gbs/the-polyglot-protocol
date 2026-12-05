@@ -38,7 +38,7 @@
       "reason": "@ts-ignore prohibited"
     },
     {
-      "pattern": "(?:\\bfrom\\s*|\\bimport\\s*\\(?\\s*)[\"'](?!node:|\\.)",
+      "pattern": "(?m)^[ \\t]*(?:import|export)\\b[^;'\"`]*\\bfrom\\s*[\"'](?!node:|\\.)|^[ \\t]*import\\s*[\"'](?!node:|\\.)|\\bimport\\s*\\(\\s*(?![\"'](?:node:|\\.))",
       "reason": "runtime dependencies prohibited (only node: built-ins and relative imports)"
     },
     {
