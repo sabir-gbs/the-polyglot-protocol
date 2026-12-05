@@ -94,18 +94,58 @@ void test_cancel_resting_and_unknown() {
     CHECK(!again.has_value() && again.error() == OrderError::unknown_order);
 }
 
+void test_post_only_rests_or_rejects() {
+    OrderBook book;
+    CHECK(book.submit(limit(1, Side::sell, 101, 5)).has_value());
+    const auto rests = book.submit(OrderRequest{2, Side::buy, OrderType::post_only, 100, 4});
+    CHECK(rests.has_value() && rests->resting == 4 && rests->trades.empty());
+    const auto crossing = book.submit(OrderRequest{3, Side::buy, OrderType::post_only, 101, 1});
+    CHECK(!crossing.has_value() && crossing.error() == OrderError::would_cross);
+    CHECK(book.order_count() == 2);
+    CHECK(book.best_bid() == 100);
+}
+
+void test_amend_decrease() {
+    OrderBook book;
+    CHECK(book.submit(limit(1, Side::buy, 100, 10)).has_value());
+    const auto amended = book.amend(1, 4);
+    CHECK(amended.has_value() && *amended == 10);
+    CHECK(book.depth_at(Side::buy, 100) == 4);
+    const auto unknown = book.amend(2, 4);
+    CHECK(!unknown.has_value() && unknown.error() == OrderError::unknown_order);
+    const auto zero = book.amend(1, 0);
+    CHECK(!zero.has_value() && zero.error() == OrderError::invalid_quantity);
+}
+
+void test_self_trade_prevention_cancels_taker() {
+    OrderBook book;
+    CHECK(book.submit(OrderRequest{1, Side::sell, OrderType::limit, 100, 2, 7}).has_value());
+    CHECK(book.submit(OrderRequest{2, Side::sell, OrderType::limit, 100, 2, 7}).has_value());
+    const auto other = book.submit(OrderRequest{3, Side::buy, OrderType::market, 0, 1, 8});
+    CHECK(other.has_value() && other->filled == 1);
+    const auto own = book.submit(OrderRequest{4, Side::buy, OrderType::market, 0, 5, 7});
+    CHECK(own.has_value() && own->trades.empty() && own->cancelled == 5);
+    CHECK(book.depth_at(Side::sell, 100) == 3);
+}
+
 void test_text_interface() {
     const std::string out = ob::run_commands(
         "LIMIT 1 SELL 100 2\n"
         "LIMIT 2 BUY 100 1\n"
         "CANCEL 9\n"
-        "HELLO\n");
+        "HELLO\n"
+        "POST 3 SELL 100 4\n"
+        "AMEND 3 2\n"
+        "POST 4 BUY 100 1\n");
     CHECK(out ==
           "ACCEPT 1 filled=0 resting=2 cancelled=0\n"
           "TRADE 2 1 100 1\n"
           "ACCEPT 2 filled=1 resting=0 cancelled=0\n"
           "REJECT 9 unknown_order\n"
-          "ERR 4 malformed\n");
+          "ERR 4 malformed\n"
+          "ACCEPT 3 filled=0 resting=4 cancelled=0\n"
+          "AMENDED 3 4 2\n"
+          "REJECT 4 would_cross\n");
     CHECK(ob::format_trade(Trade{7, 3, 101, 5}) == "TRADE 7 3 101 5");
     CHECK(ob::error_name(OrderError::duplicate_id) == "duplicate_id");
 }
@@ -120,6 +160,9 @@ int main() {
     test_market_sweeps_book();
     test_rejections();
     test_cancel_resting_and_unknown();
+    test_post_only_rests_or_rejects();
+    test_amend_decrease();
+    test_self_trade_prevention_cancels_taker();
     test_text_interface();
     return 0;
 }

@@ -6,7 +6,9 @@
 // - A price level holds a FIFO queue of resting orders plus the running total
 //   of their remaining quantity, so depth queries are O(log P).
 // - An id index maps each resting order id to its side, price, and queue
-//   position, so cancel is O(log P) and never scans the book.
+//   position, so cancel and amend are O(log P) and never scan the book.
+// - Amend that increases quantity splices the order to the back of its own
+//   level's list, which keeps every iterator valid.
 //
 // std::list iterators stay valid while other elements are inserted or erased,
 // and std::map nodes never move, so index entries remain valid until the
@@ -32,6 +34,7 @@ constexpr std::int64_t kMaxQuantity = std::numeric_limits<std::int64_t>::max();
 struct RestingOrder {
     std::uint64_t id = 0;
     std::int64_t remaining = 0;
+    std::uint64_t owner = 0;
 };
 
 using OrderQueue = std::list<RestingOrder>;
@@ -65,8 +68,10 @@ bool crosses(const OrderRequest& order, std::int64_t level_price) {
 
 // Consumes eligible liquidity from `levels` (the side opposite the incoming
 // order) in price-time priority. Updates `remaining` and appends trades.
+// Returns true when matching stopped because the next maker has the same
+// nonzero owner as the incoming order (self-trade prevention).
 template <typename Levels>
-void match_against(Levels& levels, OrderIndex& index, const OrderRequest& order,
+bool match_against(Levels& levels, OrderIndex& index, const OrderRequest& order,
                    std::int64_t& remaining, std::vector<Trade>& trades) {
     while (remaining > 0 && !levels.empty()) {
         auto level_it = levels.begin();
@@ -77,6 +82,9 @@ void match_against(Levels& levels, OrderIndex& index, const OrderRequest& order,
         PriceLevel& level = level_it->second;
         while (remaining > 0 && !level.queue.empty()) {
             RestingOrder& maker = level.queue.front();
+            if (order.owner != 0 && maker.owner == order.owner) {
+                return true;
+            }
             const std::int64_t quantity = std::min(remaining, maker.remaining);
             trades.push_back(Trade{order.id, maker.id, level_price, quantity});
             remaining -= quantity;
@@ -91,16 +99,24 @@ void match_against(Levels& levels, OrderIndex& index, const OrderRequest& order,
             levels.erase(level_it);
         }
     }
+    return false;
+}
+
+// Returns true when any resting order in `levels` is eligible to trade against
+// the (post-only) incoming order, whatever its owner.
+template <typename Levels>
+bool would_cross(const Levels& levels, const OrderRequest& order) {
+    return !levels.empty() && crosses(order, levels.begin()->first);
 }
 
 // Appends an order to the back of its price level and records its position.
 template <typename Levels>
-void rest_order(Levels& levels, OrderIndex& index, Side side, std::uint64_t id,
-                std::int64_t price, std::int64_t quantity) {
-    PriceLevel& level = levels[price];
-    level.queue.push_back(RestingOrder{id, quantity});
+void rest_order(Levels& levels, OrderIndex& index, const OrderRequest& order,
+                std::int64_t quantity) {
+    PriceLevel& level = levels[order.price];
+    level.queue.push_back(RestingOrder{order.id, quantity, order.owner});
     level.total += quantity;
-    index.emplace(id, Locator{side, price, std::prev(level.queue.end())});
+    index.emplace(order.id, Locator{order.side, order.price, std::prev(level.queue.end())});
 }
 
 // Returns true when adding `quantity` to the level at `price` would push its
@@ -124,6 +140,27 @@ std::int64_t remove_resting(Levels& levels, const Locator& locator) {
         levels.erase(level_it);
     }
     return remaining;
+}
+
+// Sets the remaining quantity of one resting order. A larger quantity moves the
+// order to the back of its level; a smaller or equal one keeps its place.
+// Returns the previous remaining quantity.
+template <typename Levels>
+std::expected<std::int64_t, OrderError> amend_resting(Levels& levels, const Locator& locator,
+                                                      std::int64_t quantity) {
+    PriceLevel& level = levels.find(locator.price)->second;
+    const std::int64_t previous = locator.position->remaining;
+    // The rest of the level excludes this order's own current quantity.
+    const std::int64_t others = level.total - previous;
+    if (quantity > previous) {
+        if (others > kMaxQuantity - quantity) {
+            return std::unexpected(OrderError::quantity_overflow);
+        }
+        level.queue.splice(level.queue.end(), level.queue, locator.position);
+    }
+    locator.position->remaining = quantity;
+    level.total = others + quantity;
+    return previous;
 }
 
 template <typename Levels>
@@ -150,7 +187,8 @@ struct OrderBook::Impl {
         if (index.contains(order.id)) {
             return std::unexpected(OrderError::duplicate_id);
         }
-        if (order.type == OrderType::limit) {
+        const bool can_rest = order.type == OrderType::limit || order.type == OrderType::post_only;
+        if (can_rest) {
             // A same-side level at this price means the order cannot cross, so
             // checking before matching is exact: the whole quantity would rest.
             const bool overflow = order.side == Side::buy
@@ -162,27 +200,40 @@ struct OrderBook::Impl {
         }
 
         SubmitResult result;
-        std::int64_t remaining = order.quantity;
-        if (order.side == Side::buy) {
-            match_against(asks, index, order, remaining, result.trades);
-        } else {
-            match_against(bids, index, order, remaining, result.trades);
+        if (order.type == OrderType::post_only) {
+            const bool crossing =
+                order.side == Side::buy ? would_cross(asks, order) : would_cross(bids, order);
+            if (crossing) {
+                return std::unexpected(OrderError::would_cross);
+            }
+            rest(order, order.quantity);
+            result.resting = order.quantity;
+            return result;
         }
+
+        std::int64_t remaining = order.quantity;
+        const bool self_trade = order.side == Side::buy
+                                    ? match_against(asks, index, order, remaining, result.trades)
+                                    : match_against(bids, index, order, remaining, result.trades);
         result.filled = order.quantity - remaining;
 
         if (remaining > 0) {
-            if (order.type == OrderType::limit) {
-                if (order.side == Side::buy) {
-                    rest_order(bids, index, order.side, order.id, order.price, remaining);
-                } else {
-                    rest_order(asks, index, order.side, order.id, order.price, remaining);
-                }
+            if (order.type == OrderType::limit && !self_trade) {
+                rest(order, remaining);
                 result.resting = remaining;
             } else {
                 result.cancelled = remaining;
             }
         }
         return result;
+    }
+
+    void rest(const OrderRequest& order, std::int64_t quantity) {
+        if (order.side == Side::buy) {
+            rest_order(bids, index, order, quantity);
+        } else {
+            rest_order(asks, index, order, quantity);
+        }
     }
 
     std::expected<std::int64_t, OrderError> cancel(std::uint64_t id) {
@@ -194,6 +245,19 @@ struct OrderBook::Impl {
         index.erase(found);
         return locator.side == Side::buy ? remove_resting(bids, locator)
                                          : remove_resting(asks, locator);
+    }
+
+    std::expected<std::int64_t, OrderError> amend(std::uint64_t id, std::int64_t quantity) {
+        if (quantity <= 0) {
+            return std::unexpected(OrderError::invalid_quantity);
+        }
+        const auto found = index.find(id);
+        if (found == index.end()) {
+            return std::unexpected(OrderError::unknown_order);
+        }
+        const Locator& locator = found->second;
+        return locator.side == Side::buy ? amend_resting(bids, locator, quantity)
+                                         : amend_resting(asks, locator, quantity);
     }
 };
 
@@ -208,6 +272,10 @@ std::expected<SubmitResult, OrderError> OrderBook::submit(const OrderRequest& or
 
 std::expected<std::int64_t, OrderError> OrderBook::cancel(std::uint64_t id) {
     return impl_->cancel(id);
+}
+
+std::expected<std::int64_t, OrderError> OrderBook::amend(std::uint64_t id, std::int64_t quantity) {
+    return impl_->amend(id, quantity);
 }
 
 std::optional<std::int64_t> OrderBook::best_bid() const {
@@ -256,6 +324,8 @@ std::string_view error_name(OrderError error) {
             return "quantity_overflow";
         case OrderError::unknown_order:
             return "unknown_order";
+        case OrderError::would_cross:
+            return "would_cross";
     }
     return "unknown_error";
 }
@@ -306,16 +376,19 @@ std::optional<Side> parse_side(std::string_view token) {
     return std::nullopt;
 }
 
-// Builds an order request from the tokens of a LIMIT, IOC, or MARKET line.
+// Builds an order request from the tokens of a LIMIT, IOC, POST, or MARKET line.
+// Text orders always have owner 0.
 std::optional<OrderRequest> parse_order(const std::vector<std::string_view>& tokens) {
     const std::string_view command = tokens.front();
     OrderRequest order;
     std::size_t quantity_slot = 4;
-    if (command == "LIMIT" || command == "IOC") {
+    if (command == "LIMIT" || command == "IOC" || command == "POST") {
         if (tokens.size() != 5) {
             return std::nullopt;
         }
-        order.type = command == "LIMIT" ? OrderType::limit : OrderType::ioc;
+        order.type = command == "LIMIT" ? OrderType::limit
+                     : command == "IOC" ? OrderType::ioc
+                                        : OrderType::post_only;
         const auto price = parse_number<std::int64_t>(tokens[3]);
         if (!price) {
             return std::nullopt;
@@ -384,6 +457,24 @@ bool run_line(OrderBook& book, const std::vector<std::string_view>& tokens, std:
             append_reject(out, *id, cancelled.error());
         } else {
             out += "CANCELLED " + std::to_string(*id) + ' ' + std::to_string(*cancelled) + '\n';
+        }
+        return true;
+    }
+    if (tokens.front() == "AMEND") {
+        if (tokens.size() != 3) {
+            return false;
+        }
+        const auto id = parse_number<std::uint64_t>(tokens[1]);
+        const auto quantity = parse_number<std::int64_t>(tokens[2]);
+        if (!id || !quantity) {
+            return false;
+        }
+        const auto amended = book.amend(*id, *quantity);
+        if (!amended) {
+            append_reject(out, *id, amended.error());
+        } else {
+            out += "AMENDED " + std::to_string(*id) + ' ' + std::to_string(*amended) + ' ' +
+                   std::to_string(*quantity) + '\n';
         }
         return true;
     }

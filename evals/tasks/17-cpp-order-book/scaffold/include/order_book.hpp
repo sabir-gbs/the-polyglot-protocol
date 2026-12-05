@@ -15,7 +15,7 @@ namespace ob {
 
 enum class Side : std::uint8_t { buy, sell };
 
-enum class OrderType : std::uint8_t { limit, ioc, market };
+enum class OrderType : std::uint8_t { limit, ioc, market, post_only };
 
 enum class OrderError : std::uint8_t {
     invalid_quantity,
@@ -23,6 +23,7 @@ enum class OrderError : std::uint8_t {
     duplicate_id,
     quantity_overflow,
     unknown_order,
+    would_cross,
 };
 
 struct Trade {
@@ -40,6 +41,7 @@ struct OrderRequest {
     OrderType type = OrderType::limit;
     std::int64_t price = 0;
     std::int64_t quantity = 0;
+    std::uint64_t owner = 0;
 };
 
 struct SubmitResult {
@@ -60,6 +62,8 @@ public:
 
     [[nodiscard]] std::expected<SubmitResult, OrderError> submit(const OrderRequest& order);
     [[nodiscard]] std::expected<std::int64_t, OrderError> cancel(std::uint64_t id);
+    [[nodiscard]] std::expected<std::int64_t, OrderError> amend(std::uint64_t id,
+                                                                std::int64_t quantity);
 
     [[nodiscard]] std::optional<std::int64_t> best_bid() const;
     [[nodiscard]] std::optional<std::int64_t> best_ask() const;
