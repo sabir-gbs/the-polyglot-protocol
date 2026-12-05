@@ -214,8 +214,10 @@ coverage as well as pass or fail.
   `6/6 PASS` on `reference/` and `5/6 FAIL` at `G4_tests` on `faulty/`);
   `4/23` (`08`, `09a`, `09b`, `10b`) require Docker /
   CI (`--verify-self --strict`) where Go, JDK 21, .NET 10 SDK, and PostgreSQL 16
-  are installed. The `docker-eval-matrix` CI job verified all `15/15` in strict
-  mode (zero `BLOCKED`) at harness `2.1.0`.
+  are installed. The `docker-eval-matrix` CI job verified all `18` tasks of
+  `main` (`01`–`13`, `19`–`21`) in strict mode (zero `BLOCKED`) at commit
+  `41c31c5`, harness `2.1.0`. Tasks `14`–`18` and harness `2.2.0` (records
+  with `usage` and `edge_cases`) have not run in CI yet.
 - **Live LLM A/B Pilot Results ([evals/results/haiku-5-5-pilot.jsonl](../../evals/results/haiku-5-5-pilot.jsonl))**
   (exploratory only: one seed per task, below the `>= 5` paired-trial bar for
   publishing uplift; recorded before harness `2.1.0`, so the records do not
