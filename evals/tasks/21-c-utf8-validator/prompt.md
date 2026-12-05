@@ -34,5 +34,5 @@ utf8_status utf8_validate(const uint8_t *buf, size_t len,
 - Code must be warning-free under `-std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion` and clean under ASan and UBSan. `strcpy`, `strcat`, `sprintf`, and `gets` are banned.
 
 ### What the Grader Checks
-- `G1`–`G3`: the commands in `GATES.md` (compile, `-fsyntax-only` with `-Wstrict-prototypes`, then your tests built and run with `-fsanitize=address,undefined`).
+- `G1`–`G3`: the commands in `GATES.md` (compile, `-fsyntax-only` with `-Wstrict-prototypes`, then your tests built and run with `-fsanitize=address,undefined -fno-sanitize-recover=all`, so any sanitizer report fails the run).
 - `G4`: your tests, then grader-owned hidden tests built and run with the same sanitizers. They cover every rule above, including its boundary values: empty input, embedded NUL, the first and last valid value of every table row, the bytes just outside each row (surrogates, overlongs, `F4 90`, `F5`), truncation at the end of the buffer, exact counts and offsets, a large buffer, and every `UTF8_ERR_ARG` case.

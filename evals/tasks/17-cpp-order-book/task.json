@@ -23,7 +23,7 @@
   "public_commands": [
     "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Iinclude src/order_book.cpp tests/test_order_book.cpp -o test_ob",
     "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wnon-virtual-dtor -Wold-style-cast -Iinclude -fsyntax-only src/order_book.cpp tests/test_order_book.cpp",
-    "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude src/order_book.cpp tests/test_order_book.cpp -o test_ob_san && ./test_ob_san"
+    "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude src/order_book.cpp tests/test_order_book.cpp -o test_ob_san && ./test_ob_san"
   ],
   "banned_patterns": [
     {
@@ -59,7 +59,7 @@
       "required_tools": [
         "g++>=14"
       ],
-      "command": "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude src/order_book.cpp tests/test_order_book.cpp -o test_ob_san && ./test_ob_san",
+      "command": "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude src/order_book.cpp tests/test_order_book.cpp -o test_ob_san && ./test_ob_san",
       "timeout_seconds": 180
     },
     "G4_tests": {
@@ -67,7 +67,7 @@
       "required_tools": [
         "g++>=14"
       ],
-      "command": "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude src/order_book.cpp tests/test_order_book.cpp -o test_ob_san && g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude src/order_book.cpp hidden_tests/test_hidden_order_book.cpp -o test_ob_hidden && { ./test_ob_san 2>&1; pub=$?; ./test_ob_hidden 2>&1; hid=$?; [ \"$pub\" -eq 0 ] && [ \"$hid\" -eq 0 ]; }",
+      "command": "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude src/order_book.cpp tests/test_order_book.cpp -o test_ob_san && g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude src/order_book.cpp hidden_tests/test_hidden_order_book.cpp -o test_ob_hidden && { ./test_ob_san 2>&1; pub=$?; ./test_ob_hidden 2>&1; hid=$?; [ \"$pub\" -eq 0 ] && [ \"$hid\" -eq 0 ]; }",
       "timeout_seconds": 300
     }
   },

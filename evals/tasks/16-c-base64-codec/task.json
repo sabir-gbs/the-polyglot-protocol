@@ -21,7 +21,7 @@
   ],
   "public_commands": [
     "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Iinclude -c src/b64.c -o build_b64.o",
-    "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude src/b64.c tests/test_b64.c -o test_b64_san && ./test_b64_san"
+    "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude src/b64.c tests/test_b64.c -o test_b64_san && ./test_b64_san"
   ],
   "banned_patterns": [
     {
@@ -57,14 +57,14 @@
       "required_tools": [
         "gcc>=14"
       ],
-      "command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude src/b64.c tests/test_b64.c -o test_b64_san && ./test_b64_san"
+      "command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude src/b64.c tests/test_b64.c -o test_b64_san && ./test_b64_san"
     },
     "G4_tests": {
       "applicable": true,
       "required_tools": [
         "gcc>=14"
       ],
-      "command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude src/b64.c tests/test_b64.c -o test_b64_san && ./test_b64_san && gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude src/b64.c hidden_tests/test_hidden_b64.c -o test_b64_hidden && ./test_b64_hidden"
+      "command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude src/b64.c tests/test_b64.c -o test_b64_san && ./test_b64_san && gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude src/b64.c hidden_tests/test_hidden_b64.c -o test_b64_hidden && ./test_b64_hidden"
     }
   },
   "measure": {

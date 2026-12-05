@@ -260,7 +260,7 @@ built the same way, linked against `src/order_book.cpp`, and use the
 ```sh
 g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Iinclude src/order_book.cpp tests/test_order_book.cpp -o test_ob
 g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wnon-virtual-dtor -Wold-style-cast -Iinclude -fsyntax-only src/order_book.cpp tests/test_order_book.cpp
-g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude src/order_book.cpp tests/test_order_book.cpp -o test_ob_san && ./test_ob_san
+g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude src/order_book.cpp tests/test_order_book.cpp -o test_ob_san && ./test_ob_san
 ```
 
 AddressSanitizer runs with leak detection on, and any sanitizer report fails
