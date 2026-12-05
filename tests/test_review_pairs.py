@@ -195,6 +195,9 @@ def test_benchmark_profile_validates() -> None:
     assert "--effort high" in roles["auditor_b"].command
     assert "--effort medium" in roles["judge"].command
     assert roles["auditor_a"].model != roles["auditor_b"].model
+    # Claude reviewers must not load MCP servers from user or project config.
+    for role in ("auditor_b", "judge"):
+        assert "--strict-mcp-config" in roles[role].command, role
 
 
 # --------------------------------------------------------------------------- #

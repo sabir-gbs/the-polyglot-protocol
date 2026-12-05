@@ -20,11 +20,11 @@ live only in this file.
       "roles": ["auditor_a"]
     },
     "claude-high": {
-      "command": "claude -p --model {model} --effort high --tools Read,Glob,Grep --setting-sources project --disable-slash-commands --no-session-persistence --output-format json < {prompt_file}",
+      "command": "claude -p --model {model} --effort high --tools Read,Glob,Grep --setting-sources project --strict-mcp-config --disable-slash-commands --no-session-persistence --output-format json < {prompt_file}",
       "roles": ["auditor_b"]
     },
     "claude-medium": {
-      "command": "claude -p --model {model} --effort medium --tools Read,Glob,Grep --setting-sources project --disable-slash-commands --no-session-persistence --output-format json < {prompt_file}",
+      "command": "claude -p --model {model} --effort medium --tools Read,Glob,Grep --setting-sources project --strict-mcp-config --disable-slash-commands --no-session-persistence --output-format json < {prompt_file}",
       "roles": ["orchestrator"]
     }
   },
