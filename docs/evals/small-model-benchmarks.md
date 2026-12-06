@@ -206,6 +206,84 @@ coverage as well as pass or fail.
 | `20-rust-range-merge` | edge-case | `rust.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 | `21-c-utf8-validator` | edge-case | `c.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 
+## Protocol Uplift Benchmark
+
+The uplift benchmark asks whether the protocol helps a low-end builder write
+better software, not only whether it passes. Haiku 5.5 builds each held-out
+task twice, without the protocol (`baseline`) and with it (`treatment`);
+hidden tests and runtime measurements grade both; two blind auditors from
+different model families review each pair as sides `A` and `B`; and a judge
+merges their findings. The design, its pre-registered metrics and the pilot
+deviation are in
+[`protocol-uplift-benchmark-design.md`](../workflow/protocol-uplift-benchmark-design.md);
+the model stack is in [`uplift-benchmark.md`](../../profiles/uplift-benchmark.md).
+
+### Commands
+
+```sh
+python3 scripts/run-ab-suite.py --tasks <ids> --arms baseline treatment --seeds 0 1 2 \
+  --agent-cmd "python3 $PWD/scripts/claude-trial-agent.py --model claude-haiku-5-5 --effort medium" \
+  --model-id claude-haiku-5-5 --provider anthropic --cohort small-fast --effort medium \
+  --isolation cli-native --agent-timeout-seconds 900 \
+  --out evals/results/<run>/records.jsonl --keep-workspaces evals/results/<run>/workspaces \
+  --budget-usd 50 --budget-run-dirs <earlier run dirs>
+python3 scripts/measure-submission.py --run-dir evals/results/<run>
+python3 scripts/review-pairs.py --run-dir "$PWD/evals/results/<run>" --budget-usd 49 \
+  --budget-run-dirs <earlier run dirs> --codex-usd-per-mtok-in 2.00 \
+  --codex-usd-per-mtok-out 10.00 --codex-usd-per-mtok-cached 0.10
+python3 scripts/build-uplift-report.py --run-dir evals/results/<run> \
+  --builder-effort medium --timeout-seconds 900 --budget-run-dirs <earlier run dirs>
+```
+
+Run the measure step once per run: it appends a row per submission. Do not
+change `scripts/` or a task while builds run; the grader-integrity check
+rejects the trial, and the suite stops.
+
+### Run layout
+
+`evals/results/<run>/` holds `records.jsonl` (one row per build),
+`records.crashed.jsonl`, `measurements.jsonl`, `reviews.jsonl` (one row per
+auditor or judge call), `spend.jsonl` (review spend), and `report.md`. The
+builder `workspaces/`, the blinded `blind/` copies with their sealed
+mappings, and the raw `reviews/` answers stay local: git and
+`validate-workspace.py` ignore them.
+
+### Pilot result (2026-12-06, protocol `00600d8`)
+
+[`evals/results/uplift-pilot/report.md`](../../evals/results/uplift-pilot/report.md):
+5 tasks (`14` to `18`), 3 repeats, both arms, Haiku 5.5 on medium effort.
+
+- **Headline at the ceiling.** All 30 builds passed every gate and every
+  hidden edge case (507 of 507 per arm), so the paired uplift is `+0.00`
+  (15 ties). Tuning had already shown this: Haiku 5.5 passed all 39 baseline
+  tuning runs, and tasks could not be hardened fairly into the 20% to 60%
+  band.
+- **Blind review favours the protocol on tests and structure, not on
+  correctness.** Mean scores over both auditors, baseline to treatment: tests
+  7.44 to 8.74, maintainability 7.67 to 8.37, clarity 7.94 to 8.37, errors
+  8.27 to 8.47; correctness 9.34 to 9.27 and edge cases 8.84 to 8.87 did not
+  move. Judge findings: HIGH 14 to 18, MEDIUM 66 to 49, LOW 81 to 73.
+- **The blinding did not hold.** The auditors named the protocol side in 29 of
+  30 guesses (96.7%), likely from its fuller tests and documentation, so the
+  review scores may carry that knowledge. Read them as a signal, not a
+  measurement.
+- **Cost.** Builds: $2.57 baseline and $4.86 treatment (1.9 times as much).
+  Reviews: $22.39, or $1.49 per pair (sol, opus and the judge). Campaign total
+  with tuning: $36.13 of the $50 cap.
+
+### Fix before the full run
+
+- Make the baseline fail sometimes: harder tasks, or a weaker builder, since
+  Haiku 5.5 on medium clears every task here.
+- Strengthen blinding, for example by also reviewing code with tests and
+  docstrings stripped, or by measuring the guess rate before trusting scores.
+- Record the protocol bundle's hash, not `HEAD` plus `-dirty`: untracked run
+  data marked every trial dirty, and a harness-only commit mid-run split the
+  report into two SHAs whose protocol files are identical.
+- Let the suite record a crashed trial and continue instead of stopping.
+- Abort on agent launch or login failures instead of grading them as `FAIL`.
+- Stream `review-pairs.py` progress (its output is buffered to the end).
+
 ## Benchmark Status
 
 - **Grader self-check (`reference/` PASS, `faulty/` FAIL at `G4_tests`)**:
