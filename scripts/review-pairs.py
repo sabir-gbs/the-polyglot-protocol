@@ -1777,9 +1777,11 @@ def _review_all(ctx: ReviewContext, pairs: list[Pair]) -> int:
             continue
         bad = [r for r in records if r.get("status") != "OK"]
         failed = failed or bool(bad)
+        # Flushed so a redirected log shows each pair as it finishes.
         print(
             f"{pair.pair_id}: "
-            + ", ".join(f"{r.get('role')}={r.get('status')}" for r in records)
+            + ", ".join(f"{r.get('role')}={r.get('status')}" for r in records),
+            flush=True,
         )
     return 1 if failed else 0
 

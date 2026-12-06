@@ -1088,3 +1088,35 @@ def test_codex_cost_that_overflows_is_unknown() -> None:
     _, usage = mod.parse_call_usage(json.dumps(event) + "\n", (1e308, 1e308))
     assert usage.cost_usd is None
     assert usage.estimated is True
+
+
+def test_progress_lines_are_flushed_per_pair(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Under a redirect stdout is block-buffered; each pair's line must still
+    # show up while a long review runs.
+    mod = _mod()
+
+    class Stream:
+        def __init__(self) -> None:
+            self.text = ""
+            self.flushed: list[str] = []
+
+        def write(self, text: str) -> int:
+            self.text += text
+            return len(text)
+
+        def flush(self) -> None:
+            self.flushed.append(self.text)
+
+    stream = Stream()
+    monkeypatch.setattr(sys, "stdout", stream)
+    monkeypatch.setattr(
+        mod,
+        "review_pair",
+        lambda ctx, pair: [{"role": "judge", "status": "OK"}],
+    )
+    pairs = [argparse.Namespace(pair_id="p:seed-0"), argparse.Namespace(pair_id="p:1")]
+    assert mod._review_all(None, pairs) == 0
+    assert stream.flushed == [
+        "p:seed-0: judge=OK\n",
+        "p:seed-0: judge=OK\np:1: judge=OK\n",
+    ]
