@@ -95,4 +95,10 @@ const checksum = createHash("sha256").update(JSON.stringify(answers)).digest("he
 const found = answers.filter((a) => a !== null).length;
 
 console.log(`BENCH versions=${VERSION_COUNT} ranges=${RANGE_COUNT} rounds=${ROUNDS} found=${found} checksum=${checksum}`);
-console.log(`KPI resolutions ${perSecond.toFixed(1)} resolutions/s`);
+// Exit as soon as the KPI line is written, without running "exit" listeners
+// the code under test may have added: they could print forged KPI lines
+// after ours. The callback waits for the write, since a pipe may be async.
+process.stdout.write(`KPI resolutions ${perSecond.toFixed(1)} resolutions/s\n`, () => {
+  process.removeAllListeners("exit");
+  process.exit(0);
+});

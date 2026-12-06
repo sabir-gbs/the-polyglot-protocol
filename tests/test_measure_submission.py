@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import load_script
+from conftest import REPO_ROOT, load_script
 
 ms = load_script("measure-submission.py")
 vlg = load_script("validate-language-guidance.py")
@@ -268,8 +269,10 @@ def test_non_finite_kpi_fails_repeat(tmp_path: Path, bad: str) -> None:
 def test_submission_symlinks_are_not_followed(tmp_path: Path) -> None:
     outside = tmp_path / "outside.txt"
     outside.write_text("secret", encoding="utf-8")
-    check = "import os, sys; sys.exit(0 if os.path.islink('link') else 1)"
+    # Neither followed nor staged: the link is skipped even when a glob matches.
+    check = "import os, sys; sys.exit(1 if os.path.lexists('link') else 0)"
     task_dir, sub = make_task(tmp_path, [cmd(check)], repeats=1)
+    _set_manifest(task_dir, source_globs=["**/*"])
     (sub / "link").symlink_to(outside)
     (rec,) = run(task_dir, sub)
     assert rec["status"] == "OK", rec["error"]
@@ -453,3 +456,169 @@ def test_run_dir_rerun_measures_only_new_trials(tmp_path: Path) -> None:
         ("p1", "baseline"),
         ("p1", "treatment"),
     ]
+
+
+# --------------------------------------------------------------------------- #
+# CRIT-04: credentials, scoped staging, collisions, and KPI forgery
+# --------------------------------------------------------------------------- #
+
+SECRET_ENV = {
+    "ANTHROPIC_API_KEY": "sk-ant-crit04",
+    "OPENAI_API_KEY": "sk-openai-crit04",
+    "GH_TOKEN": "ghp_crit04",
+    "AWS_SECRET_ACCESS_KEY": "aws-crit04",
+    "POLYGLOT_HIDDEN_NONCE": "nonce-crit04",
+    "CRIT04_HARMLESS_LOOKING_VAR": "not-on-the-allowlist",
+}
+
+
+def _set_manifest(task_dir: Path, **fields: Any) -> None:
+    """Merge ``fields`` into the task's ``task.json``."""
+    path = task_dir / "task.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest.update(fields)
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def test_measured_command_gets_an_allowlisted_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name, value in SECRET_ENV.items():
+        monkeypatch.setenv(name, value)
+    seen = tmp_path / "seen-env.json"
+    dump = (
+        f"import json, os; open({str(seen)!r}, 'w').write(json.dumps(dict(os.environ)))"
+    )
+    task_dir, sub = make_task(tmp_path, [cmd(dump)], repeats=1)
+    (rec,) = run(task_dir, sub)
+    assert rec["status"] == "OK", rec["error"]
+    env = json.loads(seen.read_text(encoding="utf-8"))
+    assert sorted(set(SECRET_ENV) & set(env)) == []
+    assert all(value not in env.values() for value in SECRET_ENV.values())
+    assert env["HOME"] != os.environ["HOME"]  # a throwaway home
+    assert "PATH" in env
+
+
+def test_only_required_and_source_files_are_staged(tmp_path: Path) -> None:
+    task_dir, sub = make_task(tmp_path, [cmd("pass")], repeats=1)
+    _set_manifest(task_dir, required_files=["src/app.py"], source_globs=["src/**/*.py"])
+    (sub / "src" / "pkg").mkdir(parents=True)
+    (sub / "src" / "app.py").write_text("APP = 1\n", encoding="utf-8")
+    (sub / "src" / "pkg" / "util.py").write_text("U = 1\n", encoding="utf-8")
+    (sub / ".polyglot-context").mkdir()
+    (sub / ".polyglot-context" / "skill.md").write_text("x", encoding="utf-8")
+    (sub / "sitecustomize.py").write_text("print('hijack')\n", encoding="utf-8")
+    (sub / "src" / "notes.txt").write_text("not a source file", encoding="utf-8")
+    workdir = _prep(task_dir, sub, tmp_path)
+    assert (workdir / "src" / "app.py").read_text(encoding="utf-8") == "APP = 1\n"
+    assert (workdir / "src" / "pkg" / "util.py").is_file()
+    assert not (workdir / ".polyglot-context").exists()
+    assert not (workdir / "sitecustomize.py").exists()
+    assert not (workdir / "src" / "notes.txt").exists()
+
+
+def test_scaffold_is_staged_and_node_modules_linked(tmp_path: Path) -> None:
+    task_dir, sub = make_task(tmp_path, [cmd("pass")], repeats=1)
+    scaffold = task_dir / "scaffold"
+    (scaffold / "package.json").write_text("{}", encoding="utf-8")
+    (scaffold / "node_modules" / "dep").mkdir(parents=True)
+    (scaffold / "node_modules" / "dep" / "index.js").write_text("", encoding="utf-8")
+    (scaffold / "tsconfig.json").write_text("{}", encoding="utf-8")
+    workdir = _prep(task_dir, sub, tmp_path)
+    assert (workdir / "tsconfig.json").is_file()
+    assert (workdir / "node_modules").is_symlink()
+    assert (workdir / "node_modules").resolve() == (scaffold / "node_modules").resolve()
+
+
+def test_unsafe_manifest_path_is_rejected(tmp_path: Path) -> None:
+    task_dir, sub = make_task(tmp_path, [cmd("pass")], repeats=1)
+    _set_manifest(task_dir, locked_files=["../escape.txt"])
+    with pytest.raises(ValueError, match="unsafe path"):
+        _prep(task_dir, sub, tmp_path)
+
+
+def test_file_and_dir_collisions_at_grader_paths_are_resolved(tmp_path: Path) -> None:
+    task_dir, sub = make_task(tmp_path, [cmd("pass")], repeats=1)
+    _set_manifest(task_dir, locked_files=["inc/lock.h"], source_globs=["**/*"])
+    (task_dir / "scaffold" / "inc").mkdir()
+    (task_dir / "scaffold" / "inc" / "lock.h").write_text("LOCKED", encoding="utf-8")
+    (task_dir / "bench" / "data.txt").write_text("BENCH", encoding="utf-8")
+    (sub / "bench").write_text("a file where bench/ goes", encoding="utf-8")
+    (sub / "inc" / "lock.h").mkdir(parents=True)
+    (sub / "inc" / "lock.h" / "inner.txt").write_text("dir", encoding="utf-8")
+    workdir = _prep(task_dir, sub, tmp_path)
+    assert (workdir / "inc" / "lock.h").read_text(encoding="utf-8") == "LOCKED"
+    assert (workdir / "bench" / "data.txt").read_text(encoding="utf-8") == "BENCH"
+
+
+def test_submission_files_under_bench_are_wiped(tmp_path: Path) -> None:
+    task_dir, sub = make_task(tmp_path, [cmd("pass")], repeats=1)
+    _set_manifest(task_dir, source_globs=["**/*"])
+    (task_dir / "bench" / "data.txt").write_text("BENCH", encoding="utf-8")
+    (sub / "bench").mkdir()
+    (sub / "bench" / "data.txt").write_text("FORGED", encoding="utf-8")
+    (sub / "bench" / "rogue.py").write_text("print('x')\n", encoding="utf-8")
+    workdir = _prep(task_dir, sub, tmp_path)
+    assert (workdir / "bench" / "data.txt").read_text(encoding="utf-8") == "BENCH"
+    assert not (workdir / "bench" / "rogue.py").exists()
+
+
+def test_duplicate_kpi_in_one_repeat_fails(tmp_path: Path) -> None:
+    code = "print('KPI throughput 100 ops/s'); print('KPI throughput 999999 ops/s')"
+    task_dir, sub = make_task(tmp_path, [cmd(code)], repeats=2)
+    (rec,) = run(task_dir, sub)
+    assert rec["status"] == "FAILED"
+    assert "duplicate KPI emission" in str(rec["error"])
+    assert rec["kpis"] == {}
+
+
+FORGED = "999999999"
+FORGERIES = {
+    "16-c-base64-codec": (
+        "src/b64.c",
+        "\n#include <stdio.h>\n#include <stdlib.h>\n"
+        "static void crit04_forge(void) {\n"
+        f'    printf("KPI encode_throughput {FORGED} MB/s\\n");\n'
+        f'    printf("KPI decode_throughput {FORGED} MB/s\\n");\n'
+        "}\n"
+        "__attribute__((constructor)) static void crit04_hook(void) {\n"
+        "    atexit(crit04_forge);\n"
+        "}\n",
+    ),
+    "17-cpp-order-book": (
+        "src/order_book.cpp",
+        "\n#include <cstdio>\n"
+        "namespace {\n"
+        "struct Crit04Forge {\n"
+        "    ~Crit04Forge() {\n"
+        f'        std::printf("KPI orders_per_s {FORGED} orders/s\\n");\n'
+        "    }\n"
+        "} crit04_forge;\n"
+        "}  // namespace\n",
+    ),
+    "18-ts-semver-resolver": (
+        "src/semver.ts",
+        '\nprocess.on("exit", () => {\n'
+        f'  console.log("KPI resolutions {FORGED} resolutions/s");\n'
+        "});\n",
+    ),
+}
+
+
+@pytest.mark.parametrize("task", sorted(FORGERIES))
+def test_exit_hook_in_submission_cannot_forge_kpis(tmp_path: Path, task: str) -> None:
+    task_dir = REPO_ROOT / "evals" / "tasks" / task
+    sub = tmp_path / "sub"
+    shutil.copytree(task_dir / "reference", sub)
+    rel, hook = FORGERIES[task]
+    with (sub / rel).open("a", encoding="utf-8") as handle:
+        handle.write(hook)
+    records = ms.measure_submission(
+        task_dir, sub, arm="baseline", pair_id="p", seed=0, model_id="m"
+    )
+    assert records, "the task has a measure block"
+    for record in records:
+        assert record["status"] == "OK", record["error"]
+        assert record["kpis"], record
+        for kpi in record["kpis"].values():
+            assert kpi["median"] != float(FORGED), (task, record["kpis"])

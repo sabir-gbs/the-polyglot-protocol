@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <string_view>
 #include <vector>
 
@@ -173,5 +174,9 @@ int main(int argc, char** argv) {
         book.order_count());
     std::printf("checksum %016llx\n", static_cast<unsigned long long>(totals.checksum));
     std::printf("KPI orders_per_s %.0f orders/s\n", per_second);
-    return 0;
+    // Skip atexit handlers and static destructors of the code under test:
+    // they run after main and could print forged KPI lines after ours.
+    std::fflush(stdout);
+    std::fflush(stderr);
+    std::_Exit(0);
 }

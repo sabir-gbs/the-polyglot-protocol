@@ -1,12 +1,18 @@
 """Measure the runtime cost of a graded submission for the uplift benchmark.
 
-Copies the submission, the task's locked scaffold files, and the grader-owned
-``bench/`` inputs into a temporary workdir, runs the optional ``build`` command,
-then runs each ``measure.commands`` entry ``repeats`` times. Every repeat runs in
-its own fresh helper process that reads ``RUSAGE_CHILDREN`` after the command
-exits, so peak memory from one repeat never leaks into the next. A repeat that
-crashes or times out makes the whole command ``FAILED`` with no timing fields,
-so a broken run can never look fast.
+Stages a temporary workdir from the task's ``scaffold/``, then only the
+submission's regular files named by ``required_files`` or ``source_globs``
+(never its symlinks, context bundle, or stray files such as
+``sitecustomize.py``), then the grader-owned ``bench/`` inputs and the locked
+scaffold files; a ``scaffold/node_modules`` is linked in. It runs the optional
+``build`` command, then each ``measure.commands`` entry ``repeats`` times.
+Every repeat runs in its own fresh helper process that reads
+``RUSAGE_CHILDREN`` after the command exits, so peak memory from one repeat
+never leaks into the next. A repeat that crashes, times out, or prints the
+same KPI name twice makes the whole command ``FAILED`` with no timing fields,
+so a broken or forged run can never look fast. Commands get an allowlisted
+environment with a throwaway ``HOME`` and ``TMPDIR``: no API key, token, or
+other host secret reaches the code under test.
 
 Usage:
     python3 scripts/measure-submission.py --task ID --submission DIR --arm ARM \\
@@ -36,13 +42,37 @@ import subprocess
 import sys
 import tempfile
 import threading
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
 EVALS_DIR = ROOT / "evals" / "tasks"
 DEFAULT_BUILD_TIMEOUT = 600
 GPU_SAMPLE_SECONDS = 0.2
 KPI_PATTERN = re.compile(r"^KPI (\S+) (\S+) (\S+)\s*$")
+# The only host variables a measured command sees: locale, the tool search
+# path, and toolchain and GPU locations. Everything else (API keys, tokens,
+# cloud credentials, POLYGLOT_* harness values) is dropped.
+ENV_ALLOWLIST = (
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "CC",
+    "CXX",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "GOROOT",
+    "JAVA_HOME",
+    "DOTNET_ROOT",
+    "LD_LIBRARY_PATH",
+    "CUDA_HOME",
+    "CUDA_PATH",
+    "CUDA_VISIBLE_DEVICES",
+    "NVIDIA_VISIBLE_DEVICES",
+)
+# Toolchain homes that default to the real ``HOME``, which commands do not get.
+HOME_TOOLCHAINS = (("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo"))
 GPU_QUERY = [
     "nvidia-smi",
     "--query-compute-apps=pid,used_gpu_memory",
@@ -193,6 +223,41 @@ def _sample_gpu(root_pid: int, stop: threading.Event, peak: list[float]) -> None
             return
 
 
+def measure_env(home: Path, tmpdir: Path) -> dict[str, str]:
+    """Build the allowlisted environment for measured commands.
+
+    Args:
+        home: Throwaway ``HOME`` for the commands.
+        tmpdir: Throwaway ``TMPDIR`` for the commands.
+
+    Returns:
+        ``ENV_ALLOWLIST`` variables from the host, the repo ``.venv/bin`` first
+        on ``PATH`` when present, ``HOME`` and ``TMPDIR``, and the host's
+        ``~/.rustup`` / ``~/.cargo`` as ``RUSTUP_HOME`` / ``CARGO_HOME`` when
+        unset but present (cargo cannot find its toolchain otherwise).
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(A) for the allowlist size A.
+
+    Space complexity:
+        O(A).
+    """
+    env = {name: os.environ[name] for name in ENV_ALLOWLIST if name in os.environ}
+    venv_bin = ROOT / ".venv" / "bin"
+    if venv_bin.is_dir():
+        env["PATH"] = f"{venv_bin}{os.pathsep}{env.get('PATH', os.defpath)}"
+    for name, folder in HOME_TOOLCHAINS:
+        default = Path.home() / folder
+        if name not in env and default.is_dir():
+            env[name] = str(default)
+    env["HOME"] = str(home)
+    env["TMPDIR"] = str(tmpdir)
+    return env
+
+
 def _kill_group(proc: subprocess.Popen[str]) -> None:
     """Kill the helper's whole process group, ignoring already-dead groups."""
     with contextlib.suppress(ProcessLookupError, PermissionError):
@@ -200,7 +265,12 @@ def _kill_group(proc: subprocess.Popen[str]) -> None:
 
 
 def run_once(
-    command: str, workdir: Path, timeout: float, *, sample_gpu: bool
+    command: str,
+    workdir: Path,
+    timeout: float,
+    *,
+    sample_gpu: bool,
+    env: dict[str, str] | None = None,
 ) -> dict[str, object]:
     """Run one repeat of a command in a fresh helper process.
 
@@ -209,6 +279,8 @@ def run_once(
         workdir: Working directory for the command.
         timeout: Wall-clock limit in seconds.
         sample_gpu: Whether to sample GPU memory while the command runs.
+        env: Environment for the helper and the command (see
+            ``measure_env``); None inherits this process's environment.
 
     Returns:
         Dict with ``error`` (str or None) and, on success, ``wall``, ``cpu``,
@@ -225,6 +297,7 @@ def run_once(
     """
     proc = subprocess.Popen(  # noqa: S603
         [sys.executable, "-c", HELPER_CODE, command, str(workdir)],
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -261,7 +334,11 @@ def run_once(
 
 
 def parse_kpis(stdout: str) -> dict[str, tuple[float, str]]:
-    """Parse ``KPI <name> <value> <unit>`` lines, keeping the last per name.
+    """Parse ``KPI <name> <value> <unit>`` lines; each name may appear once.
+
+    A bench prints each KPI once, so a second line with the same name can
+    only come from the code under test (for example an exit hook) trying to
+    overwrite the real value: the repeat is rejected.
 
     Args:
         stdout: Captured command output.
@@ -270,7 +347,8 @@ def parse_kpis(stdout: str) -> dict[str, tuple[float, str]]:
         Mapping of name to ``(value, unit)``.
 
     Raises:
-        ValueError: If a KPI value is ``nan`` or infinite.
+        ValueError: If a KPI value is ``nan`` or infinite, or a KPI name is
+            printed twice (``duplicate KPI emission``).
 
     Time complexity:
         O(L) for L lines.
@@ -289,6 +367,9 @@ def parse_kpis(stdout: str) -> dict[str, tuple[float, str]]:
             continue
         if not math.isfinite(value):
             msg = f"KPI {match.group(1)} is not finite: {match.group(2)}"
+            raise ValueError(msg)
+        if match.group(1) in found:
+            msg = f"duplicate KPI emission: {match.group(1)}"
             raise ValueError(msg)
         found[match.group(1)] = (value, match.group(3))
     return found
@@ -318,6 +399,7 @@ def _measure_command(
     repeats: int,
     uses_gpu: bool,
     base: dict[str, object],
+    env: dict[str, str] | None = None,
 ) -> dict[str, object]:
     """Run all repeats of one command and build its measurement record."""
     name = str(spec["name"])
@@ -330,7 +412,9 @@ def _measure_command(
     units: dict[str, str] = {}
     gpu_missing = False
     for index in range(1, repeats + 1):
-        result = run_once(str(spec["command"]), workdir, timeout, sample_gpu=uses_gpu)
+        result = run_once(
+            str(spec["command"]), workdir, timeout, sample_gpu=uses_gpu, env=env
+        )
         if result["error"] is not None:
             return _record(base, name, "FAILED", f"repeat {index}: {result['error']}")
         walls.append(float(str(result["wall"])))
@@ -364,13 +448,31 @@ def _measure_command(
     return record
 
 
+def _clear(path: Path, workdir: Path) -> None:
+    """Remove a link, file, or directory at ``path``, which must be in ``workdir``.
+
+    Raises:
+        ValueError: If ``path`` is not lexically inside ``workdir``.
+        OSError: If it cannot be removed.
+    """
+    path.relative_to(workdir)  # never delete outside the workdir
+    if path.is_symlink() or (path.exists() and not path.is_dir()):
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
 def _copy_without_links(src: Path, workdir: Path, rel: Path) -> None:
-    """Copy one file to ``workdir/rel`` without ever writing through a symlink.
+    """Copy one file to ``workdir/rel``, clearing whatever is in the way.
+
+    A symlink, or a file where a directory must go (or a directory where the
+    file must go), is removed first, so a submission can neither redirect the
+    write nor make it fail. Nothing outside ``workdir`` is touched.
 
     Args:
-        src: Grader-owned source file.
+        src: Source file.
         workdir: Root of the measurement workdir.
-        rel: Destination path relative to ``workdir``.
+        rel: Destination path relative to ``workdir`` (no ``..``).
 
     Returns:
         None.
@@ -379,7 +481,7 @@ def _copy_without_links(src: Path, workdir: Path, rel: Path) -> None:
         OSError: If a directory or file cannot be created.
 
     Time complexity:
-        O(D) for path depth D, plus the file copy.
+        O(D) for path depth D, plus the file copy (and any removal).
 
     Space complexity:
         O(1).
@@ -387,30 +489,114 @@ def _copy_without_links(src: Path, workdir: Path, rel: Path) -> None:
     current = workdir
     for part in rel.parent.parts:
         current = current / part
-        if current.is_symlink():
-            current.unlink()
+        if current.is_symlink() or (current.exists() and not current.is_dir()):
+            _clear(current, workdir)
         current.mkdir(exist_ok=True)
     dest = workdir / rel
-    if dest.is_symlink():
-        dest.unlink()
+    if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+        _clear(dest, workdir)
     shutil.copy2(src, dest)
 
 
+def _safe_rel(value: object) -> Path:
+    """Return a manifest path as a relative path, rejecting escapes.
+
+    Raises:
+        ValueError: If it is empty, absolute, or contains ``..``.
+    """
+    rel = PurePosixPath(str(value))
+    if not rel.parts or rel.is_absolute() or ".." in rel.parts:
+        msg = f"unsafe path in task.json: {value!r}"
+        raise ValueError(msg)
+    return Path(*rel.parts)
+
+
+def _submission_files(submission: Path) -> list[Path]:
+    """List the submission's regular files (never symlinks) as relative paths."""
+    found: list[Path] = []
+    for dirpath, _dirnames, filenames in os.walk(submission):
+        base = Path(dirpath)
+        for name in filenames:
+            path = base / name
+            if not path.is_symlink() and path.is_file():
+                found.append(path.relative_to(submission))
+    return sorted(found)
+
+
 def _prepare_workdir(task_dir: Path, submission: Path, workdir: Path) -> None:
-    """Copy submission, locked scaffold files, and bench inputs into ``workdir``."""
-    shutil.copytree(submission, workdir, symlinks=True, dirs_exist_ok=True)
+    """Stage the scaffold, the submission's source files, bench, and locks.
+
+    Order: ``scaffold/`` (without ``node_modules``); the submission's regular
+    files that are in ``required_files`` or match ``source_globs``; a fresh
+    ``bench/`` from the task; every ``locked_files`` entry from the scaffold;
+    and a link to ``scaffold/node_modules`` when ``scaffold/package.json``
+    exists.
+
+    Args:
+        task_dir: Task directory with ``task.json``, ``scaffold/``, ``bench/``.
+        submission: Submitted workspace.
+        workdir: Workdir to fill (created if missing).
+
+    Returns:
+        None.
+
+    Raises:
+        ValueError: If a manifest path is absolute or contains ``..``.
+        OSError: If a file cannot be read or written.
+
+    Time complexity:
+        O(F * G) for F submission files and G source globs, plus the copies.
+
+    Space complexity:
+        O(S) on disk for the staged files.
+    """
     manifest = json.loads((task_dir / "task.json").read_text(encoding="utf-8"))
-    for rel in manifest.get("locked_files", []):
-        src = task_dir / "scaffold" / rel
-        if src.is_file():
-            _copy_without_links(src, workdir, Path(rel))
-    bench = task_dir / "bench"
+    locked = [_safe_rel(rel) for rel in manifest.get("locked_files", [])]
+    required = {_safe_rel(rel).as_posix() for rel in manifest.get("required_files", [])}
+    globs = [str(pattern) for pattern in manifest.get("source_globs", [])]
+    scaffold = task_dir / "scaffold"
+    workdir.mkdir(parents=True, exist_ok=True)
+    if scaffold.is_dir():
+        shutil.copytree(
+            scaffold,
+            workdir,
+            symlinks=True,
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns("node_modules"),
+        )
+    for rel in _submission_files(submission):
+        name = PurePosixPath(rel.as_posix())
+        if name.as_posix() in required or any(name.full_match(g) for g in globs):
+            _copy_without_links(submission / rel, workdir, rel)
+    _stage_bench(task_dir / "bench", workdir)
+    for rel in locked:
+        if (scaffold / rel).is_file():
+            _copy_without_links(scaffold / rel, workdir, rel)
+    _link_node_modules(scaffold, workdir)
+
+
+def _stage_bench(bench: Path, workdir: Path) -> None:
+    """Replace whatever is at ``workdir/bench`` with the task's ``bench/``."""
+    dest = workdir / "bench"
+    if dest.is_symlink() or dest.exists():
+        _clear(dest, workdir)
     if bench.is_dir():
         for item in sorted(bench.rglob("*")):
             if item.is_file():
                 _copy_without_links(
                     item, workdir, Path("bench") / item.relative_to(bench)
                 )
+
+
+def _link_node_modules(scaffold: Path, workdir: Path) -> None:
+    """Link the scaffold's preinstalled ``node_modules`` for a Node task."""
+    modules = scaffold / "node_modules"
+    if not ((scaffold / "package.json").is_file() and modules.is_dir()):
+        return
+    link = workdir / "node_modules"
+    if link.is_symlink() or link.exists():
+        _clear(link, workdir)
+    link.symlink_to(modules.resolve(), target_is_directory=True)
 
 
 def measure_submission(
@@ -462,9 +648,14 @@ def measure_submission(
     with tempfile.TemporaryDirectory(prefix="measure-") as tmp:
         workdir = Path(tmp) / "work"
         _prepare_workdir(task_dir, submission, workdir)
+        (Path(tmp) / "home").mkdir()
+        (Path(tmp) / "tmp").mkdir()
+        env = measure_env(Path(tmp) / "home", Path(tmp) / "tmp")
         build = measure.get("build")
         if isinstance(build, str) and build.strip():
-            result = run_once(build, workdir, DEFAULT_BUILD_TIMEOUT, sample_gpu=False)
+            result = run_once(
+                build, workdir, DEFAULT_BUILD_TIMEOUT, sample_gpu=False, env=env
+            )
             if result["error"] is not None:
                 msg = f"build failed: {result['error']}"
                 return [
@@ -472,7 +663,7 @@ def measure_submission(
                     for spec in commands
                 ]
         return [
-            _measure_command(spec, workdir, repeats, uses_gpu, base)
+            _measure_command(spec, workdir, repeats, uses_gpu, base, env)
             for spec in commands
         ]
 

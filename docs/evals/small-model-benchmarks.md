@@ -269,6 +269,22 @@ stops the suite with exit 3 and logs the trial (`budget_stop: true`) to
 cannot both pass the cap, and charges every call that started, even when
 saving its output fails or the run is interrupted.
 
+`measure-submission.py` builds each submission in a fresh copy of the task's
+`scaffold/` and stages only regular files that the task's `required_files` or
+`source_globs` match, so symlinks, a `.polyglot-context/` folder, a stray
+`sitecustomize.py` or a fake `bench/` never reach the measured run; it then
+restores the grader's `bench/` and `locked_files` and links the scaffold's
+preinstalled `node_modules`. Measured commands get an allowlisted environment
+(`PATH`, locale, toolchain locations, and a private `HOME` and `TMPDIR`), so
+API keys and tokens in the caller's environment never reach submission code.
+A repeat that prints the same KPI twice is `FAILED`, and the in-process bench
+harnesses of tasks `16`, `17` and `18` leave with `_exit` (C, C++) or with
+their exit listeners removed (TypeScript), so an exit hook in submission code
+cannot print a forged KPI line. Code running inside the bench can still
+tamper with the run in other ways, for example by redirecting its output
+before the harness prints, so treat the measured numbers as integrity
+checked against exit hooks and copies, not against a hostile submission.
+
 Rerunning the measure step skips trials that already have a row in
 `measurements.jsonl` and measures only new ones; delete a trial's rows to
 measure it again. Do not change `scripts/` or a task while builds run; the

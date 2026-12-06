@@ -33,6 +33,15 @@ remediation PRD.
   passes the remaining budget into each trial, which refuses a repair
   attempt that could pass it. `grade-eval.py` rejects a NaN or infinite
   `usage.cost_usd`.
+- `CRIT-04`: `measure-submission.py` no longer leaks secrets or trusts the
+  submission's layout. Measured commands get an allowlisted environment with
+  a private `HOME` and `TMPDIR`; the work folder starts from `scaffold/`,
+  takes only regular files matching `required_files` or `source_globs`
+  (symlinks skipped, unsafe manifest paths rejected), restores the grader's
+  `bench/` and `locked_files` over any file or folder in the way, and links
+  `node_modules`. A KPI printed twice in one repeat fails the measurement, and
+  the bench harnesses of tasks `16`, `17` and `18` exit without running
+  submission exit hooks, so those hooks cannot forge a KPI line.
 
 ## Unreleased: protocol uplift benchmark
 

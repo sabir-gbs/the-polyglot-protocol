@@ -9,6 +9,8 @@
  *   KPI encode_throughput <value> MB/s
  *   KPI decode_throughput <value> MB/s
  * Exits 1 (no KPI lines) if any call fails or the round trip differs.
+ * It ends with _Exit, so atexit handlers and destructors registered by the
+ * code under test never run and cannot print forged KPI lines after ours.
  */
 #define _POSIX_C_SOURCE 200809L
 #include "b64.h"
@@ -134,5 +136,7 @@ cleanup:
     free(raw);
     free(text);
     free(back);
-    return rc;
+    fflush(stdout);
+    fflush(stderr);
+    _Exit(rc);
 }
