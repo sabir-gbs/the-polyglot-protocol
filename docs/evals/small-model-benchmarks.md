@@ -289,6 +289,11 @@ blinded `blind/` copies, and the raw `reviews/` answers stay local: git and
   and arm instead, and the pilot's protocol text was the same throughout.
 - Let the suite record a crashed trial and continue instead of stopping.
 - Abort on agent launch or login failures instead of grading them as `FAIL`.
+  In `review-pairs`, a failed launch is charged the $3 unknown-cost ceiling
+  and saved as `ERROR`, so a resume never retries that pair.
+- Keep the builder out of the repo in `cli-native` mode: it can read every
+  task's `reference/` and `hidden-tests/`. The pilot submissions show no
+  copying (similarity to the reference 0.03 to 0.43), but nothing prevents it.
 
 ## Benchmark Status
 
