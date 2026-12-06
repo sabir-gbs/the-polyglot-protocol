@@ -394,3 +394,62 @@ def test_run_dir_loop_keeps_going_after_one_submission_crashes(
     assert rows[("p1", "treatment")]["kpis"]["ops"]["median"] == 5.0
     assert rows[("p2", "baseline")]["status"] == "FAILED"
     assert "workspace" in rows[("p2", "baseline")]["error"]
+
+
+def _one_pair_run(tmp_path: Path) -> tuple[Path, Path, list[dict[str, Any]]]:
+    """Return ``(tasks_dir, run_dir, records)`` for one pair of kept workspaces."""
+    made, _ = make_task(tmp_path, [cmd("print('KPI ops 5 ops/s')", name="c")])
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    made.rename(tasks_dir / "t")
+    run_dir = tmp_path / "run"
+    records: list[dict[str, Any]] = []
+    for arm in ("baseline", "treatment"):
+        (run_dir / "workspaces" / "t" / "p1" / arm).mkdir(parents=True)
+        records.append(
+            {"task_id": "t", "pair_id": "p1", "arm": arm, "seed": 0, "model_id": "m"}
+        )
+    return tasks_dir, run_dir, records
+
+
+def _write_records(run_dir: Path, records: list[dict[str, Any]]) -> None:
+    (run_dir / "records.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in records), encoding="utf-8"
+    )
+
+
+def test_run_dir_rerun_skips_trials_already_measured(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tasks_dir, run_dir, records = _one_pair_run(tmp_path)
+    # The same trial listed twice (an --append rerun) is measured once.
+    _write_records(run_dir, [*records, records[0]])
+    argv = ["--run-dir", str(run_dir), "--tasks-dir", str(tasks_dir)]
+    assert ms.main(argv) == 0
+    out = run_dir / "measurements.jsonl"
+    first = _read_rows(out)
+    assert sorted((r["pair_id"], r["arm"]) for r in first) == [
+        ("p1", "baseline"),
+        ("p1", "treatment"),
+    ]
+    capsys.readouterr()
+    # A second run adds no row and says why.
+    assert ms.main(argv) == 0
+    assert _read_rows(out) == first
+    err = capsys.readouterr().err
+    assert "SKIP p1 baseline (m): already in" in err
+    assert "SKIP p1 treatment (m): already in" in err
+
+
+def test_run_dir_rerun_measures_only_new_trials(tmp_path: Path) -> None:
+    tasks_dir, run_dir, records = _one_pair_run(tmp_path)
+    _write_records(run_dir, records[:1])
+    argv = ["--run-dir", str(run_dir), "--tasks-dir", str(tasks_dir)]
+    assert ms.main(argv) == 0
+    _write_records(run_dir, records)
+    assert ms.main(argv) == 0
+    rows = _read_rows(run_dir / "measurements.jsonl")
+    assert [(r["pair_id"], r["arm"]) for r in rows] == [
+        ("p1", "baseline"),
+        ("p1", "treatment"),
+    ]

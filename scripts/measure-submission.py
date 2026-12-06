@@ -15,7 +15,10 @@ Usage:
 
 A crash while measuring one submission (or a kept workspace that is missing)
 is written as ``FAILED`` records, so a run-directory loop never stops early
-and never drops a submission.
+and never drops a submission. A ``--run-dir`` rerun skips every trial (model,
+pair, arm) that already has a row in the output file, so it never duplicates
+rows and only measures trials added since; delete a trial's rows to measure
+it again.
 """
 
 from __future__ import annotations
@@ -573,19 +576,55 @@ def measure_or_fail(
         return _failed_records(task_dir, base, msg)
 
 
-def measure_run_dir(run_dir: Path, tasks_dir: Path) -> list[dict[str, object]]:
+def _trial_key(row: dict[str, object]) -> tuple[str, str, str]:
+    """Return the ``(model_id, pair_id, arm)`` key of a record or row."""
+    return str(row.get("model_id")), str(row.get("pair_id")), str(row.get("arm"))
+
+
+def measured_trials(path: Path) -> set[tuple[str, str, str]]:
+    """Return the trial keys that already have a row in ``path``.
+
+    Args:
+        path: A ``measurements.jsonl`` file; a missing file has none.
+
+    Returns:
+        ``(model_id, pair_id, arm)`` for every row.
+
+    Raises:
+        OSError: If the file cannot be read.
+        ValueError: If a line is not valid JSON.
+
+    Time complexity:
+        O(F) for F bytes.
+
+    Space complexity:
+        O(R) for R rows.
+    """
+    if not path.is_file():
+        return set()
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return {_trial_key(json.loads(line)) for line in lines if line.strip()}
+
+
+def measure_run_dir(
+    run_dir: Path,
+    tasks_dir: Path,
+    done: set[tuple[str, str, str]] | None = None,
+) -> list[dict[str, object]]:
     """Measure every kept workspace listed in ``<run_dir>/records.jsonl``.
 
     Each record's workspace is ``workspaces/<task_id>/<pair_id>/<arm>/``. A
     missing workspace or a crash for one submission is recorded as ``FAILED``
-    and the loop goes on.
+    and the loop goes on. A trial in ``done`` (or listed twice) is skipped
+    with a ``SKIP`` line on stderr, so a rerun never duplicates rows.
 
     Args:
         run_dir: Run directory holding ``records.jsonl`` and ``workspaces/``.
         tasks_dir: Directory holding one folder per task id.
+        done: ``(model_id, pair_id, arm)`` keys already measured.
 
     Returns:
-        All measurement records in record order.
+        Measurement records for the trials not skipped, in record order.
 
     Raises:
         OSError: If ``records.jsonl`` cannot be read.
@@ -598,11 +637,20 @@ def measure_run_dir(run_dir: Path, tasks_dir: Path) -> list[dict[str, object]]:
         O(N * C) records plus one submission copy at a time.
     """
     rows: list[dict[str, object]] = []
+    seen = set(done or ())
     text = (run_dir / "records.jsonl").read_text(encoding="utf-8")
     for line in text.splitlines():
         if not line.strip():
             continue
         record = json.loads(line)
+        key = _trial_key(record)
+        if key in seen:
+            print(
+                f"SKIP {key[1]} {key[2]} ({key[0]}): already in the measurements",
+                file=sys.stderr,
+            )
+            continue
+        seen.add(key)
         task_id = str(record.get("task_id"))
         pair_id = str(record.get("pair_id"))
         arm = str(record.get("arm"))
@@ -637,7 +685,8 @@ def main(argv: list[str] | None = None) -> int:
     """Run the CLI and append measurement records as JSON lines.
 
     With ``--run-dir`` every kept workspace of the run is measured into
-    ``<run-dir>/measurements.jsonl`` (or ``--out``). Otherwise one submission
+    ``<run-dir>/measurements.jsonl`` (or ``--out``), skipping trials that
+    already have a row there. Otherwise one submission
     is measured and ``--task``, ``--submission``, ``--arm``, ``--pair-id``,
     ``--seed``, ``--model-id``, and ``--out`` are required. A crash while
     measuring a submission is written as ``FAILED`` records.
@@ -666,7 +715,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"missing records.jsonl in {args.run_dir}", file=sys.stderr)
             return 2
         out: Path = args.out or args.run_dir / "measurements.jsonl"
-        records = measure_run_dir(args.run_dir, tasks_dir)
+        records = measure_run_dir(args.run_dir, tasks_dir, measured_trials(out))
     else:
         needed = ("task", "submission", "arm", "pair_id", "seed", "model_id", "out")
         missing = [name for name in needed if getattr(args, name) is None]

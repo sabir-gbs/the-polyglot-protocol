@@ -234,9 +234,10 @@ python3 scripts/build-uplift-report.py --run-dir evals/results/<run> \
   --builder-effort medium --timeout-seconds 900 --budget-run-dirs <earlier run dirs>
 ```
 
-Run the measure step once per run: it appends a row per submission. Do not
-change `scripts/` or a task while builds run; the grader-integrity check
-rejects the trial, and the suite stops.
+Rerunning the measure step skips trials that already have a row in
+`measurements.jsonl` and measures only new ones; delete a trial's rows to
+measure it again. Do not change `scripts/` or a task while builds run; the
+grader-integrity check rejects the trial, and the suite stops.
 
 ### Run layout
 
