@@ -264,6 +264,19 @@ silently dropped.
   `evals/task-inventory.json`. The protocol must not be changed to fit them
   between the freeze and the full run; any change means a fresh run.
 
+### Pilot Deviation (recorded on 2026-12-05, before any pilot data)
+
+Tuning did not reach the 20% to 60% baseline band. Haiku 5.5 on medium
+effort passed all 39 baseline tuning runs, with every edge case, after up to
+two hardening passes per task (tasks 14 to 17 could not be split further by
+a fair test). The user chose to run the pilot on all five tasks at their
+hardest versions anyway. The headline stays as defined above, but it is
+expected to sit at the ceiling for both arms, so the pilot reads its result
+mainly from the secondary measures: findings by severity and rubric scores
+from the two blind auditors and the judge, edge-case pass rate, runtime
+measurements, and tokens and cost per arm. The report states this next to
+the headline.
+
 ## Proposed (not confirmed by the user)
 
 - Low-end models for the full run: Haiku 5.5, DeepSeek V4.1 Flash, GLM 5.3

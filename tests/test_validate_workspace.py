@@ -163,3 +163,18 @@ def test_agent_worktrees_under_dot_claude_are_ignored(tmp_path: Path) -> None:
     nested.mkdir(parents=True)
     (nested / "notes.md").write_text("# Notes\n\nSee `scripts/missing.py`.\n")
     assert not any(".claude" in err for err in vw.check_markdown_links(tmp_path))
+
+
+def test_benchmark_run_artifacts_are_ignored(tmp_path: Path) -> None:
+    _seed_minimal_workspace(tmp_path)
+    for sub in ("workspaces", "blind", "reviews"):
+        bad = tmp_path / "evals" / "results" / "run-1" / sub / "x:seed-0"
+        bad.mkdir(parents=True)
+        (bad / "GATES.md").write_text("no heading\n")
+    kept = tmp_path / "evals" / "results" / "run-1" / "Notes.md"
+    kept.write_text("# Notes\n")
+    files = [p.relative_to(tmp_path) for p in vw.iter_workspace_files(tmp_path)]
+    assert not any(vw.is_run_artifact_parts(p.parts) for p in files)
+    assert Path("evals/results/run-1/Notes.md") in files
+    assert vw.is_ignored_rel_path(Path("evals/results/run-1/blind/A/x.py"))
+    assert not vw.is_ignored_rel_path(Path("evals/tasks/workspaces/x.py"))

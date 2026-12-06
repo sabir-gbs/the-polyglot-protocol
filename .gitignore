@@ -20,3 +20,8 @@ coverage/
 *.log
 *.tmp
 *.bak
+
+# Benchmark run artifacts (model-written code and blinded copies)
+evals/results/*/workspaces/
+evals/results/*/blind/
+evals/results/*/reviews/
