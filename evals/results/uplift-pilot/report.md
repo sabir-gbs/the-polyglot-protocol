@@ -1,7 +1,5 @@
 # Protocol Uplift Report: uplift-pilot
 
-> WARNING: mixed protocol SHAs in this run. Treat the uplift as invalid until the run is redone at one frozen commit.
-
 ## Headline
 
 15 paired trials counted; 0 excluded from the uplift (see Method and limits).
@@ -106,6 +104,17 @@ Auditor disagreement (same pair and arm scored by both auditors):
 Near 50% means the blinding held.
 
 ## Findings
+
+Judge findings (merged by the judge across both auditors, so a defect both found counts once), over 15 pair(s) with an OK judge review:
+
+| Severity | baseline | treatment |
+| --- | --- | --- |
+| CRITICAL | 0 | 0 |
+| HIGH | 8 | 7 |
+| MEDIUM | 34 | 29 |
+| LOW | 82 | 80 |
+
+Raw auditor findings (each auditor's own list, summed over both auditors and not deduplicated):
 
 | Severity | baseline | treatment |
 | --- | --- | --- |
@@ -259,21 +268,21 @@ Campaign spend: $36.13 over this run and 6 earlier run dir(s) (`uplift-tune-r1`,
 
 0 trial(s) with unknown cost counted at $1.00 each (`--unknown-trial-usd`).
 
-Builder usage per arm (from trial records):
+Builder usage per arm (from trial records). Uncached input leaves out prompt-cache reads and writes, which have their own column; trials from before harness 2.3.0 did not record them.
 
-| Arm | Trials | Input tokens | Output tokens | Calls | Cost |
-| --- | --- | --- | --- | --- | --- |
-| baseline | 15 | 352 | 942813 | 15 | $2.57 |
-| treatment | 15 | 594 | 1250176 | 16 | $4.86 |
+| Arm | Trials | Uncached input tokens | Cached input tokens (cache reads + writes) | Output tokens | Calls | Cost |
+| --- | --- | --- | --- | --- | --- | --- |
+| baseline | 15 | 352 | not recorded | 942813 | 15 | $2.57 |
+| treatment | 15 | 594 | not recorded | 1250176 | 16 | $4.86 |
 
 ## Method and limits
 
 - Models: claude-haiku-5-5.
-- Protocol git SHA: 00600d8c830900d9ee23016bcc749fa413db0221-dirty, be0943e77493d483e00c90f00924e5bf3e0e7c2b-dirty.
+- Protocol git SHA (information only; `-dirty` also counts untracked run data): 00600d8c830900d9ee23016bcc749fa413db0221-dirty, be0943e77493d483e00c90f00924e5bf3e0e7c2b-dirty.
 - Seeds are repeat indices (0, 1, 2), not sampling seeds: they label repeated runs of the same task.
 - Builder effort: medium. Timeout per trial: 900.
 - Blinding: reviewers saw code and tests as sides A and B; the sealed mapping was applied only when building this report.
-- WARNING: mixed protocol SHAs in one run; treatment results mix protocol versions and are not comparable.
+- Delivered instructions (`instructions_sha256`): one hash per task and arm, so every trial of a task and arm got the same text.
 
 ### Pairs excluded from the uplift
 
@@ -306,14 +315,21 @@ None.
 ## Rerun kit
 
 - `records.jsonl`: present
+- `records.crashed.jsonl`: present
 - `measurements.jsonl`: present
 - `reviews.jsonl`: present
 - `spend.jsonl`: present
-- `blind/`: present
-- `reviews/`: present
+- `mappings.jsonl`: present
+
+`mappings.jsonl` is the side mapping copied from the sealed mappings after the reviews. The builder `workspaces/`, the blinded `blind/` copies, and the raw `reviews/` answers stay local; the report does not need them.
 
 Rebuild this report from the raw data with:
 
 ```sh
-python3 scripts/build-uplift-report.py --run-dir evals/results/uplift-pilot
+python3 scripts/build-uplift-report.py \
+  --run-dir evals/results/uplift-pilot \
+  --builder-effort medium \
+  --timeout-seconds 900 \
+  --unknown-trial-usd 1.00 \
+  --budget-run-dirs evals/results/uplift-tune-r1 evals/results/uplift-tune-r2 evals/results/uplift-tune-r2b evals/results/uplift-tune-r3 evals/results/uplift-tune-r3b evals/results/uplift-tune-r3c
 ```

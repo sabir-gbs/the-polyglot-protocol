@@ -243,9 +243,11 @@ grader-integrity check rejects the trial, and the suite stops.
 
 `evals/results/<run>/` holds `records.jsonl` (one row per build),
 `records.crashed.jsonl`, `measurements.jsonl`, `reviews.jsonl` (one row per
-auditor or judge call), `spend.jsonl` (review spend), and `report.md`. The
-builder `workspaces/`, the blinded `blind/` copies with their sealed
-mappings, and the raw `reviews/` answers stay local: git and
+auditor or judge call), `spend.jsonl` (review spend), `mappings.jsonl` (the
+side mappings, which the report step copies out of `blind/`; build the report
+only after the reviews end), and `report.md`. These files alone rebuild the
+report with the command in its Rerun kit. The builder `workspaces/`, the
+blinded `blind/` copies, and the raw `reviews/` answers stay local: git and
 `validate-workspace.py` ignore them.
 
 ### Pilot result (2026-12-06, protocol `00600d8`)
@@ -262,7 +264,11 @@ mappings, and the raw `reviews/` answers stay local: git and
   correctness.** Mean scores over both auditors, baseline to treatment: tests
   7.44 to 8.74, maintainability 7.67 to 8.37, clarity 7.94 to 8.37, errors
   8.27 to 8.47; correctness 9.34 to 9.27 and edge cases 8.84 to 8.87 did not
-  move. Judge findings: HIGH 14 to 18, MEDIUM 66 to 49, LOW 81 to 73.
+  move. The judge's merged findings, baseline to treatment: HIGH 8 to 7,
+  MEDIUM 34 to 29, LOW 82 to 80, slightly fewer with the protocol at each
+  level. An earlier version of this page gave the raw auditor sums (HIGH 14
+  to 18, MEDIUM 66 to 49, LOW 81 to 73) as judge findings; those count a
+  defect twice when both auditors find it.
 - **The blinding did not hold.** The auditors named the protocol side in 29 of
   30 guesses (96.7%), likely from its fuller tests and documentation, so the
   review scores may carry that knowledge. Read them as a signal, not a
@@ -279,10 +285,10 @@ mappings, and the raw `reviews/` answers stay local: git and
   docstrings stripped, or by measuring the guess rate before trusting scores.
 - Record the protocol bundle's hash, not `HEAD` plus `-dirty`: untracked run
   data marked every trial dirty, and a harness-only commit mid-run split the
-  report into two SHAs whose protocol files are identical.
+  records into two SHAs. The report now checks `instructions_sha256` per task
+  and arm instead, and the pilot's protocol text was the same throughout.
 - Let the suite record a crashed trial and continue instead of stopping.
 - Abort on agent launch or login failures instead of grading them as `FAIL`.
-- Stream `review-pairs.py` progress (its output is buffered to the end).
 
 ## Benchmark Status
 
