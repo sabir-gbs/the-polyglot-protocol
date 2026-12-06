@@ -236,9 +236,9 @@ b64_status b64_decode_update(b64_decoder *dec, const char *in, size_t in_len,
         (out == NULL && out_cap != 0u) || dec->quad_len > 3u) {
         return B64_ERR_INVALID_ARG;
     }
-    /* Worst case: every input byte is a significant symbol. */
+    /* Worst case: every input byte is a data symbol after the held ones. */
     size_t symbols = 0;
-    if (ckd_add(&symbols, dec->quad_len, in_len)) {
+    if (ckd_add(&symbols, dec->quad_len - dec->pad_len, in_len)) {
         return B64_ERR_OVERFLOW;
     }
     size_t required = (symbols / 4u) * 3u;

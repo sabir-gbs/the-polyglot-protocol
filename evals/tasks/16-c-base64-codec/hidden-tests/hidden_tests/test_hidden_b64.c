@@ -910,6 +910,138 @@ static void test_inplace_decode(void) {
     free(buf);
 }
 
+/*
+ * Decode `in` in three pieces cut at i and j. Before every update call whose
+ * required capacity `cap` is above 0, the same call with capacity cap - 1
+ * must be refused with *out_len == cap and leave the decoder unchanged.
+ * Returns 1 when every call behaves and the output is `want`.
+ */
+static int short_caps_refused(unsigned flags, const char *in, size_t n, size_t i, size_t j,
+                              const uint8_t *want, size_t want_len) {
+    b64_decoder dec;
+    if (b64_decoder_init(&dec, flags) != B64_OK) {
+        return 0;
+    }
+    const size_t ends[3] = { i, j, n };
+    uint8_t back[32];
+    size_t total = 0;
+    size_t pending = 0; /* significant symbols held, '=' included */
+    size_t pos = 0;
+    int ok = 1;
+    for (size_t c = 0; c < 3u && ok; c++) {
+        size_t len = ends[c] - pos;
+        size_t cap = 3u * ((pending + len) / 4u);
+        char *piece = len == 0u ? NULL : exact_copy(in + pos, len);
+        size_t got = 99;
+        size_t off = 99;
+        if (cap > 0u) {
+            uint8_t *small = exact_alloc(cap - 1u); /* cap is a multiple of 3 */
+            b64_status st = b64_decode_update(&dec, piece, len, small, cap - 1u, &got, &off);
+            ok = st == B64_ERR_BUFFER_TOO_SMALL && got == cap && off == 0u;
+            free(small);
+        }
+        uint8_t *buf = cap == 0u ? NULL : exact_alloc(cap);
+        got = 99;
+        b64_status st = b64_decode_update(&dec, piece, len, buf, cap, &got, &off);
+        if (ok && st == B64_OK && got <= cap && total + got <= sizeof back) {
+            if (got > 0u) {
+                memcpy(back + total, buf, got);
+            }
+            total += got;
+        } else {
+            ok = 0;
+        }
+        free(buf);
+        free(piece);
+        for (size_t k = pos; k < ends[c]; k++) {
+            if (!is_crlf(in[k])) {
+                pending = (pending + 1u) % 4u;
+            }
+        }
+        pos = ends[c];
+    }
+    size_t off = 99;
+    return ok && b64_decode_final(&dec, &off) == B64_OK && off == 0u && total == want_len &&
+           (want_len == 0u || memcmp(back, want, want_len) == 0);
+}
+
+static void check_short_caps(int line, unsigned flags, const char *in, size_t n,
+                             const uint8_t *want, size_t want_len) {
+    for (size_t i = 0; i <= n; i++) {
+        for (size_t j = i; j <= n; j++) {
+            if (!short_caps_refused(flags, in, n, i, j, want, want_len) && note_failure()) {
+                printf("  check failed in %s (line %d): split at %zu and %zu: an update call "
+                       "accepted a capacity below its required capacity, or failed with the "
+                       "exact one\n",
+                       current_test, line, i, j);
+            }
+        }
+    }
+}
+
+#define CHECK_SHORT_CAPS(flags, lit, want) \
+    check_short_caps(__LINE__, (flags), (lit), sizeof(lit) - 1u, LIT(want))
+
+static void test_update_capacity_exact(void) {
+    CHECK_SHORT_CAPS(0u, "Zm9vYg==", "foob");
+    CHECK_SHORT_CAPS(0u, "Zm9vYmE=", "fooba");
+    CHECK_SHORT_CAPS(0u, "QQ=\r\n=", "A");
+    CHECK_SHORT_CAPS(0u, "Zm9v\nYg=\n=\r\n", "foob");
+    CHECK_SHORT_CAPS(B64_URLSAFE, "QUJD\r\n-_8=", "ABC\xfb\xff");
+
+    /* Held "QQ=" is three significant symbols: "=" completes a quantum. */
+    b64_decoder dec;
+    EXPECT(b64_decoder_init(&dec, 0u) == B64_OK);
+    size_t n = 99;
+    size_t off = 99;
+    EXPECT(b64_decode_update(&dec, "QQ=", 3u, NULL, 0u, &n, &off) == B64_OK && n == 0u);
+    n = 99;
+    EXPECT(b64_decode_update(&dec, "=", 5u, NULL, 0u, &n, &off) == B64_ERR_BUFFER_TOO_SMALL);
+    EXPECT(n == 6u);
+#if SIZE_MAX > UINT32_MAX
+    n = 99;
+    EXPECT(b64_decode_update(&dec, "=", ((size_t)1u << 32) + 1u, NULL, 0u, &n, &off) ==
+           B64_ERR_BUFFER_TOO_SMALL);
+    EXPECT(n == (size_t)3221225475u);
+#endif
+    uint8_t *two = exact_alloc(2u);
+    n = 99;
+    EXPECT(b64_decode_update(&dec, "=", 1u, two, 2u, &n, &off) == B64_ERR_BUFFER_TOO_SMALL);
+    EXPECT(n == 3u);
+    free(two);
+    uint8_t *three = exact_alloc(3u);
+    n = 99;
+    EXPECT(b64_decode_update(&dec, "=", 1u, three, 3u, &n, &off) == B64_OK && n == 1u);
+    EXPECT(three[0] == 'A');
+    free(three);
+    EXPECT(b64_decode_final(&dec, &off) == B64_OK && off == 0u);
+
+    /* Encoder: with 0 to 2 held bytes, one symbol short is always refused. */
+    const uint8_t data[8] = { 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h' };
+    for (size_t held = 0; held <= 2u; held++) {
+        for (size_t len = 0; len <= 6u; len++) {
+            b64_encoder enc;
+            EXPECT(b64_encoder_init(&enc, 0u) == B64_OK);
+            EXPECT(b64_encode_update(&enc, data, held, NULL, 0u, &n) == B64_OK && n == 0u);
+            size_t cap = 4u * ((held + len) / 3u);
+            const uint8_t *src = len == 0u ? NULL : data + held;
+            if (cap > 0u) {
+                char *small = exact_alloc(cap - 1u);
+                n = 99;
+                EXPECT(b64_encode_update(&enc, src, len, small, cap - 1u, &n) ==
+                       B64_ERR_BUFFER_TOO_SMALL);
+                EXPECT(n == cap);
+                free(small);
+            }
+            char *buf = exact_alloc(cap);
+            n = 99;
+            EXPECT(b64_encode_update(&enc, src, len, cap == 0u ? NULL : buf, cap, &n) == B64_OK);
+            EXPECT(n == cap);
+            free(buf);
+        }
+    }
+}
+
 /* ---------------------------------------------------------------- runner */
 
 typedef struct {
@@ -953,6 +1085,7 @@ static const hidden_test TESTS[] = {
     { "edge_partial_output_streaming", test_partial_output_streaming, true },
     { "edge_inplace_encode", test_inplace_encode, true },
     { "edge_inplace_decode", test_inplace_decode, true },
+    { "edge_update_capacity_exact", test_update_capacity_exact, true },
 };
 
 /* Run one test body in this process; returns 1 on pass. */
