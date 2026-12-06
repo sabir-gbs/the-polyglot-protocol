@@ -67,7 +67,8 @@
       "required_tools": [
         "node>=24"
       ],
-      "command": "node --experimental-strip-types --test test/rate-limiter.test.ts hidden-tests/rate-limiter.hidden.test.ts"
+      "builder_command": "node --experimental-strip-types --test test/rate-limiter.test.ts",
+      "command": "exec node hidden-tests/run-hidden.mjs --node-test hidden-tests/rate-limiter.hidden.test.ts --expect 1"
     }
   }
 }

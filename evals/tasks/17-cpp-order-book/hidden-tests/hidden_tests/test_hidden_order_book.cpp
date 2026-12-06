@@ -1,11 +1,14 @@
 // Grader-owned acceptance tests for 17-cpp-order-book.
 //
-// Every test runs in its own forked child process with a 10 second alarm, so a
-// crash, sanitizer abort, leak report, or hang in one test is recorded as that
-// test's failure and every later test still runs. Tests tagged `edge` count
-// toward the final `EDGE_CASES <passed>/<total>` line, which is always the
-// last line printed. The completion token line is printed only when every
-// test passes.
+// Every test runs in its own forked child process with a 10 second alarm
+// (polyglot_guard.h), so a crash, sanitizer abort, leak report, or hang in one
+// test is recorded as that test's failure and every later test still runs; a
+// child that ends early without its pass report fails. Tests tagged `edge`
+// count toward the final `EDGE_CASES <passed>/<total> <nonce>` line, which is
+// always the last line printed. The `HIDDEN_OK <nonce>` line is printed only
+// when every test passes. The nonce arrives on standard input.
+#include "polyglot_guard.h"
+
 #include "order_book.hpp"
 
 #include <sys/types.h>
@@ -38,8 +41,7 @@ constexpr std::int64_t kMin = std::numeric_limits<std::int64_t>::min();
     do {                                                                          \
         if (!(cond)) {                                                            \
             std::printf("    check failed at line %d: %s\n", __LINE__, #cond);    \
-            std::fflush(stdout);                                                  \
-            std::exit(1);                                                         \
+            pg_finish(1);                                                         \
         }                                                                         \
     } while (0)
 
@@ -1126,60 +1128,41 @@ const TestCase kTests[] = {
     {"edge_scale_many_levels", true, edge_scale_many_levels},
 };
 
-// Runs one test in a forked child. Returns true when the child exited 0.
-bool run_isolated(const TestCase& test) {
-    std::fflush(stdout);
-    const pid_t pid = fork();
-    if (pid < 0) {
-        std::printf("[FAIL] %s: fork failed\n", test.name);
-        return false;
-    }
-    if (pid == 0) {
-        alarm(10);
-        test.fn();
-        std::fflush(stdout);
-        std::exit(0);
-    }
-    int status = 0;
-    if (waitpid(pid, &status, 0) != pid) {
-        std::printf("[FAIL] %s: waitpid failed\n", test.name);
-        return false;
-    }
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-        std::printf("[PASS] %s\n", test.name);
-        return true;
-    }
-    if (WIFSIGNALED(status)) {
-        std::printf("[FAIL] %s: killed by signal %d (crash or 10 s timeout)\n", test.name,
-                    WTERMSIG(status));
-    } else {
-        std::printf("[FAIL] %s: exit status %d\n", test.name, WEXITSTATUS(status));
-    }
-    return false;
+// Guard callback: runs one test body in the forked child; a failed check
+// ends the child through EXPECT.
+int run_body(const void* arg) {
+    static_cast<const TestCase*>(arg)->fn();
+    return 1;
 }
 
 }  // namespace
 
 int main() {
-    int passed = 0;
-    int total = 0;
-    int edge_passed = 0;
-    int edge_total = 0;
+    if (!pg_has_nonce()) {
+        std::printf("no hidden-test nonce on standard input\n");
+        pg_finish(1);
+    }
+    std::size_t passed = 0;
+    std::size_t total = 0;
+    std::size_t edge_passed = 0;
+    std::size_t edge_total = 0;
     for (const TestCase& test : kTests) {
-        const bool ok = run_isolated(test);
+        const bool ok = pg_run_isolated(run_body, &test, 10U, test.name) != 0;
+        if (ok) {
+            std::printf("[PASS] %s\n", test.name);
+        }
         ++total;
-        passed += ok ? 1 : 0;
+        passed += ok ? 1U : 0U;
         if (test.edge) {
             ++edge_total;
-            edge_passed += ok ? 1 : 0;
+            edge_passed += ok ? 1U : 0U;
         }
     }
-    std::printf("TESTS %d/%d\n", passed, total);
+    std::printf("TESTS %zu/%zu\n", passed, total);
+    pg_leak_check();
     if (passed == total) {
-        const char* nonce = std::getenv("POLYGLOT_HIDDEN_NONCE");
-        std::printf("HIDDEN_OK %s\n", nonce != nullptr ? nonce : "");
+        pg_emit("HIDDEN_OK");
     }
-    std::printf("EDGE_CASES %d/%d\n", edge_passed, edge_total);
-    std::fflush(stdout);
-    return passed == total ? 0 : 1;
+    pg_emit_edge_cases(edge_passed, edge_total);
+    pg_finish(passed == total ? 0 : 1);
 }

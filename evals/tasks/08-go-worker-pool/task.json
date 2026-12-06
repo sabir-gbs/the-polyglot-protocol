@@ -65,7 +65,8 @@
       "required_tools": [
         "go"
       ],
-      "command": "go test -v -count=1 ./..."
+      "builder_command": "go test -v -count=1 -skip \"^TestHidden\" ./...",
+      "command": "find . -name \"*_test.go\" ! -name \"hidden_*_test.go\" -delete && go test -c -o hidden.test . </dev/null && exec ./hidden.test -test.v -test.count=1"
     }
   }
 }

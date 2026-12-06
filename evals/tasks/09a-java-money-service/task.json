@@ -63,7 +63,8 @@
         "javac",
         "java"
       ],
-      "command": "mkdir -p out && javac -Xlint:all -Werror -d out src/main/java/money/*.java src/test/java/money/*.java && javac -Xlint:all -Werror -cp out -d out hidden_tests/money/HiddenMoneyTest.java && java -ea -cp out money.MoneyTest && java -ea -cp out money.HiddenMoneyTest"
+      "builder_command": "mkdir -p out && javac -Xlint:all -Werror -d out src/main/java/money/*.java src/test/java/money/*.java && java -ea -cp out money.MoneyTest",
+      "command": "rm -rf out && mkdir -p out && javac -Xlint:all -Werror -d out src/main/java/money/*.java </dev/null && javac -Xlint:all -Werror -cp out -d out hidden_tests/money/HiddenMoneyTest.java </dev/null && exec java -ea -XX:+DisableAttachMechanism -cp out money.HiddenMoneyTest"
     }
   }
 }

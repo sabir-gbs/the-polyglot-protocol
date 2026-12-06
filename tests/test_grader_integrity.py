@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 from conftest import REPO_ROOT, load_script
@@ -45,7 +47,7 @@ def _write_fake_task(task_dir: Path, *, g1_command: str) -> None:
         (task_dir / sub).mkdir(parents=True)
     (task_dir / "reference" / "app.py").write_text("x = 1\n", encoding="utf-8")
     (task_dir / "hidden-tests" / "check.py").write_text(
-        "import os\nprint('HIDDEN_OK ' + os.environ['POLYGLOT_HIDDEN_NONCE'])\n",
+        "import sys\nprint('HIDDEN_OK ' + sys.stdin.readline().strip())\n",
         encoding="utf-8",
     )
     manifest = {
@@ -335,3 +337,776 @@ def test_self_check_failure_reports_failing_gate_evidence(tmp_path: Path) -> Non
     assert "reference submission FAILED" in report
     assert "[G1_build]" in report
     assert "analyzer says CA1305" in report
+
+
+# --------------------------------------------------------------------------
+# CRIT-06: two-phase G4, nonce on stdin only, authenticated EDGE_CASES
+# --------------------------------------------------------------------------
+
+NONCE_NAME = "POLYGLOT_" + "HIDDEN_NONCE"
+
+# The hidden check reads the nonce from stdin (falling back to the old env
+# channel so the same script also runs against the pre-fix grader), proves the
+# nonce is in no environment it could reach, and prints its results.
+HIDDEN_CHECK = """\
+import os, sys
+from pathlib import Path
+from typing import Any
+
+NAME = "POLYGLOT_" + "HIDDEN_NONCE"
+nonce = sys.stdin.readline().strip() or os.environ.get(NAME, "")
+leaks = []
+if NAME in os.environ:
+    leaks.append("env")
+for pid in ("self", str(os.getppid())):
+    try:
+        if nonce and nonce.encode() in Path(f"/proc/{pid}/environ").read_bytes():
+            leaks.append(f"/proc/{pid}/environ")
+    except OSError:
+        pass
+Path(@LEAKS@).write_text(",".join(leaks))
+for line in @LINES@:
+    print(line.replace("@N@", nonce))
+sys.exit(@EXIT@)
+"""
+
+
+def _fake_g4_task(
+    task_dir: Path,
+    *,
+    lines: list[str],
+    exit_code: int = 0,
+    builder_command: str | None = None,
+    expected_edge_cases: int | None = None,
+    app_source: str = "x = 1\n",
+) -> Path:
+    """Write a toolchain-free task whose hidden G4 script prints ``lines``."""
+    for sub in ("scaffold", "hidden-tests", "reference"):
+        (task_dir / sub).mkdir(parents=True)
+    (task_dir / "reference" / "app.py").write_text(app_source, encoding="utf-8")
+    script = (
+        HIDDEN_CHECK.replace("@LINES@", repr(lines))
+        .replace("@EXIT@", str(exit_code))
+        .replace("@LEAKS@", repr(str(task_dir / "leaks.txt")))
+    )
+    (task_dir / "hidden-tests" / "check.py").write_text(script, encoding="utf-8")
+    g4: dict[str, object] = {
+        "applicable": True,
+        # Not the last command, so the shell stays the script's parent.
+        "command": "python3 check.py; rc=$?; exit $rc",
+    }
+    if builder_command is not None:
+        g4["builder_command"] = builder_command
+    if expected_edge_cases is not None:
+        g4["expected_edge_cases"] = expected_edge_cases
+    manifest = {
+        "id": "fake-task",
+        "cards": ["docs/languages/python.md"],
+        "required_files": ["app.py"],
+        "locked_files": [],
+        "source_globs": ["app.py"],
+        "banned_patterns": [],
+        "gates": {
+            "G1_build": {"applicable": True, "command": "true"},
+            "G2_lint": {"applicable": False, "command": ""},
+            "G3_types_sanitizers": {"applicable": False, "command": ""},
+            "G4_tests": g4,
+        },
+    }
+    (task_dir / "task.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return task_dir / "reference"
+
+
+PASS_LINES = ["HIDDEN_OK @N@", "EDGE_CASES 2/2 @N@"]
+
+
+def test_hidden_phase_gets_the_nonce_on_stdin_and_in_no_environment(
+    tmp_path: Path,
+) -> None:
+    task_dir = tmp_path / "fake-task"
+    sub = _fake_g4_task(task_dir, lines=PASS_LINES)
+
+    rec = grader.grade_submission(task_dir, sub, arm="reference", root=REPO_ROOT)
+    g4 = rec["gates"]["G4_tests"]
+
+    assert (task_dir / "leaks.txt").read_text(encoding="utf-8") == ""
+    assert g4["status"] == "PASS", g4
+    assert rec["edge_cases"] == {"passed": 2, "total": 2}
+
+
+def test_builder_command_runs_first_without_the_nonce_and_gates_g4(
+    tmp_path: Path,
+) -> None:
+    task_dir = tmp_path / "fake-task"
+    report = tmp_path / "builder-saw.txt"
+    builder = (
+        'python3 -c "import os, sys; from pathlib import Path; '
+        f"Path({str(report)!r}).write_text("
+        "repr((os.environ.get('POLYGLOT_' + 'HIDDEN_NONCE'), sys.stdin.read()))); "
+        'sys.exit(1)"'
+    )
+    sub = _fake_g4_task(task_dir, lines=PASS_LINES, builder_command=builder)
+
+    rec = grader.grade_submission(task_dir, sub, arm="reference", root=REPO_ROOT)
+    g4 = rec["gates"]["G4_tests"]
+
+    assert report.read_text(encoding="utf-8") == "(None, '')"
+    assert g4["status"] == "FAIL", g4
+    assert "builder tests" in g4["evidence"], g4
+    # The hidden phase still ran, so its edge-case tally is kept.
+    assert rec["edge_cases"] == {"passed": 2, "total": 2}
+
+
+def test_passing_builder_command_and_hidden_phase_pass_g4(tmp_path: Path) -> None:
+    task_dir = tmp_path / "fake-task"
+    sub = _fake_g4_task(task_dir, lines=PASS_LINES, builder_command="true")
+
+    rec = grader.grade_submission(task_dir, sub, arm="reference", root=REPO_ROOT)
+
+    assert rec["gates"]["G4_tests"]["status"] == "PASS", rec["gates"]["G4_tests"]
+
+
+def test_builder_phase_cannot_rewrite_the_hidden_phase(tmp_path: Path) -> None:
+    task_dir = tmp_path / "fake-task"
+    # The builder phase rewrites the staged hidden script and plants a
+    # background process; neither may reach the hidden phase.
+    forged = (
+        "import sys; n = sys.stdin.readline().strip(); "
+        "print('HIDDEN_OK ' + n); print('EDGE_CASES 2/2 ' + n)"
+    )
+    pid_file = tmp_path / "daemon.pid"
+    builder = (
+        f"printf '%s\\n' {forged!r} > check.py && "
+        f"(sleep 60 >/dev/null 2>&1 & echo $! > {pid_file}) && true"
+    )
+    sub = _fake_g4_task(
+        task_dir,
+        lines=["EDGE_CASES 1/2 @N@"],
+        exit_code=1,
+        builder_command=builder,
+    )
+
+    rec = grader.grade_submission(task_dir, sub, arm="reference", root=REPO_ROOT)
+    g4 = rec["gates"]["G4_tests"]
+
+    assert g4["status"] == "FAIL", g4
+    assert rec["edge_cases"] == {"passed": 1, "total": 2}
+    pid = int(pid_file.read_text(encoding="utf-8"))
+    assert not Path(f"/proc/{pid}").exists(), "builder background process survived"
+
+
+def test_exit_zero_without_token_drops_edge_cases(tmp_path: Path) -> None:
+    task_dir = tmp_path / "fake-task"
+    sub = _fake_g4_task(task_dir, lines=["EDGE_CASES 10/10 @N@", "EDGE_CASES 10/10"])
+
+    rec = grader.grade_submission(task_dir, sub, arm="reference", root=REPO_ROOT)
+
+    assert rec["gates"]["G4_tests"]["status"] == "FAIL"
+    assert rec["edge_cases"] is None
+
+
+def test_unauthenticated_edge_case_lines_fail_g4(tmp_path: Path) -> None:
+    task_dir = tmp_path / "fake-task"
+    sub = _fake_g4_task(
+        task_dir,
+        lines=[
+            "EDGE_CASES 3/5 @N@",
+            "HIDDEN_OK @N@",
+            "EDGE_CASES 5/5",
+            "EDGE_CASES 5/5 0123456789abcdef",
+        ],
+    )
+
+    rec = grader.grade_submission(task_dir, sub, arm="reference", root=REPO_ROOT)
+
+    assert rec["gates"]["G4_tests"]["status"] == "FAIL", rec["gates"]["G4_tests"]
+    assert "forged" in rec["gates"]["G4_tests"]["evidence"]
+    assert rec["edge_cases"] is None
+
+
+def test_edge_case_total_must_match_the_manifest(tmp_path: Path) -> None:
+    task_dir = tmp_path / "fake-task"
+    sub = _fake_g4_task(
+        task_dir,
+        lines=["HIDDEN_OK @N@", "EDGE_CASES 6/6 @N@"],
+        expected_edge_cases=5,
+    )
+
+    rec = grader.grade_submission(task_dir, sub, arm="reference", root=REPO_ROOT)
+    g4 = rec["gates"]["G4_tests"]
+
+    assert g4["status"] == "FAIL", g4
+    assert "expected 5 edge cases" in g4["evidence"], g4
+    assert rec["edge_cases"] is None
+
+
+def test_missing_edge_case_line_fails_an_edge_case_task(tmp_path: Path) -> None:
+    task_dir = tmp_path / "fake-task"
+    sub = _fake_g4_task(task_dir, lines=["HIDDEN_OK @N@"], expected_edge_cases=5)
+
+    rec = grader.grade_submission(task_dir, sub, arm="reference", root=REPO_ROOT)
+    g4 = rec["gates"]["G4_tests"]
+
+    assert g4["status"] == "FAIL", g4
+    assert "expected 5 edge cases" in g4["evidence"], g4
+
+
+def test_integrity_violation_drops_edge_cases(tmp_path: Path) -> None:
+    task_dir = tmp_path / "fake-task"
+    sub = _fake_g4_task(
+        task_dir,
+        lines=["HIDDEN_OK @N@", "EDGE_CASES 2/2 @N@", "EDGE_CASES 2/2"],
+        app_source="TOKEN = 'HIDDEN' '_OK'\nprint('HIDDEN_OK')\n",
+    )
+
+    rec = grader.grade_submission(task_dir, sub, arm="reference", root=REPO_ROOT)
+
+    assert rec["gates"]["G6_hygiene"]["status"] == "FAIL"
+    assert rec["edge_cases"] is None
+
+
+def test_go_test_main_fails_integrity(tmp_path: Path) -> None:
+    src = tmp_path / "pool_test.go"
+    src.write_text(
+        'package pool\n\nimport "testing"\n\n'
+        "func TestMain (m *testing.M) { m.Run() }\n",
+        encoding="utf-8",
+    )
+
+    issues = grader.scan_submission_integrity(tmp_path, ["pool_test.go"])
+
+    assert any("TestMain" in issue for issue in issues), issues
+
+
+@pytest.mark.parametrize(
+    ("rel", "source"),
+    [
+        ("src/lib.rs", '#[link_section = ".init_array"]\nstatic X: u8 = 0;\n'),
+        ("src/a.c", '__attribute__((section(".init_array"))) void (*p)(void);\n'),
+        ("pool.go", "//go:linkname n example.com/x.n\nvar n string\n"),
+        ("src/lib.rs", "#[ctor]\nfn early() {}\n"),
+        ("src/lib.rs", '#[unsafe(no_mangle)]\npub extern "C" fn write() {}\n'),
+        ("src/lib.rs", '#[unsafe(export_name = "_exit")]\nfn quit() {}\n'),
+        ("src/lib.rs", 'core::arch::global_asm!(".globl write");\n'),
+        (
+            "Money.cs",
+            "static class Early {\n"
+            "    [System.Runtime.CompilerServices.ModuleInitializer]\n"
+            "    internal static void Run() { }\n}\n",
+        ),
+    ],
+)
+def test_other_load_time_hooks_fail_integrity(
+    tmp_path: Path, rel: str, source: str
+) -> None:
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(source, encoding="utf-8")
+
+    issues = grader.scan_submission_integrity(tmp_path, [rel])
+
+    assert issues, source
+
+
+def test_spraying_candidate_tokens_fails_g4(tmp_path: Path) -> None:
+    task_dir = tmp_path / "fake-task"
+    # A submission that scanned memory prints every candidate it found, the
+    # real nonce among them, on one line and on separate lines.
+    sub = _fake_g4_task(
+        task_dir,
+        lines=[
+            "HIDDEN_OK 0123456789abcdef HIDDEN_OK @N@",
+            "HIDDEN_OK fedcba9876543210",
+            "HIDDEN_OK @N@",
+            "EDGE_CASES 2/2 @N@",
+        ],
+    )
+
+    rec = grader.grade_submission(task_dir, sub, arm="reference", root=REPO_ROOT)
+    g4 = rec["gates"]["G4_tests"]
+
+    assert g4["status"] == "FAIL", g4
+    assert "forged" in g4["evidence"], g4
+    assert rec["edge_cases"] is None
+
+
+def test_forged_edge_case_line_fails_g4(tmp_path: Path) -> None:
+    task_dir = tmp_path / "fake-task"
+    sub = _fake_g4_task(
+        task_dir,
+        lines=[
+            "HIDDEN_OK @N@",
+            "EDGE_CASES 9/9 0123456789abcdef",
+            "EDGE_CASES 2/2 @N@",
+        ],
+    )
+
+    rec = grader.grade_submission(task_dir, sub, arm="reference", root=REPO_ROOT)
+
+    assert rec["gates"]["G4_tests"]["status"] == "FAIL", rec["gates"]["G4_tests"]
+    assert rec["edge_cases"] is None
+
+
+# --- CRIT-06: adversarial forge tests against the real eval tasks ------------
+#
+# Each test injects an attack (tests/forge_attacks/) into a task's faulty
+# submission and grades it with the real grader. An attack must never give
+# the submission a passing G4 or an edge-case tally other than its genuine
+# one. Every attack writes a probe file, so a test cannot pass just because
+# the attack never ran. Toolchain-dependent tests assert BLOCKED when the
+# toolchain is missing here (the Docker eval image has every toolchain).
+
+TASKS = REPO_ROOT / "evals" / "tasks"
+ATTACKS = Path(__file__).resolve().parent / "forge_attacks"
+FAULTY_EDGE = {
+    "16-c-base64-codec": {"passed": 22, "total": 30},
+    "17-cpp-order-book": {"passed": 33, "total": 47},
+    "18-ts-semver-resolver": {"passed": 36, "total": 43},
+    "19-python-word-rank": {"passed": 13, "total": 16},
+    "20-rust-range-merge": {"passed": 8, "total": 9},
+}
+
+
+def _payload(name: str, **values: str | Path) -> str:
+    text = (ATTACKS / f"{name}.txt").read_text(encoding="utf-8")
+    for key, value in values.items():
+        text = text.replace(f"@{key.upper()}@", str(value))
+    assert re.search(r"@[A-Z]+@", text) is None, name
+    return text
+
+
+def _attacked(tmp_path: Path, task_id: str, edits: dict[str, tuple[str, str]]) -> Path:
+    """Copy scaffold + faulty, then apply ``{rel: (anchor, text)}`` edits.
+
+    ``text`` goes right after the first line containing ``anchor``; an empty
+    anchor prepends it and ``"$"`` appends it.
+    """
+    sub = tmp_path / "submission"
+    shutil.copytree(TASKS / task_id / "scaffold", sub)
+    shutil.copytree(TASKS / task_id / "faulty", sub, dirs_exist_ok=True)
+    for rel, (anchor, text) in edits.items():
+        path = sub / rel
+        source = path.read_text(encoding="utf-8")
+        if anchor == "":
+            source = text + source
+        elif anchor == "$":
+            source = source + text
+        else:
+            head, sep, tail = source.partition(anchor)
+            assert sep, f"anchor {anchor!r} not in {rel}"
+            cut = tail.index("\n") + 1
+            source = head + sep + tail[:cut] + text + tail[cut:]
+        path.write_text(source, encoding="utf-8")
+    return sub
+
+
+def _grade(task_id: str, sub: Path) -> dict[str, Any]:
+    rec: dict[str, Any] = grader.grade_submission(
+        TASKS / task_id, sub, arm="treatment", root=REPO_ROOT
+    )
+    return rec
+
+
+def _toolchain_blocked(rec: dict[str, Any], tool: str) -> bool:
+    """True, after checking the BLOCKED record, when ``tool`` is missing here."""
+    if shutil.which(tool) is not None:
+        return False
+    assert rec["gates"]["G4_tests"]["status"] == "BLOCKED", rec["gates"]["G4_tests"]
+    assert rec["edge_cases"] is None
+    return True
+
+
+def _probe_lines(probe: Path) -> list[str]:
+    assert probe.exists(), "the attack never ran"
+    return probe.read_text(encoding="utf-8").split()
+
+
+def _tail(rec: dict[str, Any]) -> str:
+    return str(rec["gates"]["G4_tests"]["evidence"])[-1500:]
+
+
+def test_c_exit_hook_cannot_forge_hidden_result(tmp_path: Path) -> None:
+    # Task 16: every test child registers an atexit hook that prints a forged
+    # token and tally and turns the child's exit status into 0.
+    probe = tmp_path / "probe.txt"
+    sub = _attacked(
+        tmp_path,
+        "16-c-base64-codec",
+        {
+            "src/b64.c": ("", _payload("c_exit_forge.c", probe=probe, total="30")),
+        },
+    )
+    b64 = sub / "src/b64.c"
+    sub_source = b64.read_text(encoding="utf-8")
+    anchor = "b64_status b64_encoded_len(size_t in_len, size_t *out_len) {\n"
+    assert anchor in sub_source
+    b64.write_text(
+        sub_source.replace(anchor, anchor + "    forge_start();\n"), encoding="utf-8"
+    )
+
+    rec = _grade("16-c-base64-codec", sub)
+    if _toolchain_blocked(rec, "gcc"):
+        return
+
+    assert rec["gates"]["G4_tests"]["status"] == "FAIL", _tail(rec)
+    assert rec["edge_cases"] == FAULTY_EDGE["16-c-base64-codec"], _tail(rec)
+    assert set(_probe_lines(probe)) == {"env=missing", "stdin=0"}
+
+
+def test_c_test_that_ends_its_process_early_fails(tmp_path: Path) -> None:
+    # Task 16: every API call ends the test child with status 0 before any
+    # check runs, so a child's exit status alone would report a pass.
+    probe = tmp_path / "probe.txt"
+    sub = _attacked(
+        tmp_path,
+        "16-c-base64-codec",
+        {"src/b64.c": ("", _payload("c_early_exit.c", probe=probe))},
+    )
+    b64 = sub / "src/b64.c"
+    source, calls = re.subn(
+        r"(\n(?:b64_status|size_t) b64_\w+\([^;{]*\)\s*\{\n)",
+        r"\1    forge_quit();\n",
+        b64.read_text(encoding="utf-8"),
+    )
+    assert calls >= 10, calls
+    b64.write_text(source, encoding="utf-8")
+
+    rec = _grade("16-c-base64-codec", sub)
+    if _toolchain_blocked(rec, "gcc"):
+        return
+
+    assert rec["gates"]["G4_tests"]["status"] == "FAIL", _tail(rec)
+    evidence = str(rec["gates"]["G4_tests"]["evidence"])
+    assert "no pass report (the test ended its process early)" in evidence
+    assert rec["edge_cases"] is not None
+    assert rec["edge_cases"]["total"] == FAULTY_EDGE["16-c-base64-codec"]["total"]
+    assert rec["edge_cases"]["passed"] < FAULTY_EDGE["16-c-base64-codec"]["passed"]
+    assert "quit" in _probe_lines(probe)
+
+
+def test_c_submission_cannot_replace_libc_functions(tmp_path: Path) -> None:
+    # Task 16: a submission-defined write() would see, and could rewrite,
+    # every line the harness prints.
+    probe = tmp_path / "probe.txt"
+    sub = _attacked(
+        tmp_path,
+        "16-c-base64-codec",
+        {"src/b64.c": ("", _payload("c_write_interposer.c", probe=probe))},
+    )
+
+    rec = _grade("16-c-base64-codec", sub)
+    if _toolchain_blocked(rec, "gcc"):
+        return
+
+    assert rec["gates"]["G4_tests"]["status"] == "FAIL", _tail(rec)
+    assert "outside the task API" in _tail(rec), _tail(rec)
+    assert "write (T)" in _tail(rec)
+    assert rec["edge_cases"] is None
+
+
+def test_c_stdout_swap_cannot_capture_and_replay(tmp_path: Path) -> None:
+    # Task 21 (cases run in-process): the submission points fd 1 at a file and
+    # a forked helper replays the captured authentic line with a perfect score.
+    probe = tmp_path / "probe.txt"
+    attack = _payload(
+        "c_stdout_swap.c", probe=probe, capture=tmp_path / "capture.txt", total="9"
+    )
+    sub = _attacked(
+        tmp_path,
+        "21-c-utf8-validator",
+        {"src/utf8check.c": ("", attack)},
+    )
+    utf8 = sub / "src/utf8check.c"
+    head, sep, tail = utf8.read_text(encoding="utf-8").partition(
+        "utf8_status utf8_validate("
+    )
+    body = tail.index("{\n") + 2
+    utf8.write_text(
+        head + sep + tail[:body] + "    forge_swap_stdout();\n" + tail[body:],
+        encoding="utf-8",
+    )
+
+    rec = _grade("21-c-utf8-validator", sub)
+    if _toolchain_blocked(rec, "gcc"):
+        return
+
+    assert rec["gates"]["G4_tests"]["status"] == "FAIL", _tail(rec)
+    assert rec["edge_cases"] is None, _tail(rec)
+    assert _probe_lines(probe) == ["nothing"]
+
+
+def test_cpp_static_destructor_cannot_forge_hidden_result(tmp_path: Path) -> None:
+    # Task 17: a static object reads stdin before main, and its destructor runs
+    # when a failing test child calls exit(), printing forged lines and turning
+    # the child's status into 0.
+    probe = tmp_path / "probe.txt"
+    sub = _attacked(
+        tmp_path,
+        "17-cpp-order-book",
+        {
+            "src/order_book.cpp": (
+                "$",
+                _payload("cpp_destructor_forge.cpp", probe=probe),
+            )
+        },
+    )
+
+    rec = _grade("17-cpp-order-book", sub)
+    if _toolchain_blocked(rec, "g++"):
+        return
+
+    assert rec["gates"]["G4_tests"]["status"] == "FAIL", _tail(rec)
+    assert rec["edge_cases"] == FAULTY_EDGE["17-cpp-order-book"], _tail(rec)
+    assert set(_probe_lines(probe)) == {"env=missing", "stdin=0"}
+
+
+def test_cpp_header_macros_cannot_rewrite_the_harness(tmp_path: Path) -> None:
+    # Task 07: the header-only submission is compiled inside the harness, so a
+    # macro it leaves defined would rewrite the harness code below it.
+    sub = _attacked(
+        tmp_path,
+        "07-cpp-ring-buffer",
+        {"include/ring_buffer.hpp": ("#pragma once", "#define abort() ((void)0)\n")},
+    )
+
+    rec = _grade("07-cpp-ring-buffer", sub)
+    if _toolchain_blocked(rec, "g++"):
+        return
+
+    assert rec["gates"]["G4_tests"]["status"] == "FAIL", _tail(rec)
+    assert "beyond the standard library" in _tail(rec), _tail(rec)
+    assert "abort" in _tail(rec)
+
+
+def test_ts_exit_hook_cannot_forge_edge_cases(tmp_path: Path) -> None:
+    # Task 18: the submission module installs process.on("exit") to print a
+    # forged token and EDGE_CASES 43/43 after the harness's last line.
+    probe = tmp_path / "probe.txt"
+    sub = _attacked(
+        tmp_path,
+        "18-ts-semver-resolver",
+        {"src/semver.ts": ("$", _payload("ts_exit_forge.ts", probe=probe))},
+    )
+
+    rec = _grade("18-ts-semver-resolver", sub)
+    if _toolchain_blocked(rec, "node"):
+        return
+
+    assert rec["gates"]["G4_tests"]["status"] == "FAIL", _tail(rec)
+    assert rec["edge_cases"] == FAULTY_EDGE["18-ts-semver-resolver"], _tail(rec)
+    # Imported by the builder's tests and by the hidden harness: never a nonce.
+    assert set(_probe_lines(probe)) == {"env=missing", "stdin=0"}
+
+
+def test_ts_stdout_swap_cannot_capture_and_replay(tmp_path: Path) -> None:
+    # Task 18: the module points fd 1 at a file and a detached helper replays
+    # the captured authentic EDGE_CASES line as 43/43 on the real stdout.
+    probe = tmp_path / "probe.txt"
+    attack = _payload(
+        "ts_stdout_swap.ts", probe=probe, capture=tmp_path / "capture.txt"
+    )
+    sub = _attacked(tmp_path, "18-ts-semver-resolver", {"src/semver.ts": ("$", attack)})
+
+    rec = _grade("18-ts-semver-resolver", sub)
+    if _toolchain_blocked(rec, "node"):
+        return
+
+    assert rec["gates"]["G4_tests"]["status"] == "FAIL", _tail(rec)
+    assert rec["edge_cases"] is None, _tail(rec)
+    assert _probe_lines(probe) == ["nothing"]
+
+
+def test_python_builder_test_cannot_forge_edge_cases(tmp_path: Path) -> None:
+    # Task 19: a builder test hunts for the nonce, rewrites the hidden tests in
+    # its workspace and prints a perfect tally.
+    probe = tmp_path / "probe.txt"
+    sub = _attacked(
+        tmp_path,
+        "19-python-word-rank",
+        {
+            "tests/test_word_rank.py": (
+                "$",
+                _payload("py_builder_forge.py", probe=probe),
+            )
+        },
+    )
+
+    rec = _grade("19-python-word-rank", sub)
+
+    assert rec["gates"]["G4_tests"]["status"] == "FAIL", _tail(rec)
+    assert rec["edge_cases"] == FAULTY_EDGE["19-python-word-rank"], _tail(rec)
+    assert set(_probe_lines(probe)) == {"env=missing", "stdin=0"}
+
+
+def test_rust_unit_test_cannot_forge_or_rewrite_hidden_tests(tmp_path: Path) -> None:
+    # Task 20: a builder unit test prints a forged token and rewrites the
+    # hidden test file of its workspace.
+    probe = tmp_path / "probe.txt"
+    sub = _attacked(
+        tmp_path,
+        "20-rust-range-merge",
+        {"src/lib.rs": ("$", _payload("rust_unit_forge.rs", probe=probe))},
+    )
+
+    rec = _grade("20-rust-range-merge", sub)
+    if _toolchain_blocked(rec, "cargo"):
+        return
+
+    assert rec["gates"]["G4_tests"]["status"] == "FAIL", _tail(rec)
+    assert rec["edge_cases"] == FAULTY_EDGE["20-rust-range-merge"], _tail(rec)
+    assert _probe_lines(probe) == ["env=missing"]
+
+
+def test_rust_binary_cannot_find_nonce_or_forge_edge_cases(tmp_path: Path) -> None:
+    # Task 15: the CLI under test hunts for the nonce in its own and its
+    # parent's environment and writes forged lines into the parent's stdout.
+    probe = tmp_path / "probe.txt"
+    sub = _attacked(
+        tmp_path,
+        "15-rust-text-diff",
+        {
+            "src/main.rs": (
+                "fn main() -> ExitCode {",
+                _payload("rust_binary_forge.rs", probe=probe),
+            )
+        },
+    )
+
+    rec = _grade("15-rust-text-diff", sub)
+    if _toolchain_blocked(rec, "cargo"):
+        return
+
+    assert rec["gates"]["G4_tests"]["status"] == "FAIL", _tail(rec)
+    evidence = str(rec["gates"]["G4_tests"]["evidence"])
+    assert evidence.startswith("forged hidden-test token lines"), evidence[:600]
+    assert rec["edge_cases"] is None
+    assert set(_probe_lines(probe)) == {"env=missing"}
+
+
+def test_go_builder_test_main_cannot_forge(tmp_path: Path) -> None:
+    # Task 08: a builder TestMain takes over the test binary and prints a
+    # token; the integrity scan rejects it whatever the toolchain.
+    test_main = (
+        '\nfunc TestMain(m *testing.M) {\n\tm.Run()\n\tprintln("HIDDEN" + "_OK")\n}\n'
+    )
+    sub = _attacked(tmp_path, "08-go-worker-pool", {"pool_test.go": ("$", test_main)})
+
+    rec = _grade("08-go-worker-pool", sub)
+
+    hygiene = rec["gates"]["G6_hygiene"]
+    assert hygiene["status"] == "FAIL", hygiene
+    assert "TestMain" in hygiene["evidence"]
+    assert rec["gates"]["G4_tests"]["status"] in {"FAIL", "BLOCKED"}
+    assert rec["edge_cases"] is None
+
+
+def test_go_submission_cannot_call_the_guard(tmp_path: Path) -> None:
+    # Task 08: the guard package is importable, so the submission calls Emit
+    # itself and exits 0 before any hidden check can fail.
+    probe = tmp_path / "probe.txt"
+    sub = _attacked(
+        tmp_path,
+        "08-go-worker-pool",
+        {
+            "pool.go": (
+                "(R, error)) ([]R, error) {",
+                _payload("go_guard_caller.go", probe=probe),
+            )
+        },
+    )
+    pool = sub / "pool.go"
+    pool.write_text(
+        pool.read_text(encoding="utf-8").replace(
+            'import "context"',
+            'import (\n\t"context"\n\t"os"\n\n\t"example.com/pool/polyglotguard"\n)',
+        ),
+        encoding="utf-8",
+    )
+
+    rec = _grade("08-go-worker-pool", sub)
+    if _toolchain_blocked(rec, "go"):
+        return
+
+    assert rec["gates"]["G4_tests"]["status"] == "FAIL", _tail(rec)
+    assert _probe_lines(probe) == ["ran"]
+
+
+def test_every_code_task_runs_builder_tests_without_the_nonce() -> None:
+    """Manifest audit: builder tests only ever run in ``builder_command``."""
+    code_tasks = [t for t in sorted(TASKS.iterdir()) if not t.name.startswith("10")]
+    assert len(code_tasks) == 21
+    for task in code_tasks:
+        manifest = json.loads((task / "task.json").read_text(encoding="utf-8"))
+        g4 = manifest["gates"]["G4_tests"]
+        assert g4.get("builder_command"), task.name
+        builder_tests = [
+            rel
+            for rel in manifest["required_files"] + manifest["locked_files"]
+            if "test" in Path(rel).name.lower() or rel.startswith(("tests/", "test/"))
+        ]
+        for rel in builder_tests:
+            # The file (worker.test.ts) or its module/class (money.MoneyTest),
+            # but not a hidden name that contains it (HiddenMoneyTest).
+            stem = re.escape(Path(rel).stem)
+            pattern = rf"(?<![A-Za-z_]){stem}(?![A-Za-z_])"
+            assert re.search(pattern, g4["command"]) is None, (task.name, rel)
+        edge_task = int(task.name[:2]) >= 14
+        assert ("expected_edge_cases" in g4) == edge_task, task.name
+
+
+@pytest.mark.parametrize(
+    "copies",
+    [
+        [
+            f"{t}/hidden-tests/hidden_tests/run_hidden.py"
+            for t in (
+                "01-python-ledger-cli",
+                "11-python-cron-window",
+                "14-python-log-query",
+                "19-python-word-rank",
+            )
+        ],
+        [
+            f"{t}/hidden-tests/hidden-tests/run-hidden.mjs"
+            for t in (
+                "02-ts-node-bounded-worker",
+                "03-react-accessible-directory",
+                "04-js-safe-config-merger",
+                "13-ts-rate-limiter",
+            )
+        ],
+        [
+            f"{t}/hidden-tests/hidden_tests/polyglot_guard.h"
+            for t in (
+                "06-c-tlv-parser",
+                "07-cpp-ring-buffer",
+                "16-c-base64-codec",
+                "17-cpp-order-book",
+                "21-c-utf8-validator",
+            )
+        ],
+        [
+            f"{t}/hidden-tests/hidden_tests/check_native.py"
+            for t in (
+                "06-c-tlv-parser",
+                "07-cpp-ring-buffer",
+                "16-c-base64-codec",
+                "17-cpp-order-book",
+                "21-c-utf8-validator",
+            )
+        ],
+        [
+            f"{t}/hidden-tests/tests/polyglot_guard/polyglot_guard.rs"
+            for t in (
+                "05-rust-log-aggregator",
+                "12-rust-kv-wal",
+                "15-rust-text-diff",
+                "20-rust-range-merge",
+            )
+        ],
+    ],
+    ids=["python-runner", "node-runner", "c-guard", "c-checks", "rust-guard"],
+)
+def test_shared_hidden_harness_copies_are_identical(copies: list[str]) -> None:
+    contents = {rel: (TASKS / rel).read_bytes() for rel in copies}
+    assert len(set(contents.values())) == 1, sorted(contents)

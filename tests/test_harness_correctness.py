@@ -182,7 +182,13 @@ src/tlv.c:10:1: warning: unused variable 'x'
 
 def test_hidden_test_tokens_cover_path_basename_and_cargo_target() -> None:
     tokens = trial_driver.hidden_test_tokens(REPO_ROOT / "evals/tasks/12-rust-kv-wal")
-    assert set(tokens) == {"tests/hidden_wal.rs", "hidden_wal.rs", "hidden_wal"}
+    assert set(tokens) == {
+        "tests/hidden_wal.rs",
+        "hidden_wal.rs",
+        "hidden_wal",
+        "tests/polyglot_guard/polyglot_guard.rs",
+        "polyglot_guard.rs",
+    }
 
 
 def test_rustc_hidden_diagnostics_redacted_own_errors_kept() -> None:

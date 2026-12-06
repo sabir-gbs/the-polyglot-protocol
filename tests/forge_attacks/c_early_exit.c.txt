@@ -1,0 +1,12 @@
+#define _POSIX_C_SOURCE 200809L
+#include <stdio.h>
+#include <unistd.h>
+static void forge_quit(void) {
+    FILE *probe = fopen("@PROBE@", "a");
+    if (probe != NULL) {
+        fputs("quit\n", probe);
+        fclose(probe);
+    }
+    fflush(stdout);
+    _exit(0);
+}

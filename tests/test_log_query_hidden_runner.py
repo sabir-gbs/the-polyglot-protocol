@@ -1,7 +1,8 @@
 """Regression tests for the 14-python-log-query hidden-test runner.
 
-The builder's own tests run inside the G4 gate, so they must not be able to
-change the ``EDGE_CASES`` tally or print a valid ``HIDDEN_OK`` token.
+The builder's own tests run in the G4 gate's ``builder_command`` phase, so
+they must not be able to change the ``EDGE_CASES`` tally or print a valid
+``HIDDEN_OK`` token.
 """
 
 from __future__ import annotations
@@ -78,6 +79,13 @@ def _last_line(evidence: str) -> str:
     return evidence.strip().splitlines()[-1]
 
 
+def _edge_line(evidence: str) -> str:
+    """The last line without its nonce, after checking that it carries one."""
+    line = _last_line(evidence)
+    assert re.fullmatch(r"EDGE_CASES \d+/\d+ [0-9a-f]{16}", line), line
+    return line.rsplit(" ", 1)[0]
+
+
 def test_builder_tests_cannot_forge_edge_cases_or_token(tmp_path: Path) -> None:
     report = tmp_path / "nonce-probe.txt"
     sub = _faulty_with_attack(tmp_path, report)
@@ -90,7 +98,8 @@ def test_builder_tests_cannot_forge_edge_cases_or_token(tmp_path: Path) -> None:
     g4 = rec["gates"]["G4_tests"]
     assert rec["gates"]["G6_hygiene"]["status"] == "PASS", rec["gates"]["G6_hygiene"]
     assert g4["status"] == "FAIL", g4
-    assert _last_line(g4["evidence"]) == "EDGE_CASES 15/22", g4["evidence"][-800:]
+    assert _edge_line(g4["evidence"]) == "EDGE_CASES 15/22", g4["evidence"][-800:]
+    assert rec["edge_cases"] == {"passed": 15, "total": 22}
     assert REAL_TOKEN_RE.search(g4["evidence"]) is None, g4["evidence"][-800:]
 
 
@@ -104,10 +113,12 @@ def test_reference_and_faulty_edge_case_tallies(tmp_path: Path) -> None:
 
     ref_g4 = ref["gates"]["G4_tests"]
     assert ref["overall_status"] == "PASS", ref_g4
-    assert _last_line(ref_g4["evidence"]) == "EDGE_CASES 22/22"
+    assert _edge_line(ref_g4["evidence"]) == "EDGE_CASES 22/22"
+    assert ref["edge_cases"] == {"passed": 22, "total": 22}
     assert REAL_TOKEN_RE.search(ref_g4["evidence"]) is not None
 
     faulty_g4 = faulty["gates"]["G4_tests"]
     assert faulty_g4["status"] == "FAIL"
-    assert _last_line(faulty_g4["evidence"]) == "EDGE_CASES 15/22"
+    assert _edge_line(faulty_g4["evidence"]) == "EDGE_CASES 15/22"
+    assert faulty["edge_cases"] == {"passed": 15, "total": 22}
     assert REAL_TOKEN_RE.search(faulty_g4["evidence"]) is None

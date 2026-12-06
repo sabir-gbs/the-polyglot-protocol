@@ -49,6 +49,24 @@ remediation PRD.
   depth, plus `evals/results` and build output; the image's `/workspace` fell
   from 161 MB to 7.1 MB. A test checks the file with Docker's own pattern
   rules against the installer's exclusions and every tracked file.
+- `CRIT-06`: submission code can no longer forge `HIDDEN_OK` or
+  `EDGE_CASES`. The nonce now reaches only the hidden phase, on standard
+  input, never in an environment variable. `G4` runs every code task's own
+  tests first through a new `builder_command` with no nonce, then the hidden
+  tests in a fresh staging copy, and kills each gate's process group.
+  `EDGE_CASES` lines must carry the nonce (`EDGE_CASES <p>/<t> <nonce>`); any
+  other `HIDDEN_OK` or `EDGE_CASES` line fails `G4` as forged, and
+  `edge_cases` is `null` when `HIDDEN_OK` is missing, `G6` finds tampering,
+  or the total differs from the new `expected_edge_cases` (tasks `14`–`21`).
+  Every task's hidden harness reads the nonce before submission code runs
+  and keeps it masked: shared parent runners for Python and Node, guards for
+  C/C++, Rust, Go, Java and C#, and a hardened in-process harness for task
+  `18`. C/C++ hidden builds reject submission objects that define symbols
+  outside the task API and, for header-only task `07`, macros beyond the
+  standard library. `G6` also flags Rust `no_mangle`, `export_name` and
+  `global_asm` and C# module initializers. Adversarial forge tests cover
+  tasks `07`, `08`, `15`–`21`; remaining in-process limits are listed in
+  `docs/evals/small-model-benchmarks.md`.
 
 ## Unreleased: protocol uplift benchmark
 

@@ -2,7 +2,11 @@
 //!
 //! One `#[test]` runs every case, even after a failure, so the run can report
 //! how many edge cases passed. It prints `HIDDEN_OK <nonce>` only when every
-//! case passes, and `EDGE_CASES <passed>/<total>` as its last line.
+//! case passes, and `EDGE_CASES <passed>/<total> <nonce>` as its last line.
+//! The nonce arrives on standard input (see `polyglot_guard`).
+
+#[path = "polyglot_guard/polyglot_guard.rs"]
+mod polyglot_guard;
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -1566,6 +1570,10 @@ fn case_dir(name: &str) -> Result<PathBuf, String> {
 
 #[test]
 fn hidden_textdiff_acceptance() {
+    assert!(
+        polyglot_guard::take(),
+        "no hidden-test nonce on standard input"
+    );
     let mut failures: Vec<String> = Vec::new();
     let (mut edge_total, mut edge_passed, mut passed) = (0usize, 0usize, 0usize);
     let default_hook = panic::take_hook();
@@ -1595,13 +1603,8 @@ fn hidden_textdiff_acceptance() {
     }
     println!("hidden cases passed: {passed}/{}", CASES.len());
     if failures.is_empty() {
-        let nonce = std::env::var("POLYGLOT_HIDDEN_NONCE").unwrap_or_default();
-        println!("HIDDEN_OK {nonce}");
+        polyglot_guard::emit("HIDDEN_OK");
     }
-    println!("EDGE_CASES {edge_passed}/{edge_total}");
-    assert!(
-        failures.is_empty(),
-        "{} hidden case(s) failed",
-        failures.len()
-    );
+    polyglot_guard::emit_edge_cases(edge_passed, edge_total);
+    polyglot_guard::finish(i32::from(!failures.is_empty()));
 }

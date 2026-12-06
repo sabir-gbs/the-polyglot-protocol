@@ -70,7 +70,8 @@
       "required_tools": [
         "node>=24"
       ],
-      "command": "node --test test/merge-config.test.js hidden-tests/merge-config.hidden.test.js"
+      "builder_command": "node --test test/merge-config.test.js",
+      "command": "exec node hidden-tests/run-hidden.mjs --node-test hidden-tests/merge-config.hidden.test.js --expect 1"
     }
   }
 }

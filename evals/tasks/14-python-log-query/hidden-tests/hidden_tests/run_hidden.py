@@ -1,21 +1,27 @@
-"""Grader-owned G4 runner for task 14-python-log-query.
+"""Grader-owned hidden-test runner shared by the Python eval tasks.
 
-The builder's code and tests are untrusted, so they never share a process with
-the tally or the nonce:
+The same file ships with tasks 01, 11, 14 and 19 (a test keeps the copies
+identical). The builder's code is untrusted, so it never shares a process with
+the nonce or the tally:
 
 1. The parent makes itself non-dumpable (so same-user processes cannot read
-   its ``/proc/<pid>/environ``, ``fd``, or ``mem``), takes the nonce out of its
-   environment, and only then starts children, whose environment has no nonce.
-2. Child 1 runs only ``hidden_tests/`` and streams one JSON record per
-   collected test and per test phase over a private pipe. The parent reads all
-   of it before anything else runs.
-3. Child 2 runs the builder's ``tests/``. Its result counts toward G4, but it
-   cannot touch the hidden results. Its output is captured and relayed, so
-   processes it leaves behind cannot write to the gate's stdout.
-4. The parent prints ``HIDDEN_OK <nonce>`` only when both children pass, and
-   always prints ``EDGE_CASES <passed>/<total>`` as the last stdout line.
+   its ``/proc/<pid>/environ``, ``fd`` or ``mem``) and reads the per-run nonce
+   from standard input before anything else runs. The nonce is never in any
+   environment.
+2. A child runs only the hidden tests, with standard input closed, and streams
+   one JSON record per collected test and per test phase over a private pipe.
+   The parent reads all of it before deciding anything.
+3. The parent prints ``HIDDEN_OK <nonce>`` only when every hidden test passed,
+   then, for an edge-case task, ``EDGE_CASES <passed>/<total> <nonce>`` as the
+   last stdout line.
 
-Edge-case tests are the hidden tests marked ``@pytest.mark.edge_case``.
+The builder's own tests run in the grader's separate ``builder_command``
+phase, which never gets the nonce.
+
+Usage: ``python3 hidden_tests/run_hidden.py [--edge-mark NAME | --all-edge]``.
+With ``--edge-mark`` the hidden tests marked ``@pytest.mark.NAME`` are the
+edge cases; with ``--all-edge`` every hidden test is; with neither, no
+``EDGE_CASES`` line is printed.
 """
 
 from __future__ import annotations
@@ -32,18 +38,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
 
-NONCE_ENV = "POLYGLOT_HIDDEN_NONCE"
-RESULTS_FD_ENV = "LOG_QUERY_HIDDEN_RESULTS_FD"
+RESULTS_FD_ENV = "POLYGLOT_HIDDEN_RESULTS_FD"
 CHILD_FLAG = "--hidden-child"
 HIDDEN_DIR = Path(__file__).resolve().parent
-EDGE_MARK = "edge_case"
 PR_SET_DUMPABLE = 4
 HIDDEN_TIMEOUT_S = 120
-BUILDER_TIMEOUT_S = 45
 PYTEST_ARGS = ("-q", "-p", "no:cacheprovider")
-# pytest exit codes: 0 all passed, 1 some tests failed, 5 no tests collected.
+# pytest exit codes: 0 all passed, 1 some tests failed.
 NORMAL_PYTEST_EXITS = frozenset({0, 1})
-BUILDER_OK_EXITS = frozenset({0, 5})
 
 
 def make_undumpable() -> None:
@@ -52,27 +54,54 @@ def make_undumpable() -> None:
         ctypes.CDLL(None, use_errno=True).prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
 
 
+@dataclass(frozen=True)
+class EdgeMode:
+    """Which hidden tests count as edge cases."""
+
+    enabled: bool = False
+    mark: str | None = None
+
+
+def parse_edge_mode(argv: list[str]) -> EdgeMode:
+    """Read ``--edge-mark NAME`` or ``--all-edge`` from the command line."""
+    if argv == ["--all-edge"]:
+        return EdgeMode(enabled=True)
+    if len(argv) == 2 and argv[0] == "--edge-mark" and argv[1]:
+        return EdgeMode(enabled=True, mark=argv[1])
+    if not argv:
+        return EdgeMode()
+    msg = f"usage: run_hidden.py [--edge-mark NAME | --all-edge], got {argv}"
+    raise SystemExit(msg)
+
+
 # --------------------------------------------------------------------------
-# Child 1: hidden tests only
+# Child: hidden tests only
 # --------------------------------------------------------------------------
 
 
 class _Reporter:
     """Pytest plugin that streams collection and per-phase outcomes as JSON."""
 
-    def __init__(self, sink: IO[str]) -> None:
+    def __init__(self, sink: IO[str], mode: EdgeMode) -> None:
         self.sink = sink
+        self.mode = mode
 
     def emit(self, record: dict[str, Any]) -> None:
         self.sink.write(json.dumps(record) + "\n")
         self.sink.flush()
 
     def pytest_configure(self, config: Any) -> None:
-        config.addinivalue_line("markers", f"{EDGE_MARK}: hidden edge-case test")
+        if self.mode.mark is not None:
+            config.addinivalue_line(
+                "markers", f"{self.mode.mark}: hidden edge-case test"
+            )
 
     def pytest_collection_modifyitems(self, items: list[Any]) -> None:
         for item in items:
-            edge = item.get_closest_marker(EDGE_MARK) is not None
+            if self.mode.mark is None:
+                edge = self.mode.enabled
+            else:
+                edge = item.get_closest_marker(self.mode.mark) is not None
             self.emit({"kind": "collected", "nodeid": item.nodeid, "edge": edge})
 
     def pytest_runtest_logreport(self, report: Any) -> None:
@@ -86,14 +115,14 @@ class _Reporter:
         )
 
 
-def hidden_child() -> int:
+def hidden_child(mode: EdgeMode) -> int:
     """Run the hidden tests and stream results to the inherited pipe."""
     make_undumpable()
     import pytest  # only the child needs pytest
 
     fd = int(os.environ.pop(RESULTS_FD_ENV))
     with os.fdopen(fd, "w", encoding="utf-8") as sink:
-        reporter = _Reporter(sink)
+        reporter = _Reporter(sink, mode)
         code = int(pytest.main([*PYTEST_ARGS, str(HIDDEN_DIR)], plugins=[reporter]))
         reporter.emit({"kind": "finished", "exit": code})
     return code
@@ -203,7 +232,7 @@ def _run_captured(
     timeout_s: int,
     pass_fds: tuple[int, ...] = (),
 ) -> tuple[int | None, str]:
-    """Run a child in its own session with stdout+stderr captured.
+    """Run a child in its own session with stdout+stderr captured, stdin closed.
 
     Returns ``(exit code or None on timeout, decoded output)``. On timeout the
     process group is killed and the pipe is closed without waiting for EOF, so
@@ -227,11 +256,12 @@ def _run_captured(
         if proc.stdout is not None:
             proc.stdout.close()
         return None, f"[timed out after {timeout_s}s]\n"
+    _kill_group(proc)
     return proc.returncode, out.decode("utf-8", errors="replace")
 
 
-def run_hidden_child(env: dict[str, str]) -> HiddenResult:
-    """Run child 1 and read every result record before returning."""
+def run_hidden_child(env: dict[str, str], argv: list[str]) -> HiddenResult:
+    """Run the hidden-test child and read every result record before returning."""
     read_fd, write_fd = os.pipe()
     lines: list[str] = []
 
@@ -241,9 +271,9 @@ def run_hidden_child(env: dict[str, str]) -> HiddenResult:
 
     reader = threading.Thread(target=drain, daemon=True)
     reader.start()
-    argv = [sys.executable, str(Path(__file__).resolve()), CHILD_FLAG]
+    child_argv = [sys.executable, str(Path(__file__).resolve()), CHILD_FLAG, *argv]
     child_env = {**env, RESULTS_FD_ENV: str(write_fd)}
-    code, output = _run_captured(argv, child_env, HIDDEN_TIMEOUT_S, (write_fd,))
+    code, output = _run_captured(child_argv, child_env, HIDDEN_TIMEOUT_S, (write_fd,))
     reader.join(timeout=10)
     if reader.is_alive():
         # Someone else still holds the write end: the results cannot be trusted.
@@ -253,32 +283,25 @@ def run_hidden_child(env: dict[str, str]) -> HiddenResult:
     return result
 
 
-def run_builder_child(env: dict[str, str]) -> tuple[bool, str]:
-    """Run child 2 (the builder's tests) and report pass/fail plus output."""
-    argv = [sys.executable, "-m", "pytest", *PYTEST_ARGS, "tests"]
-    code, output = _run_captured(argv, env, BUILDER_TIMEOUT_S)
-    return code in BUILDER_OK_EXITS, output
-
-
 def main() -> int:
-    """Run both children, then print the token and the edge-case tally."""
-    if sys.argv[1:] == [CHILD_FLAG]:
-        return hidden_child()
+    """Run the hidden tests in a child, then print the token and the tally."""
+    if sys.argv[1:2] == [CHILD_FLAG]:
+        return hidden_child(parse_edge_mode(sys.argv[2:]))
     make_undumpable()
-    nonce = os.environ.pop(NONCE_ENV, "")
-    env = {name: value for name, value in os.environ.items() if name != NONCE_ENV}
-
-    hidden = run_hidden_child(env)
-    builder_ok, builder_output = run_builder_child(env)
-
+    mode = parse_edge_mode(sys.argv[1:])
+    nonce = sys.stdin.readline().strip()
+    if not nonce:
+        sys.stdout.write("no hidden-test nonce on standard input\n")
+        return 1
+    hidden = run_hidden_child(dict(os.environ), sys.argv[1:])
     sys.stdout.write("== hidden tests ==\n" + hidden.output)
-    sys.stdout.write("== builder tests ==\n" + builder_output)
-    all_passed = hidden.ok and builder_ok
-    if all_passed:
+    if hidden.ok:
         sys.stdout.write(f"HIDDEN_OK {nonce}\n")
-    sys.stdout.write(f"EDGE_CASES {hidden.edge_passed}/{hidden.edge_total}\n")
+    if mode.enabled:
+        tally = f"{hidden.edge_passed}/{hidden.edge_total}"
+        sys.stdout.write(f"EDGE_CASES {tally} {nonce}\n")
     sys.stdout.flush()
-    return 0 if all_passed else 1
+    return 0 if hidden.ok else 1
 
 
 if __name__ == "__main__":

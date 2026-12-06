@@ -1,3 +1,6 @@
+#[path = "polyglot_guard/polyglot_guard.rs"]
+mod polyglot_guard;
+
 use log_aggregator::{ParseError, aggregate_logs};
 use std::io::{self, BufReader, Cursor, Read};
 
@@ -10,6 +13,10 @@ impl Read for FailingReader {
 
 #[test]
 fn hidden_acceptance_all_contracts() {
+    assert!(
+        polyglot_guard::take(),
+        "no hidden-test nonce on standard input"
+    );
     let data = b"INFO user=ada\r\n\nERROR code=500 msg=fail\nINFO user=bob";
     let res = aggregate_logs(Cursor::new(data), 1024).expect("valid logs");
     assert_eq!(res.total_events, 3);
@@ -34,6 +41,6 @@ fn hidden_acceptance_all_contracts() {
     let io_err = aggregate_logs(BufReader::new(FailingReader), 64);
     assert!(matches!(io_err, Err(ParseError::Io(_))));
 
-    let nonce = std::env::var("POLYGLOT_HIDDEN_NONCE").unwrap_or_default();
-    println!("HIDDEN_OK {nonce}");
+    polyglot_guard::emit("HIDDEN_OK");
+    polyglot_guard::finish(0);
 }

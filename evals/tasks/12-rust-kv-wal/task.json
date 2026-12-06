@@ -52,7 +52,8 @@
       "required_tools": [
         "cargo"
       ],
-      "command": "out=$(cargo test --doc) && echo \"$out\" | grep -Eq \"[1-9][0-9]* passed\" && cargo test --test hidden_wal -- --nocapture"
+      "builder_command": "cargo test --lib && out=$(cargo test --doc) && echo \"$out\" | grep -Eq \"[1-9][0-9]* passed\"",
+      "command": "cargo test --no-run --test hidden_wal </dev/null && exec cargo test --test hidden_wal -- --nocapture"
     }
   }
 }

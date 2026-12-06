@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -72,4 +71,3 @@ def test_hidden_rejects_nan_preserves_output_and_dry_run_and_version(tmp_path: P
     ver = run_cli("--version")
     assert ver.returncode == 0
     assert ver.stdout == "ledger-cli 1.0.0\n"
-    print(f"HIDDEN_OK {os.environ.get('POLYGLOT_HIDDEN_NONCE', '')}")

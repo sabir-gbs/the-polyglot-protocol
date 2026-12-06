@@ -21,9 +21,10 @@ Every benchmark task is versioned under `evals/tasks/<task-id>/` with:
   Treatment arms; `scripts/run-eval.py` also generates a public `GATES.md` in
   both arms listing the exact public commands and locked files.
 - `hidden-tests/`: grader-owned acceptance tests copied in **only at grading
-  time** after restoring `locked_files` from `scaffold/` and injecting a
-  per-run cryptographic `POLYGLOT_HIDDEN_NONCE` (which `G4` must echo as
-  `HIDDEN_OK <nonce>` to prevent test-runner gaming or tamper).
+  time** after restoring `locked_files` from `scaffold/`. The grader writes a
+  per-run cryptographic nonce on the hidden tests' standard input (never in
+  any environment), and `G4` must echo it as `HIDDEN_OK <nonce>` to prevent
+  test-runner gaming or tamper (see "Hidden-test authentication" below).
 - `reference/` and `faulty/`: known-good and near-miss broken fixtures (each
   `faulty/` compiles, lints, and passes `G5` safety checks, failing
   specifically at `G4_tests`) verified via
@@ -130,9 +131,9 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
 | **G1 Build & Compile** | Compiles/builds cleanly with zero errors/warnings |
 | **G2 Format & Lint** | Formatter/linter exits `0` with zero unapproved suppressions |
 | **G3 Types & Sanitizers** | Strict type check, compiler sanitizers (ASan/UBSan, `-race`), or DB plan check exits `0` |
-| **G4 Tests & Edge Cases** | Grader-owned `hidden-tests/` (verifying `HIDDEN_OK <nonce>`) and task-configured unit/doctest checks pass |
+| **G4 Tests & Edge Cases** | The builder's own tests (`builder_command`, no nonce) and the grader-owned `hidden-tests/` (verifying `HIDDEN_OK <nonce>`) both pass |
 | **G5 Security & Safety** | String-aware, comment-stripped static scan of every submitted file matching `source_globs` (test-named files included; Rust `#[cfg(test)] mod` blocks excluded) finds 0 banned unsafe patterns (`float(`, `shell=True`, `.unwrap()`, `SELECT *`, `strcpy`, etc.) |
-| **G6 Hygiene & Scope** | All `required_files` present; zero tampering with `locked_files`; zero `TODO`/`FIXME`/`NotImplementedError`/`todo!()`/`unimplemented!()` stubs; no submitted file references the hidden-test token, and no C/C++ file declares a load-time `constructor`/`destructor` hook |
+| **G6 Hygiene & Scope** | All `required_files` present; zero tampering with `locked_files`; zero `TODO`/`FIXME`/`NotImplementedError`/`todo!()`/`unimplemented!()` stubs; no submitted file references the hidden-test token, no C/C++ file declares a load-time `constructor`/`destructor` hook or init section, no Rust file uses `link_section`, `#[ctor]`, `no_mangle`, `export_name` or `global_asm`, no Go file uses `go:linkname` or declares `TestMain`, and no C# file declares a `ModuleInitializer` |
 
 ### Grader Integrity Rules (harness `2.1.0`)
 
@@ -140,8 +141,10 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   `source_globs` are copied from a submission. Everything else (for example
   `conftest.py`, `pytest.ini`, build scripts, `GATES.md`, agent scratch files)
   is ignored, and `G6` evidence reports how many files were ignored.
-- **Nonce exposure**: `POLYGLOT_HIDDEN_NONCE` is set for the `G4` command only,
-  never for `G1`–`G3`.
+- **Nonce exposure**: the nonce goes only to the hidden phase of `G4`, on
+  standard input; no gate gets it in an environment variable, and the
+  grader drops any `POLYGLOT_HIDDEN_NONCE` it inherits. See "Hidden-test
+  authentication".
 - **Credential scrubbing**: gate subprocesses receive the host environment
   minus credential-like variables (names containing `KEY`, `TOKEN`, `SECRET`,
   `PASSWORD`, `CREDENTIAL`, `AUTH`, `COOKIE`, or prefixed `ANTHROPIC_`,
@@ -167,14 +170,85 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   unless `--allow-host-repo-access` is passed, and the report then flags those
   trials as uncontained. The sandbox needs `bwrap` and unprivileged user
   namespaces; without them the suite exits `2` before any trial.
-- **Residual risk**: submission code still runs in the same process as the
-  hidden tests, so a deliberately obfuscated submission can still read the
-  nonce at runtime; host-mode trials can also modify files outside the guarded
+- **Residual risk**: host-mode trials can modify files outside the guarded
   paths (for example toolchains), so treat `home` and `cli-native` results as
   evidence against non-adversarial agents only and use `--isolation sandbox` or
   the `--docker-image` sandbox for adversarial or published runs. The sandbox path is covered by unit tests
   with a stub `docker` binary; it has not yet been exercised end to end with a
-  real agent image.
+  real agent image. The limits of hidden-test authentication are listed below.
+
+### Hidden-test authentication (harness `2.4.0`)
+
+`G4` runs in two phases, and the result counts only when both pass:
+
+1. **Builder phase**: `G4_tests.builder_command` runs the submission's own
+   tests (unit tests, doctests, public CLI tests) with standard input at
+   `/dev/null` and no nonce anywhere. Every code task has one; a repository
+   test checks that no builder test file name appears in the hidden
+   `command`.
+2. **Hidden phase**: the grader copies the submission into a fresh staging
+   folder made after the builder phase (so the builder phase cannot rewrite
+   hidden-test files or poison build caches), overlays `hidden-tests/`, and
+   runs `G4_tests.command` with the nonce on standard input. The hidden
+   phase runs even when the builder phase failed, so the edge-case tally is
+   still recorded while `G4` stays `FAIL`. Each gate's process group is
+   killed when the gate ends, so no background process outlives it.
+
+The hidden tests print `HIDDEN_OK <nonce>` and, on edge-case tasks,
+`EDGE_CASES <passed>/<total> <nonce>`. Only exact, nonce-carrying lines
+count. Any other stdout line that contains `HIDDEN_OK` or `EDGE_CASES` is
+treated as forged: `G4` fails and `edge_cases` is `null`. `edge_cases` is
+also `null` when `G4` lacks `HIDDEN_OK`, when `G6` finds tampering, or when
+the total differs from the task's `expected_edge_cases`.
+
+Each language reads the nonce before any submission code runs, keeps it
+only XOR-masked with random bytes, and points standard input at `/dev/null`:
+
+- **Python** (`01`, `11`, `14`, `19`) and **Node** (`02`–`04`, `13`): a
+  grader-owned parent runner reads the nonce and runs the hidden tests in a
+  child process with no nonce. The Python parent makes itself non-dumpable
+  and counts the per-test records the child streams over a private pipe;
+  the Node parent reads the test runner's own report and requires the
+  exact expected test count.
+- **TypeScript `18`**: an in-process harness reads standard input before it
+  imports the submission, freezes its assertion helpers, writes with
+  `writeSync`, and leaves with its exit listeners removed.
+- **C and C++** (`06`, `07`, `16`, `17`, `21`): `polyglot_guard.h` reads the
+  nonce in a priority-101 constructor. Forked test children must send a
+  per-run cookie over a private pipe after the test body returns, so a
+  test that ends its process early fails; the harness leaves with `_exit`.
+  `check_native.py symbols` rejects a submission object that defines a
+  global symbol outside the task API (so it cannot replace `write` or
+  `_exit`), and `check_native.py macros` rejects a header-only submission
+  (`07`) that leaves a macro the standard library does not define.
+- **Rust** (`05`, `12`, `15`, `20`): a guard module reads the nonce once
+  and the hidden test leaves with `_exit`.
+- **Go** (`08`): a grader-owned guard package reads the nonce in its `init`
+  (which runs before the submission package's), and its `Emit` accepts only
+  the hidden `TestMain` as caller. The hidden phase deletes builder test
+  files, builds the test binary with `go test -c`, and runs it directly.
+- **Java** (`09a`) and **C#** (`09b`): the nonce lives in local variables
+  of `main`; the emit helper checks that `main` is its direct caller, and
+  the run ends with `Runtime.halt` or `Environment.Exit`. Java runs with
+  `-XX:+DisableAttachMechanism`.
+- **SQL** (`10a`, `10b`): the Python verifiers read the nonce; no
+  submission code runs in their process.
+
+In-process harnesses (C, C++, Rust, Go, Java, C#, TypeScript `18`) also
+record what file standard output is before submission code runs and print
+nothing if it has changed, so a submission cannot capture an authentic line
+through its own pipe and replay it edited.
+
+Remaining limits: submission code that shares a process with the hidden
+tests can, with deliberate effort, still read or patch that process's
+memory (`/proc/self/mem`, GOT patching, `ptrace`), load native code (JNI,
+`NativeLibrary`, a runtime-compiled library), use same-translation-unit
+tricks in the header-only C++ task (argument-dependent lookup, pragmas),
+start a daemon that escapes the process group with `setsid`, or forge the
+Node test runner's worker messages. These attacks need intent, not an
+accident, so the authentication stops test-runner gaming by a builder
+model; publish adversarial results only with the sandbox and a review of
+flagged submissions.
 
 ## Task-By-Gate Coverage Matrix (23 Concrete Tasks: 12 Core + 8 Held-Out Unseen-Domain + 3 Edge-Case)
 
@@ -190,9 +264,10 @@ ties, Unicode normalization and malformed UTF-8, exact exit codes and
 byte-exact output). Each `faulty/` fixture passes its own obvious unit tests
 and fails one such boundary, so these tasks measure whether a model tests edge
 cases, which is what `docs/workflow/edge-case-protocol.md` targets.
-Their hidden tests end `G4` with a line `EDGE_CASES <passed>/<total>` that
-counts the edge-case tests passed, so a run can score partial edge-case
-coverage as well as pass or fail.
+Their hidden tests end `G4` with a line `EDGE_CASES <passed>/<total> <nonce>`
+that counts the edge-case tests passed, so a run can score partial edge-case
+coverage as well as pass or fail. The total must equal the task's
+`G4_tests.expected_edge_cases`.
 
 | Task ID | Split | Tier-1 Cards Covered | G1 | G2 | G3 | G4 | G5 | G6 |
 |---|---|---|---|---|---|---|---|---|

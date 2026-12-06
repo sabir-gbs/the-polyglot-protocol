@@ -35,5 +35,4 @@ test("hidden: immutability, prototype guard, Date rejection, depth 32/33, UTF-8 
   }
   await assert.rejects(() => mergeConfigStream(paddedOverlong()), RangeError);
 
-  console.log(`HIDDEN_OK ${process.env.POLYGLOT_HIDDEN_NONCE ?? ""}`);
 });

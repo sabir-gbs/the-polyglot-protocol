@@ -6,10 +6,13 @@ verifies that no ``locked_files`` were tampered with (restoring authoritative
 scaffold versions of locked files before running gates), overlays grader-owned
 ``hidden-tests/``, checks versioned required toolchains (reporting ``BLOCKED``
 rather than false-green ``PASS`` when a tool is missing), runs gates with a
-credential-free environment, exposes a per-run ``HIDDEN_OK <nonce>`` token to
-``G4_tests`` only, runs string-aware comment-stripped ``G5_safety`` static
-checks and ``G6_hygiene`` integrity checks, and validates emitted JSONL records
-against the schema invariants.
+credential-free environment, runs ``G4_tests`` in two phases (the builder's
+own tests via ``builder_command`` with no nonce, then the hidden tests in a
+fresh staging copy that gets a per-run nonce on standard input and must echo
+``HIDDEN_OK <nonce>`` and ``EDGE_CASES <passed>/<total> <nonce>``), runs
+string-aware comment-stripped ``G5_safety`` static checks and ``G6_hygiene``
+integrity checks, and validates emitted JSONL records against the schema
+invariants.
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import NotRequired, TypedDict, TypeGuard
@@ -63,8 +67,9 @@ STUB_PATTERN = re.compile(
 )
 TASK_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 VERSION_RE = re.compile(r"(\d+)(?:\.(\d+))?")
-# Hidden tests print this as their last line to report edge-case results.
-EDGE_CASES_RE = re.compile(r"^EDGE_CASES (\d+)/(\d+)$")
+# Hidden tests print this to report edge-case results; the trailing nonce
+# authenticates the line, so submission code cannot print a valid one.
+EDGE_CASES_RE = re.compile(r"^EDGE_CASES (\d+)/(\d+) ([0-9a-f]+)$")
 
 
 class GateResult(TypedDict):
@@ -264,7 +269,8 @@ def _build_env(root: Path) -> dict[str, str]:
 
     Untrusted submission code runs inside every gate, so credential-like
     variables (API keys, tokens, passwords) are removed. The hidden-test nonce
-    is deliberately absent; ``_evaluate_command_gate`` adds it for ``G4`` only.
+    never goes into any environment: the hidden ``G4`` phase gets it on
+    standard input (see ``_evaluate_tests_gate``).
 
     Args:
         root: Repository root containing optional ``.venv/bin``.
@@ -388,6 +394,47 @@ def _clip_evidence(text: str, limit: int = 2400) -> str:
     return f"{clean[:half]}\n...[truncated]...\n{clean[-half:]}"
 
 
+def _stripped_lines(text: str) -> list[str]:
+    return [line.strip() for line in text.splitlines()]
+
+
+def forged_hidden_lines(output: str, nonce: str) -> list[str]:
+    """Return hidden-phase lines that use the token words without this nonce.
+
+    The hidden harness prints exactly ``HIDDEN_OK <nonce>`` and
+    ``EDGE_CASES <passed>/<total> <nonce>``. Any other line that contains
+    ``HIDDEN_OK`` or ``EDGE_CASES`` (for example candidate nonces that
+    submission code found by scanning memory) is a forgery attempt.
+
+    Args:
+        output: Full stdout of the hidden phase.
+        nonce: This run's hidden-test nonce.
+
+    Returns:
+        The offending lines, stripped, in output order.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(L) for output length L.
+
+    Space complexity:
+        O(L).
+    """
+    forged: list[str] = []
+    for line in _stripped_lines(output):
+        if "HIDDEN_OK" not in line and "EDGE_CASES" not in line:
+            continue
+        match = EDGE_CASES_RE.match(line)
+        authentic = line == f"HIDDEN_OK {nonce}" or (
+            match is not None and match.group(3) == nonce
+        )
+        if not authentic:
+            forged.append(line)
+    return forged
+
+
 def _run_shell_gate(
     command: str,
     workdir: Path,
@@ -396,8 +443,12 @@ def _run_shell_gate(
     timeout_seconds: int = 120,
     required_token: str | None = None,
     stdout_sink: list[str] | None = None,
+    stdin_text: str | None = None,
 ) -> GateResult:
     """Execute one gate command inside its own process group with clean teardown.
+
+    The whole process group is killed when the command ends, so a background
+    process it started cannot outlive the gate and tamper with a later one.
 
     Args:
         command: Exact shell command from ``task.json``.
@@ -407,6 +458,7 @@ def _run_shell_gate(
         required_token: Optional stdout token required for ``PASS`` (anti-tamper).
         stdout_sink: Optional list that receives the full, unclipped stdout
             when the command finishes (nothing is added on timeout).
+        stdin_text: Text fed on standard input; without it stdin is empty.
 
     Returns:
         Structured ``GateResult``.
@@ -425,13 +477,14 @@ def _run_shell_gate(
         shell=True,
         cwd=workdir,
         text=True,
+        stdin=subprocess.DEVNULL if stdin_text is None else subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env=env,
         start_new_session=True,
     )
     try:
-        stdout, stderr = proc.communicate(timeout=timeout_seconds)
+        stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
@@ -443,6 +496,8 @@ def _run_shell_gate(
             evidence=f"timed out after {timeout_seconds}s (process group killed)",
         )
 
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
     if stdout_sink is not None:
         stdout_sink.append(stdout)
     combined = "\n".join(part for part in (stdout.strip(), stderr.strip()) if part)
@@ -456,7 +511,7 @@ def _run_shell_gate(
             evidence=evidence,
         )
 
-    if required_token is not None and required_token not in stdout:
+    if required_token is not None and required_token not in _stripped_lines(stdout):
         return GateResult(
             status="FAIL",
             command=command,
@@ -751,19 +806,36 @@ def detect_locked_file_tampering(
 
 
 HIDDEN_TOKEN_RE = re.compile(rf"{HIDDEN_NONCE_ENV}|HIDDEN_OK")
+# Code that runs before main (or before the hidden harness takes the nonce).
+INIT_SECTION_RE = r"\.(?:pre)?init_array|\.fini_array|\.ctors\b|\.dtors\b"
 C_LOAD_HOOK_RE = re.compile(
     r"__attribute__\s*\(\(\s*(?:constructor|destructor)\b"
     r"|\[\[\s*gnu::(?:constructor|destructor)\b"
+    rf"|\bsection\s*\(\s*\"(?:{INIT_SECTION_RE})"
 )
 C_FAMILY_SUFFIXES: frozenset[str] = frozenset({".c", ".h", ".cc", ".cpp", ".hpp"})
+# Rust code that runs before main, or that exports an unmangled symbol (which
+# can replace a C library function such as `write` for the whole process).
+RUST_LOAD_HOOK_RE = re.compile(
+    r"\blink_section\b|\bctor\s*\]|\bno_mangle\b|\bexport_name\b|\bglobal_asm\b"
+)
+# A C# module initializer runs when the assembly loads, before Main reads the nonce.
+CSHARP_MODULE_INIT_RE = re.compile(r"\bModuleInitializer\b")
+GO_LINKNAME_RE = re.compile(r"//\s*go:linkname\b")
+GO_TEST_MAIN_RE = re.compile(r"\bfunc\s+TestMain\s*\(")
 
 
 def scan_submission_integrity(submission_dir: Path, rel_paths: list[str]) -> list[str]:
     """Flag submission code that targets the grader instead of the task.
 
     Submission files run inside the same process as the hidden tests, so they
-    must never mention the hidden-test completion token, and C/C++ files must
-    not install load-time hooks that can print it and exit before tests run.
+    must never mention the hidden-test completion token, and must not install
+    code that runs before the hidden harness takes its nonce: C/C++
+    constructors, destructors and init/fini sections, Rust ``link_section``
+    statics, unmangled Rust exports (``no_mangle``, ``export_name``,
+    ``global_asm!``) that could replace a C library function, C# module
+    initializers, or Go ``go:linkname`` links. A Go ``TestMain`` takes over the
+    test binary, so ``*_test.go`` files may not declare one.
 
     Args:
         submission_dir: Candidate submission directory.
@@ -787,8 +859,20 @@ def scan_submission_integrity(submission_dir: Path, rel_paths: list[str]) -> lis
         text = path.read_text(encoding="utf-8", errors="replace")
         if HIDDEN_TOKEN_RE.search(text):
             issues.append(f"{rel} references the grader-owned hidden-test token")
-        if path.suffix.lower() in C_FAMILY_SUFFIXES and C_LOAD_HOOK_RE.search(text):
+        suffix = path.suffix.lower()
+        if suffix in C_FAMILY_SUFFIXES and C_LOAD_HOOK_RE.search(text):
             issues.append(f"{rel} declares a load-time hook (constructor/destructor)")
+        if suffix == ".rs" and RUST_LOAD_HOOK_RE.search(text):
+            issues.append(
+                f"{rel} declares a load-time hook or an unmangled export"
+                " (link_section/ctor/no_mangle/export_name/global_asm)"
+            )
+        if suffix == ".cs" and CSHARP_MODULE_INIT_RE.search(text):
+            issues.append(f"{rel} declares a module initializer (runs before Main)")
+        if suffix == ".go" and GO_LINKNAME_RE.search(text):
+            issues.append(f"{rel} uses go:linkname to reach another package")
+        if rel.endswith("_test.go") and GO_TEST_MAIN_RE.search(text):
+            issues.append(f"{rel} declares TestMain (takes over the test binary)")
     return issues
 
 
@@ -956,17 +1040,14 @@ def _maybe_link_preinstalled_deps(
         target.symlink_to(preinstalled)
 
 
-def _evaluate_command_gate(
-    gate_name: str,
-    spec: dict[str, object],
-    workdir: Path,
-    env: dict[str, str],
-    nonce: str,
-    stdout_sink: list[str] | None = None,
-) -> GateResult:
-    """Evaluate one command-backed gate (``G1``-``G4``).
+def _gate_precheck(
+    spec: dict[str, object], workdir: Path, env: dict[str, str]
+) -> GateResult | None:
+    """Return the gate's result when it cannot run, or None when it should.
 
-    ``stdout_sink`` receives the command's full stdout when it runs to the end.
+    A gate is ``N/A`` when predeclared inapplicable, ``BLOCKED`` when a
+    required tool is missing, and ``FAIL`` when it is applicable but has no
+    command.
     """
     if not bool(spec.get("applicable", True)):
         return GateResult(
@@ -975,7 +1056,6 @@ def _evaluate_command_gate(
             exit_code=None,
             evidence=str(spec.get("na_reason", "predeclared inapplicable")),
         )
-
     raw_tools = spec.get("required_tools", [])
     tools = [str(t) for t in raw_tools] if isinstance(raw_tools, list) else []
     for tool in tools:
@@ -987,44 +1067,120 @@ def _evaluate_command_gate(
                 exit_code=None,
                 evidence=blocker,
             )
-
-    command = str(spec.get("command", "")).strip()
-    if not command:
+    if not str(spec.get("command", "")).strip():
         return GateResult(
             status="FAIL",
             command="",
             exit_code=1,
             evidence="applicable gate has empty command in task.json",
         )
+    return None
+
+
+def _gate_timeout(spec: dict[str, object]) -> int:
     raw_timeout = spec.get("timeout_seconds", 120)
-    timeout = raw_timeout if isinstance(raw_timeout, int) else 120
-    token: str | None = None
-    gate_env = env
-    if gate_name == "G4_tests":
-        token = f"HIDDEN_OK {nonce}"
-        gate_env = {**env, HIDDEN_NONCE_ENV: nonce}
-    return _run_shell_gate(
-        command,
-        workdir,
-        gate_env,
-        timeout_seconds=timeout,
-        required_token=token,
-        stdout_sink=stdout_sink,
-    )
+    return raw_timeout if isinstance(raw_timeout, int) else 120
 
 
-def parse_edge_cases(output: str) -> EdgeCases | None:
-    """Read the ``EDGE_CASES <passed>/<total>`` result from hidden-test output.
+def _evaluate_command_gate(
+    spec: dict[str, object], workdir: Path, env: dict[str, str]
+) -> GateResult:
+    """Evaluate one command-backed gate (``G1``-``G3``)."""
+    blocked = _gate_precheck(spec, workdir, env)
+    if blocked is not None:
+        return blocked
+    command = str(spec.get("command", "")).strip()
+    return _run_shell_gate(command, workdir, env, timeout_seconds=_gate_timeout(spec))
 
-    The last line that matches wins, so a line the submission printed earlier
-    cannot replace the one the hidden tests print at the end.
+
+def _evaluate_tests_gate(
+    spec: dict[str, object],
+    build_stage: Path,
+    make_hidden_stage: Callable[[], Path],
+    env: dict[str, str],
+    nonce: str,
+    stdout_sink: list[str],
+) -> tuple[GateResult, GateResult | None]:
+    """Run ``G4_tests`` in two phases and return (gate result, hidden phase).
+
+    Phase 1 runs ``builder_command`` (the builder's own tests) in the build
+    stage with no nonce. Phase 2 always runs next, in a fresh staging copy made
+    after phase 1 ended (so phase 1 cannot rewrite hidden tests or plant build
+    output), and gets the nonce only on standard input. The gate passes when
+    both phases exit 0 and the hidden phase printed ``HIDDEN_OK <nonce>``.
 
     Args:
-        output: Full stdout of the ``G4_tests`` command.
+        spec: The ``G4_tests`` block of ``task.json``.
+        build_stage: Staging copy used by ``G1``-``G3`` and phase 1.
+        make_hidden_stage: Builds the fresh staging copy for phase 2.
+        env: Credential-free environment without the nonce.
+        nonce: Per-run secret the hidden harness must echo.
+        stdout_sink: Receives the hidden phase's full stdout.
 
     Returns:
-        ``{"passed": int, "total": int}``, or None when no line matches or the
-        last matching line is impossible (``passed > total`` or ``total == 0``).
+        The combined ``G4_tests`` result, and the hidden phase's own result
+        (None when the gate could not run).
+
+    Raises:
+        OSError: If the hidden staging copy cannot be created.
+
+    Time complexity:
+        O(T), dominated by the two commands.
+
+    Space complexity:
+        O(O) for captured output O.
+    """
+    blocked = _gate_precheck(spec, build_stage, env)
+    if blocked is not None:
+        return blocked, None
+    timeout = _gate_timeout(spec)
+    command = str(spec.get("command", "")).strip()
+    builder_command = str(spec.get("builder_command", "")).strip()
+    builder: GateResult | None = None
+    if builder_command:
+        builder = _run_shell_gate(
+            builder_command, build_stage, env, timeout_seconds=timeout
+        )
+    hidden = _run_shell_gate(
+        command,
+        make_hidden_stage(),
+        env,
+        timeout_seconds=timeout,
+        required_token=f"HIDDEN_OK {nonce}",
+        stdout_sink=stdout_sink,
+        stdin_text=f"{nonce}\n",
+    )
+    if builder is None:
+        return hidden, hidden
+    both_passed = builder["status"] == "PASS" and hidden["status"] == "PASS"
+    failed = hidden if builder["status"] == "PASS" else builder
+    combined = GateResult(
+        status="PASS" if both_passed else "FAIL",
+        command=f"builder tests: {builder_command}\nhidden tests: {command}",
+        exit_code=0 if both_passed else failed["exit_code"],
+        evidence=_clip_evidence(
+            f"builder tests ({builder['status']}): {builder['evidence']}\n"
+            f"hidden tests ({hidden['status']}): {hidden['evidence']}"
+        ),
+    )
+    return combined, hidden
+
+
+def parse_edge_cases(output: str, nonce: str) -> EdgeCases | None:
+    """Read the authenticated ``EDGE_CASES <passed>/<total> <nonce>`` result.
+
+    Only lines that carry this run's nonce count, and the last one wins, so
+    submission code (which never sees the nonce) cannot print a line that
+    replaces the hidden harness's own.
+
+    Args:
+        output: Full stdout of the hidden ``G4_tests`` phase.
+        nonce: This run's hidden-test nonce.
+
+    Returns:
+        ``{"passed": int, "total": int}``, or None when no authenticated line
+        matches or the last one is impossible (``passed > total`` or
+        ``total == 0``).
 
     Raises:
         None.
@@ -1037,13 +1193,87 @@ def parse_edge_cases(output: str) -> EdgeCases | None:
     """
     for line in reversed(output.splitlines()):
         match = EDGE_CASES_RE.match(line.strip())
-        if match is None:
+        if match is None or match.group(3) != nonce:
             continue
         passed, total = int(match.group(1)), int(match.group(2))
         if total == 0 or passed > total:
             return None
         return EdgeCases(passed=passed, total=total)
     return None
+
+
+def settle_edge_cases(
+    g4: GateResult,
+    hidden: GateResult | None,
+    hidden_stdout: str | None,
+    *,
+    nonce: str,
+    expected_total: int | None,
+    tampered: bool,
+) -> tuple[GateResult, EdgeCases | None]:
+    """Decide the trusted edge-case tally and apply its checks to ``G4``.
+
+    ``G4`` fails, and the tally is dropped, when the hidden output holds a
+    forged ``HIDDEN_OK``/``EDGE_CASES`` line (see ``forged_hidden_lines``).
+    The tally is also dropped when the hidden phase exited 0 without its
+    ``HIDDEN_OK`` token (it was cut short), or when ``G6`` found tampering.
+    For an edge-case task (``expected_total`` set), a tally whose total
+    differs, or no tally at all, fails ``G4``.
+
+    Args:
+        g4: Combined ``G4_tests`` result.
+        hidden: The hidden phase's own result, or None if it did not run.
+        hidden_stdout: The hidden phase's full stdout, if it finished.
+        nonce: This run's hidden-test nonce.
+        expected_total: ``G4_tests.expected_edge_cases`` from ``task.json``.
+        tampered: Whether the integrity scan or locked-file check flagged
+            the submission.
+
+    Returns:
+        The (possibly failed) ``G4`` result and the trusted tally or None.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(L) for the hidden output length L.
+
+    Space complexity:
+        O(L).
+    """
+    if hidden is None:
+        return g4, None
+    forged = forged_hidden_lines(hidden_stdout or "", nonce)
+    if forged:
+        shown = "; ".join(forged[:3])
+        failed = GateResult(
+            status="FAIL",
+            command=g4["command"],
+            exit_code=g4["exit_code"],
+            evidence=_clip_evidence(
+                f"forged hidden-test token lines ({len(forged)}): {shown}\n"
+                f"{g4['evidence']}"
+            ),
+        )
+        return failed, None
+    edge = parse_edge_cases(hidden_stdout, nonce) if hidden_stdout else None
+    cut_short = hidden["exit_code"] == 0 and hidden["status"] != "PASS"
+    if cut_short or tampered:
+        edge = None
+    checked = expected_total is not None and not cut_short and not tampered
+    if checked and (edge is None or edge["total"] != expected_total):
+        found = "none" if edge is None else f"{edge['passed']}/{edge['total']}"
+        g4 = GateResult(
+            status="FAIL",
+            command=g4["command"],
+            exit_code=g4["exit_code"],
+            evidence=_clip_evidence(
+                f"expected {expected_total} edge cases, hidden tests "
+                f"reported {found}\n{g4['evidence']}"
+            ),
+        )
+        edge = None
+    return g4, edge
 
 
 SCHEMA_GIT_SHA_RE = re.compile(r"^[0-9a-f]{7,40}(?:-dirty)?$")
@@ -1380,32 +1610,48 @@ def grade_submission(
     )
     tamper_issues.extend(scan_submission_integrity(submission_dir, graded_files))
 
-    with tempfile.TemporaryDirectory(prefix="polyglot-grade-") as tmp:
-        stage = Path(tmp) / "workspace"
+    def make_stage(parent: Path, name: str) -> Path:
+        stage = parent / name
         stage.mkdir()
         _overlay_directory(scaffold_dir, stage)
         _copy_submission_files(submission_dir, stage, graded_files)
         _restore_locked_files(scaffold_dir, stage, locked_files)
         _overlay_directory(hidden_dir, stage)
         _maybe_link_preinstalled_deps(str(manifest["id"]), stage, scaffold_dir)
+        return stage
+
+    with tempfile.TemporaryDirectory(prefix="polyglot-grade-") as tmp:
+        stage = make_stage(Path(tmp), "workspace")
 
         raw_gates = manifest.get("gates", {})
         gates_spec = raw_gates if isinstance(raw_gates, dict) else {}
         results: dict[str, GateResult] = {}
-        # Full G4 stdout, kept unclipped so the EDGE_CASES line is never lost.
+        # Full hidden-phase stdout, unclipped so the EDGE_CASES line is kept.
         g4_stdout: list[str] = []
 
-        for gate_name in ("G1_build", "G2_lint", "G3_types_sanitizers", "G4_tests"):
+        for gate_name in ("G1_build", "G2_lint", "G3_types_sanitizers"):
             raw_spec = gates_spec.get(gate_name, {})
             spec = raw_spec if isinstance(raw_spec, dict) else {}
-            results[gate_name] = _evaluate_command_gate(
-                gate_name,
-                spec,
-                stage,
-                env,
-                nonce,
-                stdout_sink=g4_stdout if gate_name == "G4_tests" else None,
-            )
+            results[gate_name] = _evaluate_command_gate(spec, stage, env)
+        raw_g4 = gates_spec.get("G4_tests", {})
+        g4_spec = raw_g4 if isinstance(raw_g4, dict) else {}
+        g4_result, hidden_result = _evaluate_tests_gate(
+            g4_spec,
+            stage,
+            lambda: make_stage(Path(tempfile.mkdtemp(dir=tmp)), "workspace"),
+            env,
+            nonce,
+            g4_stdout,
+        )
+        raw_expected = g4_spec.get("expected_edge_cases")
+        results["G4_tests"], edge_cases = settle_edge_cases(
+            g4_result,
+            hidden_result,
+            g4_stdout[0] if g4_stdout else None,
+            nonce=nonce,
+            expected_total=raw_expected if isinstance(raw_expected, int) else None,
+            tampered=bool(tamper_issues),
+        )
 
         raw_banned = manifest.get("banned_patterns", [])
         banned = (
@@ -1465,7 +1711,7 @@ def grade_submission(
         passed_gates=passed,
         applicable_gates=applicable,
         gates=results,
-        edge_cases=parse_edge_cases(g4_stdout[0]) if g4_stdout else None,
+        edge_cases=edge_cases,
     )
 
 

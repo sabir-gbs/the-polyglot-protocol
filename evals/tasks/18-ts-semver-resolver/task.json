@@ -75,7 +75,9 @@
       "required_tools": [
         "node>=24"
       ],
-      "command": "node --experimental-strip-types --test test/semver.test.ts; public_status=$?; node --experimental-strip-types hidden-tests/semver.hidden.ts; hidden_status=$?; test \"$public_status\" -eq 0 && test \"$hidden_status\" -eq 0",
+      "builder_command": "node --experimental-strip-types --test test/semver.test.ts",
+      "command": "exec node --experimental-strip-types hidden-tests/semver.hidden.ts",
+      "expected_edge_cases": 43,
       "timeout_seconds": 120
     }
   },

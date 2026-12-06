@@ -54,6 +54,5 @@ describe("UserDirectory hidden acceptance", () => {
     const css = readFileSync(resolve(process.cwd(), "src/UserDirectory.css"), "utf-8");
     expect(css).toMatch(/:focus-visible/);
     expect(css).not.toMatch(/outline:\s*none/i);
-    console.log(`HIDDEN_OK ${process.env.POLYGLOT_HIDDEN_NONCE ?? ""}`);
   });
 });

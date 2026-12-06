@@ -51,7 +51,8 @@
       "required_tools": [
         "cargo"
       ],
-      "command": "cargo test --all-targets -- --nocapture && doc_out=$(cargo test --doc) && echo \"$doc_out\" | grep -Eq 'running [1-9][0-9]* test'"
+      "builder_command": "cargo test --lib -- --nocapture && doc_out=$(cargo test --doc) && echo \"$doc_out\" | grep -Eq 'running [1-9][0-9]* test'",
+      "command": "cargo test --no-run --test hidden_acceptance </dev/null && exec cargo test --test hidden_acceptance -- --nocapture"
     }
   }
 }

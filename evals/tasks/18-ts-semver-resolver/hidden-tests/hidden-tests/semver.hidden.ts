@@ -2,13 +2,89 @@
 //
 // This is a small self-contained runner (not node:test) so that it can:
 // - run every case even after one fails,
-// - print the completion token only when every case passed,
-// - print `EDGE_CASES <passed>/<total>` as the very last stdout line.
-// Output goes through fs.writeSync on fd 1 so the submission cannot reorder
-// or swallow it by patching console or process.stdout.
+// - print `HIDDEN_OK <nonce>` only when every case passed,
+// - print `EDGE_CASES <passed>/<total> <nonce>` as the very last stdout line.
+//
+// The submission runs in this process, so the runner protects its secret and
+// its own machinery before the submission is imported:
+// - it reads the per-run nonce from standard input first (the grader sends it
+//   nowhere else) and keeps it only as XOR-masked bytes, never as a string;
+// - it freezes `assert` and keeps its own references to the functions it uses
+//   to write output and exit, so patching `fs`, `Buffer`, `process` or
+//   `assert` later changes nothing here;
+// - it writes through fs.writeSync on fd 1, so patching console or
+//   process.stdout cannot reorder or swallow its lines;
+// - it removes every `exit` listener and exits right after its last line, so
+//   an exit hook in the submission cannot print after it or change its code;
+// - it writes a nonce line only while fd 1 still names the file it named
+//   before the import, so a submission that swaps fd 1 for a file or pipe of
+//   its own cannot capture an authentic line and replay it edited.
+// A line the submission prints cannot carry the nonce, and the grader fails
+// any HIDDEN_OK or EDGE_CASES line without it.
 import assert from "node:assert/strict";
-import { writeSync } from "node:fs";
+import { randomFillSync } from "node:crypto";
+import { readlinkSync, readSync, writeSync } from "node:fs";
 import { Worker } from "node:worker_threads";
+
+Object.freeze(assert);
+const writeOut = writeSync;
+const allocBytes = Buffer.alloc.bind(Buffer);
+const bytesOf = (text: string): Buffer => Buffer.from(text, "utf8");
+const removeAllListeners = process.removeAllListeners.bind(process);
+const exitNow = process.exit.bind(process);
+const readLink = readlinkSync;
+
+/** What fd 1 names right now (for example `pipe:[1234]`), or "" if unknown. */
+function stdoutTarget(): string {
+  try {
+    return readLink("/proc/self/fd/1");
+  } catch {
+    return "";
+  }
+}
+
+/** Read the first stdin line as XOR-masked bytes, before any submission code runs. */
+function readMaskedNonce(): { readonly masked: Uint8Array; readonly key: Uint8Array } {
+  const raw = Buffer.alloc(128);
+  let length = 0;
+  while (length < raw.length) {
+    let n = 0;
+    try {
+      n = readSync(0, raw, length, raw.length - length, null);
+    } catch {
+      n = 0;
+    }
+    if (n === 0) break;
+    length += n;
+    if (raw.subarray(0, length).includes(0x0a)) break;
+  }
+  let end = raw.subarray(0, length).indexOf(0x0a);
+  if (end < 0) end = length;
+  while (end > 0 && (raw[end - 1] === 0x0d || raw[end - 1] === 0x20)) end--;
+  const key = new Uint8Array(end);
+  randomFillSync(key);
+  const masked = new Uint8Array(end);
+  for (let i = 0; i < end; i++) masked[i] = (raw[i] ?? 0) ^ (key[i] ?? 0);
+  for (let i = 0; i < raw.length; i++) raw[i] = 0;
+  return { masked, key };
+}
+
+const NONCE = readMaskedNonce();
+const STDOUT_TARGET = stdoutTarget();
+
+/** Write `<prefix> <nonce>\n` without ever building the nonce as a string. */
+function outWithNonce(prefix: string): void {
+  if (STDOUT_TARGET === "" || stdoutTarget() !== STDOUT_TARGET) return;
+  const head = bytesOf(`${prefix} `);
+  const line = allocBytes(head.length + NONCE.masked.length + 1);
+  for (let i = 0; i < head.length; i++) line[i] = head[i] ?? 0;
+  for (let i = 0; i < NONCE.masked.length; i++) {
+    line[head.length + i] = (NONCE.masked[i] ?? 0) ^ (NONCE.key[i] ?? 0);
+  }
+  line[line.length - 1] = 0x0a;
+  writeOut(1, line);
+  for (let i = 0; i < line.length; i++) line[i] = 0;
+}
 
 type Api = typeof import("../src/semver.ts");
 
@@ -19,7 +95,7 @@ interface Case {
 }
 
 function out(line: string): void {
-  writeSync(1, `${line}\n`);
+  writeOut(1, `${line}\n`);
 }
 
 function describeError(err: unknown): string {
@@ -810,6 +886,11 @@ const cases: Case[] = [
 ];
 
 async function main(): Promise<void> {
+  if (NONCE.masked.length === 0 || STDOUT_TARGET === "") {
+    out("no hidden-test nonce on standard input");
+    removeAllListeners("exit");
+    exitNow(1);
+  }
   let api: Api | null = null;
   try {
     api = await import("../src/semver.ts");
@@ -841,10 +922,11 @@ async function main(): Promise<void> {
   out(`# hidden tests: ${passed}/${cases.length} passed`);
   const allPassed = passed === cases.length;
   if (allPassed) {
-    out(`HIDDEN_OK ${process.env.POLYGLOT_HIDDEN_NONCE ?? ""}`);
+    outWithNonce("HIDDEN_OK");
   }
-  out(`EDGE_CASES ${edgePassed}/${edgeTotal}`);
-  process.exitCode = allPassed ? 0 : 1;
+  outWithNonce(`EDGE_CASES ${edgePassed}/${edgeTotal}`);
+  removeAllListeners("exit");
+  exitNow(allPassed ? 0 : 1);
 }
 
 await main();

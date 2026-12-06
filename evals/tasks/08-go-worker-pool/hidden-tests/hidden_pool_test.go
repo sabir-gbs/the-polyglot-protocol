@@ -3,12 +3,25 @@ package pool
 import (
 	"context"
 	"errors"
-	"fmt"
-	"os"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"example.com/pool/polyglotguard"
 )
+
+// TestMain prints `HIDDEN_OK <nonce>` only when every test passed. The nonce
+// arrives on standard input and is read by polyglotguard before any code of
+// this package runs; the grader deletes the builder's own _test.go files
+// before it builds the hidden-test binary. Without a nonce (other gates) the
+// tests still run and nothing is printed.
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if code == 0 && polyglotguard.Ready() {
+		polyglotguard.Emit("HIDDEN_OK")
+	}
+	polyglotguard.Finish(code)
+}
 
 func TestHiddenPoolContracts(t *testing.T) {
 	cancelled, cancelNow := context.WithCancel(context.Background())
@@ -52,6 +65,4 @@ func TestHiddenPoolContracts(t *testing.T) {
 	if !errors.Is(err, context.Canceled) || active.Load() != 0 {
 		t.Fatalf("expected clean cancellation with 0 active workers, got err=%v active=%d", err, active.Load())
 	}
-
-	fmt.Printf("HIDDEN_OK %s\n", os.Getenv("POLYGLOT_HIDDEN_NONCE"))
 }

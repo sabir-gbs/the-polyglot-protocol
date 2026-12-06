@@ -65,9 +65,12 @@
     "G4_tests": {
       "applicable": true,
       "required_tools": [
-        "g++>=14"
+        "g++>=14",
+        "python3"
       ],
-      "command": "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude src/order_book.cpp tests/test_order_book.cpp -o test_ob_san && g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude src/order_book.cpp hidden_tests/test_hidden_order_book.cpp -o test_ob_hidden && { ./test_ob_san 2>&1; pub=$?; ./test_ob_hidden 2>&1; hid=$?; [ \"$pub\" -eq 0 ] && [ \"$hid\" -eq 0 ]; }",
+      "builder_command": "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude src/order_book.cpp tests/test_order_book.cpp -o test_ob_san && ./test_ob_san",
+      "command": "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Iinclude -c src/order_book.cpp -o hidden_symbols.o </dev/null && python3 hidden_tests/check_native.py symbols --api ob:: hidden_symbols.o </dev/null && g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude hidden_tests/test_hidden_order_book.cpp src/order_book.cpp -o test_ob_hidden </dev/null && exec ./test_ob_hidden",
+      "expected_edge_cases": 47,
       "timeout_seconds": 300
     }
   },

@@ -88,7 +88,8 @@
         "npm",
         "path:node_modules"
       ],
-      "command": "npx --no-install vitest run"
+      "builder_command": "npx --no-install vitest run src/UserDirectory.test.tsx",
+      "command": "exec node hidden-tests/run-hidden.mjs --vitest src/UserDirectory.hidden.test.tsx --expect 2"
     }
   }
 }

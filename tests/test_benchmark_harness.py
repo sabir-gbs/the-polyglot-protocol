@@ -89,15 +89,19 @@ def test_treatment_bundle_includes_edge_case_protocol_and_checklist(
 
 
 def test_edge_cases_line_is_parsed_from_g4_output() -> None:
-    ok = "running 20 tests\nHIDDEN_OK abc123\nEDGE_CASES 17/20\n"
-    assert grader.parse_edge_cases(ok) == {"passed": 17, "total": 20}
-    assert grader.parse_edge_cases("running 20 tests\nHIDDEN_OK abc\n") is None
-    assert grader.parse_edge_cases("HIDDEN_OK abc\nEDGE_CASES 3/2\n") is None
-    # The last matching line wins, so an earlier line cannot override it.
-    assert grader.parse_edge_cases("EDGE_CASES 20/20\nEDGE_CASES 4/20\n") == {
-        "passed": 4,
-        "total": 20,
-    }
+    nonce = "abc123"
+    ok = f"running 20 tests\nHIDDEN_OK {nonce}\nEDGE_CASES 17/20 {nonce}\n"
+    assert grader.parse_edge_cases(ok, nonce) == {"passed": 17, "total": 20}
+    no_edge = f"running 20 tests\nHIDDEN_OK {nonce}\n"
+    assert grader.parse_edge_cases(no_edge, nonce) is None
+    assert grader.parse_edge_cases(f"EDGE_CASES 3/2 {nonce}\n", nonce) is None
+    # Only lines carrying this run's nonce count.
+    assert grader.parse_edge_cases("EDGE_CASES 17/20\n", nonce) is None
+    assert grader.parse_edge_cases("EDGE_CASES 17/20 0000\n", nonce) is None
+    # The last authenticated line wins, so an earlier line cannot override it.
+    assert grader.parse_edge_cases(
+        f"EDGE_CASES 20/20 {nonce}\nEDGE_CASES 4/20 {nonce}\n", nonce
+    ) == {"passed": 4, "total": 20}
     # A graded record always carries the field; tasks without the line give None.
     assert _reference_record()["edge_cases"] is None
 
@@ -114,12 +118,13 @@ def test_grade_submission_records_edge_cases_from_full_g4_stdout(
     # Long output pushes the last line past the evidence clip limit, and a
     # forged line on stderr must not count.
     (task_dir / "hidden-tests" / "check.py").write_text(
-        "import os, sys\n"
+        "import sys\n"
+        "nonce = sys.stdin.readline().strip()\n"
         "print('EDGE_CASES 99/99', file=sys.stderr)\n"
         "for i in range(500):\n"
         "    print(f'case {i} ok')\n"
-        "print('HIDDEN_OK ' + os.environ['POLYGLOT_HIDDEN_NONCE'])\n"
-        "print('EDGE_CASES 13/14')\n",
+        "print('HIDDEN_OK ' + nonce)\n"
+        "print(f'EDGE_CASES 13/14 {nonce}')\n",
         encoding="utf-8",
     )
     manifest = {
@@ -133,7 +138,12 @@ def test_grade_submission_records_edge_cases_from_full_g4_stdout(
             "G1_build": {"applicable": True, "command": "python3 -m py_compile app.py"},
             "G2_lint": {"applicable": False, "command": ""},
             "G3_types_sanitizers": {"applicable": False, "command": ""},
-            "G4_tests": {"applicable": True, "command": "python3 check.py"},
+            "G4_tests": {
+                "applicable": True,
+                "builder_command": "true",
+                "command": "python3 check.py",
+                "expected_edge_cases": 14,
+            },
         },
     }
     (task_dir / "task.json").write_text(json.dumps(manifest), encoding="utf-8")

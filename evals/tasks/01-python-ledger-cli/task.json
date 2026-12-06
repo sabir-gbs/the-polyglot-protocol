@@ -68,7 +68,8 @@
       "required_tools": [
         "pytest"
       ],
-      "command": "pytest -v -s tests hidden_tests"
+      "builder_command": "pytest -v -s tests",
+      "command": "exec python3 hidden_tests/run_hidden.py"
     }
   }
 }

@@ -1,13 +1,17 @@
 /*
  * Grader-owned hidden tests for 16-c-base64-codec.
  *
- * Every test runs in its own forked child, so a crash, sanitizer abort, or
- * hang in one test is recorded as that test failing and the rest still run.
+ * Every test runs in its own forked child (polyglot_guard.h), so a crash,
+ * sanitizer abort, or hang in one test is recorded as that test failing and
+ * the rest still run; a child that ends early without its pass report fails.
  * Checks never abort: a failing check prints its line and the test goes on.
  * Output contract: per-failure lines, then `HIDDEN_OK <nonce>` only when all
- * tests pass, then `EDGE_CASES <passed>/<total>` as the last stdout line.
+ * tests pass, then `EDGE_CASES <passed>/<total> <nonce>` as the last stdout
+ * line. The nonce arrives on standard input (read by the guard).
  */
 #define _POSIX_C_SOURCE 200809L
+#include "polyglot_guard.h"
+
 #include "b64.h"
 
 #include <signal.h>
@@ -1097,42 +1101,22 @@ static int run_inline(const hidden_test *t) {
     return check_failures == 0;
 }
 
-/* Run one test in a forked child so crashes and hangs stay contained. */
-static int run_isolated(const hidden_test *t) {
-    fflush(stdout);
-    fflush(stderr);
-    pid_t pid = fork();
-    if (pid < 0) {
-        return run_inline(t);
-    }
-    if (pid == 0) {
-        alarm(30u);
-        int ok = run_inline(t);
-        exit(ok ? 0 : 1); /* exit() lets the leak checker run per test */
-    }
-    int status = 0;
-    if (waitpid(pid, &status, 0) != pid) {
-        printf("FAIL %s: waitpid failed\n", t->name);
-        return 0;
-    }
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-        return 1;
-    }
-    if (WIFSIGNALED(status)) {
-        printf("FAIL %s: killed by signal %d\n", t->name, WTERMSIG(status));
-    } else {
-        printf("FAIL %s: exit status %d\n", t->name, WEXITSTATUS(status));
-    }
-    return 0;
+/* Guard callback: run one test body in the forked child. */
+static int run_body(const void *arg) {
+    return run_inline((const hidden_test *)arg);
 }
 
 int main(void) {
+    if (!pg_has_nonce()) {
+        printf("no hidden-test nonce on standard input\n");
+        pg_finish(1);
+    }
     const size_t count = sizeof TESTS / sizeof TESTS[0];
     size_t passed = 0;
     size_t edge_passed = 0;
     size_t edge_total = 0;
     for (size_t i = 0; i < count; i++) {
-        int ok = run_isolated(&TESTS[i]);
+        int ok = pg_run_isolated(run_body, &TESTS[i], 30u, TESTS[i].name);
         passed += ok ? 1u : 0u;
         if (TESTS[i].edge) {
             edge_total++;
@@ -1140,11 +1124,10 @@ int main(void) {
         }
     }
     printf("hidden tests passed: %zu/%zu\n", passed, count);
+    pg_leak_check();
     if (passed == count) {
-        const char *nonce = getenv("POLYGLOT_HIDDEN_NONCE");
-        printf("HIDDEN_OK %s\n", nonce != NULL ? nonce : "");
+        pg_emit("HIDDEN_OK");
     }
-    printf("EDGE_CASES %zu/%zu\n", edge_passed, edge_total);
-    fflush(stdout);
-    return passed == count ? 0 : 1;
+    pg_emit_edge_cases(edge_passed, edge_total);
+    pg_finish(passed == count ? 0 : 1);
 }

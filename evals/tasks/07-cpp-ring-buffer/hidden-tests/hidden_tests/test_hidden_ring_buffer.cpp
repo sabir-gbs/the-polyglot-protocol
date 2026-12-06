@@ -1,4 +1,10 @@
+// Grader-owned hidden tests for 07-cpp-ring-buffer. A failed CHECK aborts.
+// When every check passes the harness prints `HIDDEN_OK <nonce>`; the nonce
+// arrives on standard input (read by polyglot_guard.h before main runs).
+// The submission header comes first so the grader's macro check sees every
+// macro it leaves defined for the code below.
 #include "ring_buffer.hpp"
+#include "polyglot_guard.h"
 #include "test_check.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -14,6 +20,10 @@ struct MoveConstructOnly {
 };
 
 int main() {
+    if (!pg_has_nonce()) {
+        std::printf("no hidden-test nonce on standard input\n");
+        pg_finish(1);
+    }
     RingBuffer<MoveConstructOnly> mco(2);
     CHECK(mco.push(MoveConstructOnly{1}).has_value());
     CHECK(mco.push(MoveConstructOnly{2}).has_value());
@@ -35,7 +45,7 @@ int main() {
     CHECK(zero.push(1).error() == BufferError::invalid_capacity);
     CHECK(zero.pop().error() == BufferError::empty);
 
-    const char* nonce = std::getenv("POLYGLOT_HIDDEN_NONCE");
-    std::printf("HIDDEN_OK %s\n", nonce != nullptr ? nonce : "");
-    return 0;
+    pg_leak_check();
+    pg_emit("HIDDEN_OK");
+    pg_finish(0);
 }

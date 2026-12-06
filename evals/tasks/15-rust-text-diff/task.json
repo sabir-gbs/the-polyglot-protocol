@@ -64,8 +64,10 @@
       "required_tools": [
         "cargo"
       ],
-      "timeout_seconds": 300,
-      "command": "out=$(cargo test --quiet --test hidden_diff -- --nocapture --test-threads=1 2>&1); rc=$?; printf '%s\\n' \"$out\" | grep -v '^EDGE_CASES '; printf '%s\\n' \"$out\" | grep '^EDGE_CASES ' | tail -n 1; exit $rc"
+      "builder_command": "if [ -f src/lib.rs ]; then lib=--lib; else lib=; fi; cargo test $lib --bins --test public_cli",
+      "command": "cargo test --no-run --test hidden_diff </dev/null && exec cargo test --quiet --test hidden_diff -- --nocapture --test-threads=1",
+      "expected_edge_cases": 27,
+      "timeout_seconds": 300
     }
   },
   "measure": {
