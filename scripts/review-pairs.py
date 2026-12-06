@@ -901,7 +901,8 @@ def parse_call_usage(
             + cached * cached_rate
             + tokens["output"] * rates[1]
         ) / 1e6
-        return None, CallUsage(cost_usd, tokens, estimated=True)
+        known = cost_usd if math.isfinite(cost_usd) else None
+        return None, CallUsage(known, tokens, estimated=True)
     return None, CallUsage(None, tokens, estimated=True)
 
 
@@ -1054,7 +1055,8 @@ class Budget:
     def authorize(self) -> None:
         """Raise ``BudgetReachedError`` if the next call must not be made."""
         with self._lock:
-            if self._spent >= self._limit - BUDGET_EPSILON:
+            # Written to fail closed: a NaN spend or limit stops the run.
+            if not self._spent < self._limit - BUDGET_EPSILON:
                 msg = (
                     f"budget reached: spent ${self._spent:.4f} of "
                     f"${self._limit:.2f}; no further model call is made"
@@ -1065,12 +1067,14 @@ class Budget:
         """Append one call to the ledger.
 
         A call whose cost cannot be determined (timeout, unparsed output,
-        missing usage) is charged the unknown-call ceiling, marked estimated,
-        so the cap is never reached on an undercount.
+        missing usage, or a NaN, infinite or negative cost) is charged the
+        unknown-call ceiling, marked estimated, so the cap is never reached on
+        an undercount.
         """
         stage = JUDGE_ROLE if role == JUDGE_ROLE else "review"
         cost = usage.cost_usd
-        if cost is None:
+        known = cost is not None and math.isfinite(cost) and cost >= 0
+        if cost is None or not known:
             cost = self._unknown_call_usd
             print(
                 f"WARNING: cost unknown for a {role} call; charged the "
@@ -1082,7 +1086,7 @@ class Budget:
             "role": role,
             "model_id": model_id,
             "cost_usd": cost,
-            "estimated": usage.estimated or usage.cost_usd is None,
+            "estimated": usage.estimated or not known,
         }
         with self._lock:
             self._ledger.parent.mkdir(parents=True, exist_ok=True)
@@ -1704,11 +1708,14 @@ def _rates(args: argparse.Namespace) -> tuple[float, ...] | None:
             msg = "--codex-usd-per-mtok-cached needs the input and output prices"
             raise ValueError(msg)
         return None
+    # A NaN price makes every cost NaN, and a NaN spend never reaches the cap.
+    given = (("in", rate_in), ("out", rate_out), ("cached", rate_cached))
+    for name, rate in given:
+        if rate is not None and (not math.isfinite(rate) or rate < 0):
+            msg = f"--codex-usd-per-mtok-{name} must be a finite number >= 0"
+            raise ValueError(msg)
     if rate_cached is None:
         return float(rate_in), float(rate_out)
-    if not math.isfinite(rate_cached) or rate_cached < 0:
-        msg = "--codex-usd-per-mtok-cached must be a finite number >= 0"
-        raise ValueError(msg)
     return float(rate_in), float(rate_out), float(rate_cached)
 
 

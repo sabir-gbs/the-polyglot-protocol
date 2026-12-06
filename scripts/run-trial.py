@@ -15,6 +15,7 @@ import contextlib
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import shlex
@@ -564,6 +565,7 @@ def _usage_line(raw: str) -> tuple[float | None, list[int]] | None:
 
     ``counts`` follows ``USAGE_COUNT_KEYS``. Returns None when the line is not
     a usage object with non-negative counts and a non-negative or null cost.
+    A NaN or infinite cost gives ``cost_usd`` None (unknown).
     """
     try:
         line: object = json.loads(raw)
@@ -582,7 +584,8 @@ def _usage_line(raw: str) -> tuple[float | None, list[int]] | None:
         return None, counts
     if isinstance(cost, bool) or not isinstance(cost, (int, float)) or cost < 0:
         return None
-    return float(cost), counts
+    # A NaN or infinite cost is not a real amount: count the call as unknown.
+    return (float(cost) if math.isfinite(cost) else None), counts
 
 
 def summarize_usage(usage_file: Path) -> dict[str, object] | None:

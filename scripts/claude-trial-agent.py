@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -110,6 +111,7 @@ def parse_cli_output(stdout: str, elapsed_ms: int) -> tuple[str, dict[str, objec
         float(raw_cost)
         if isinstance(raw_cost, (int, float))
         and not isinstance(raw_cost, bool)
+        and math.isfinite(raw_cost)
         and raw_cost >= 0
         else None
     )

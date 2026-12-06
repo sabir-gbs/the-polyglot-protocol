@@ -9,8 +9,9 @@ For each run directory it adds:
 - builder ``usage.cost_usd`` from ``records.crashed.jsonl`` (crashed trials);
 - every ``spend.jsonl`` row except ``stage == "build"``.
 
-A trial whose ``usage`` or ``usage.cost_usd`` is missing or null is charged a
-per-trial ceiling, so an unknown cost never undercounts. Builds are counted
+A trial whose ``usage`` or ``usage.cost_usd`` is missing, null, NaN,
+infinite or negative is charged a per-trial ceiling, so an unknown cost never
+undercounts; such a ``spend.jsonl`` row is an error. Builds are counted
 from the records only; a ``build`` row in ``spend.jsonl`` is ignored (and
 counted as ignored) so a build is never charged twice.
 
@@ -68,8 +69,14 @@ def _read_jsonl(path: Path) -> list[dict[str, object]]:
 
 
 def _number(value: object) -> float | None:
-    """Return ``value`` as a float when it is a real number, else ``None``."""
+    """Return ``value`` as a float when it is a finite number >= 0, else ``None``.
+
+    NaN, infinite, and negative costs are not real spend: a NaN total would
+    compare false against the cap and never stop a run.
+    """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value < 0:
         return None
     return float(value)
 
@@ -116,7 +123,7 @@ def run_spend(run_dir: Path, unknown_trial_usd: float) -> RunSpend:
 
     Raises:
         ValueError: If a file holds a malformed line, or a ledger row's
-            ``cost_usd`` is not a number.
+            ``cost_usd`` is not a finite number >= 0.
 
     Time complexity:
         O(N + C + L) over records, crashed trials, and ledger rows.
@@ -133,7 +140,7 @@ def run_spend(run_dir: Path, unknown_trial_usd: float) -> RunSpend:
     for row in _read_jsonl(ledger):
         cost = _number(row.get("cost_usd"))
         if cost is None:
-            msg = f"{ledger}: cost_usd must be a number: {row}"
+            msg = f"{ledger}: cost_usd must be a finite number >= 0: {row}"
             raise ValueError(msg)
         stage = row.get("stage")
         stage_name = stage if isinstance(stage, str) else "unknown"

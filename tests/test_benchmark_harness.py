@@ -23,6 +23,7 @@ runner = load_script("run-eval.py")
 grader = load_script("grade-eval.py")
 trial_driver = load_script("run-trial.py")
 ab_suite = load_script("run-ab-suite.py")
+trial_agent = load_script("claude-trial-agent.py")
 
 SQL_TASK = "10a-sql-sqlite-ledger"
 SQL_TASK_DIR = REPO_ROOT / "evals" / "tasks" / SQL_TASK
@@ -671,3 +672,39 @@ def test_suite_rejects_budget_numbers_that_are_not_finite_and_non_negative(
     assert ab_suite.main(argv) == 2
     assert "finite number >= 0" in capsys.readouterr().err
     assert not out.exists()
+
+
+# --- non-finite costs ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("cost", ["NaN", "Infinity", "-1.5"])
+def test_trial_agent_treats_a_non_finite_or_negative_cost_as_unknown(
+    cost: str,
+) -> None:
+    stdout = f'{{"result": "done", "total_cost_usd": {cost}, "usage": {{}}}}'
+    text, usage = trial_agent.parse_cli_output(stdout, 5)
+    assert text == "done"
+    assert usage["cost_usd"] is None
+
+
+@pytest.mark.parametrize("cost", [float("nan"), float("inf")])
+def test_usage_line_with_a_non_finite_cost_makes_the_trial_cost_unknown(
+    tmp_path: Path, cost: float
+) -> None:
+    usage_file = tmp_path / "usage.jsonl"
+    lines = [{**USAGE_LINE, "cost_usd": cost}, USAGE_LINE]
+    usage_file.write_text("".join(json.dumps(x) + "\n" for x in lines))
+    usage = trial_driver.summarize_usage(usage_file)
+    assert usage is not None
+    assert usage["calls"] == 2
+    assert usage["cost_usd"] is None
+
+
+def test_suite_budget_check_fails_closed_on_a_nan_total(tmp_path: Path) -> None:
+    class NanSpend:
+        @staticmethod
+        def campaign_total(run_dirs: list[Path], unknown_trial_usd: float) -> float:
+            return float("nan")
+
+    with pytest.raises(ab_suite.BudgetReachedError):
+        ab_suite._check_budget(NanSpend, [tmp_path], 50.0, 1.0, "t:seed-0")

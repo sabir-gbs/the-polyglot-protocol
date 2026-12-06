@@ -151,7 +151,8 @@ def _check_budget(
             ``budget_usd``.
     """
     total = float(spend_mod.campaign_total(run_dirs, unknown_trial_usd))
-    if total + unknown_trial_usd > budget_usd + 1e-9:
+    # Written to fail closed: a NaN total stops the suite.
+    if not total + unknown_trial_usd <= budget_usd + 1e-9:
         msg = (
             f"budget reached: campaign spend ${total:.2f} plus the next-trial "
             f"ceiling ${unknown_trial_usd:.2f} would pass the ${budget_usd:.2f} "

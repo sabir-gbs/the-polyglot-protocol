@@ -110,3 +110,27 @@ def test_listed_run_dirs_must_exist(tmp_path: Path) -> None:
     a_file.write_text("", encoding="utf-8")
     with pytest.raises(ValueError, match="not a directory"):
         spend.require_run_dirs([a_file])
+
+
+@pytest.mark.parametrize("cost", [float("nan"), float("inf"), -0.5])
+def test_trial_cost_that_is_not_finite_or_is_negative_is_charged_the_ceiling(
+    tmp_path: Path, cost: float
+) -> None:
+    run = tmp_path / "run"
+    _write_jsonl(
+        run / "records.jsonl",
+        [{"pair_id": "a", "usage": _usage(cost)}, {"pair_id": "b", "usage": _usage(1)}],
+    )
+    result = spend.run_spend(run, 2.0)
+    assert result["builds_unknown"] == 1
+    assert result["total_usd"] == pytest.approx(3.0)
+
+
+@pytest.mark.parametrize("cost", [float("nan"), float("inf"), -0.5])
+def test_ledger_cost_that_is_not_finite_or_is_negative_is_an_error(
+    tmp_path: Path, cost: float
+) -> None:
+    run = tmp_path / "run"
+    _write_jsonl(run / "spend.jsonl", [_ledger("review", cost)])
+    with pytest.raises(ValueError, match="cost_usd"):
+        spend.run_spend(run, 1.0)

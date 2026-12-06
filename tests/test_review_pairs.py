@@ -1034,3 +1034,57 @@ def test_cached_rate_needs_input_and_output_rates() -> None:
     )
     with pytest.raises(ValueError, match="cached"):
         mod._rates(args)
+
+
+@pytest.mark.parametrize("flag", ["in", "out", "cached"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -1.0])
+def test_codex_rates_must_be_finite_and_non_negative(flag: str, value: float) -> None:
+    # A NaN price makes every cost NaN, and a NaN spend never reaches the cap.
+    mod = _mod()
+    rates = {"in": 2.0, "out": 10.0, "cached": 0.1}
+    rates[flag] = value
+    args = argparse.Namespace(
+        codex_usd_per_mtok_in=rates["in"],
+        codex_usd_per_mtok_out=rates["out"],
+        codex_usd_per_mtok_cached=rates["cached"],
+    )
+    with pytest.raises(ValueError, match="finite"):
+        mod._rates(args)
+
+
+def test_nan_codex_rate_flag_is_bad_input(harness: Harness) -> None:
+    flags = ("--codex-usd-per-mtok-in", "nan", "--codex-usd-per-mtok-out", "10")
+    assert harness.run(*flags, rates=False) == 2
+    assert harness.calls() == []
+    assert harness.reviews() == []
+
+
+def test_budget_charges_the_ceiling_for_a_non_finite_cost(tmp_path: Path) -> None:
+    mod = _mod()
+    ledger = tmp_path / "spend.jsonl"
+    budget = mod.Budget(ledger, 10.0, 3.0)
+    budget.charge("auditor_a", "m", mod.CallUsage(float("nan"), None, True))
+    budget.charge("auditor_a", "m", mod.CallUsage(float("inf"), None, True))
+    budget.charge("auditor_a", "m", mod.CallUsage(-1.0, None, True))
+    rows = [json.loads(line) for line in ledger.read_text().splitlines()]
+    assert [row["cost_usd"] for row in rows] == [3.0, 3.0, 3.0]
+    assert all(row["estimated"] is True for row in rows)
+    assert budget.spent == pytest.approx(9.0)
+
+
+def test_budget_fails_closed_when_the_spend_is_not_a_number(tmp_path: Path) -> None:
+    mod = _mod()
+    budget = mod.Budget(tmp_path / "spend.jsonl", 10.0, spent_usd=float("nan"))
+    with pytest.raises(mod.BudgetReachedError):
+        budget.authorize()
+
+
+def test_codex_cost_that_overflows_is_unknown() -> None:
+    mod = _mod()
+    event = {
+        "type": "turn.completed",
+        "usage": {"input_tokens": 1_000_000, "output_tokens": 1_000_000},
+    }
+    _, usage = mod.parse_call_usage(json.dumps(event) + "\n", (1e308, 1e308))
+    assert usage.cost_usd is None
+    assert usage.estimated is True
