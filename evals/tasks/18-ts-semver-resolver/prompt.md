@@ -294,7 +294,7 @@ length and avoid regular expressions with catastrophic backtracking.
 
 Versions can also be very long, since numeric identifiers have no size limit.
 On Node 26, `maxSatisfying` and `minSatisfying` must each return within
-3 seconds for a list of 40 versions and a range of 40 comparators (each `<`,
+4 seconds for a list of 40 versions and a range of 40 comparators (each `<`,
 `<=`, `>`, or `>=` with a full version), where every version, in the list and
 in the range, is at most 100,000 characters long and has at most 3 prerelease
 identifiers.

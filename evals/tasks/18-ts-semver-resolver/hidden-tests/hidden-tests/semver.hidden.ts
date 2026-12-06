@@ -105,8 +105,8 @@ function checkInvalidRanges(api: Api, ranges: readonly string[]): void {
 // The calls run in a worker so a slow submission is stopped instead of
 // stalling the whole hidden run.
 
-const LONG_BUDGET_MS = 3000;
-const LONG_HARD_STOP_MS = 8000;
+const LONG_BUDGET_MS = 4000;
+const LONG_HARD_STOP_MS = 10000;
 
 /** Deterministic digit string of `length` digits with a non-zero first digit. */
 function longDigits(length: number): string {
