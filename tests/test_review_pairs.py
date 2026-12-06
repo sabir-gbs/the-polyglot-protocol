@@ -980,3 +980,27 @@ def test_budget_that_is_not_finite_and_non_negative_is_bad_input(
     # A NaN cap compares false against any spend, so it would never stop.
     assert harness.run("--budget-usd", value) == 2
     assert harness.calls() == []
+
+
+def test_run_harness_resolves_relative_paths_outside_workdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _mod()
+    monkeypatch.chdir(tmp_path)
+    pair_dir = Path("run") / "reviews" / "p"
+    pair_dir.mkdir(parents=True)
+    prompt = pair_dir / "auditor_b-prompt.md"
+    prompt.write_text("hello\n", encoding="utf-8")
+    workdir = tmp_path / "private-copy"
+    workdir.mkdir()
+    spec = mod.RoleSpec("auditor_b", "h", "m", "cat < {prompt_file}")
+    call = mod.run_harness(
+        spec,
+        workdir=workdir,
+        prompt_file=prompt,
+        output_file=pair_dir / "auditor_b-attempt-1.txt",
+        timeout_seconds=30,
+        rates=None,
+    )
+    assert call.error is None, (pair_dir / "auditor_b-attempt-1.stderr").read_text()
+    assert call.text == "hello\n"

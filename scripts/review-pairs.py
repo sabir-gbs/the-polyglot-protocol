@@ -926,6 +926,10 @@ def run_harness(
     Space complexity:
         O(B).
     """
+    # The command runs in ``workdir``, so relative paths (from a relative
+    # ``--run-dir``) would point inside the private copy; make them absolute.
+    prompt_file = prompt_file.resolve()
+    output_file = output_file.resolve()
     command = render_command(
         spec, workdir=workdir, prompt_file=prompt_file, output_file=output_file
     )
