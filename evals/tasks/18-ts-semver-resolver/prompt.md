@@ -288,6 +288,13 @@ satisfies("1.0.0", "1.x ||"); // throws TypeError: Invalid range: "1.x ||"
 
 ## Performance
 
-Ranges and versions are short, but `maxSatisfying` is called many times over
-lists of thousands of versions. Keep parsing linear in the input length and
-avoid regular expressions with catastrophic backtracking.
+Typical ranges and versions are short, but `maxSatisfying` is called many
+times over lists of thousands of versions. Keep parsing linear in the input
+length and avoid regular expressions with catastrophic backtracking.
+
+Versions can also be very long, since numeric identifiers have no size limit.
+On Node 26, `maxSatisfying` and `minSatisfying` must each return within
+3 seconds for a list of 40 versions and a range of 40 comparators (each `<`,
+`<=`, `>`, or `>=` with a full version), where every version, in the list and
+in the range, is at most 100,000 characters long and has at most 3 prerelease
+identifiers.

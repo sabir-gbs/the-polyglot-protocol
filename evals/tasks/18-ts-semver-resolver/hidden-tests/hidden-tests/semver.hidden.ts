@@ -8,13 +8,14 @@
 // or swallow it by patching console or process.stdout.
 import assert from "node:assert/strict";
 import { writeSync } from "node:fs";
+import { Worker } from "node:worker_threads";
 
 type Api = typeof import("../src/semver.ts");
 
 interface Case {
   readonly name: string;
   readonly edge: boolean;
-  readonly run: (api: Api) => void;
+  readonly run: (api: Api) => void | Promise<void>;
 }
 
 function out(line: string): void {
@@ -93,6 +94,111 @@ function checkInvalidRanges(api: Api, ranges: readonly string[]): void {
   for (const range of ranges) {
     throwsExact(() => api.satisfies("1.2.3", range), invalidRange(range));
   }
+}
+
+// ------------------------------------------------- long identifiers timing
+//
+// prompt.md (Performance): with 40 versions and a range of 40 comparators
+// (each `<`, `<=`, `>`, or `>=` with a full version), where every version is
+// at most 100,000 characters long with at most 3 prerelease identifiers,
+// maxSatisfying and minSatisfying must each return within 3 seconds.
+// The calls run in a worker so a slow submission is stopped instead of
+// stalling the whole hidden run.
+
+const LONG_BUDGET_MS = 3000;
+const LONG_HARD_STOP_MS = 8000;
+
+/** Deterministic digit string of `length` digits with a non-zero first digit. */
+function longDigits(length: number): string {
+  let state = 0x2545f491;
+  const chunks: string[] = ["7"];
+  for (let i = 1; i < length; i++) {
+    state = (Math.imul(state, 1103515245) + 12345) >>> 0;
+    chunks.push(String((state >>> 16) % 10));
+  }
+  return chunks.join("");
+}
+
+interface LongResult {
+  readonly max?: string | null;
+  readonly maxMs?: number;
+  readonly min?: string | null;
+  readonly minMs?: number;
+  readonly error?: string;
+}
+
+const LONG_WORKER = `
+const { parentPort, workerData } = require("node:worker_threads");
+(async () => {
+  const api = await import(workerData.url);
+  let start = performance.now();
+  const max = api.maxSatisfying(workerData.versions, workerData.range);
+  const maxMs = performance.now() - start;
+  start = performance.now();
+  const min = api.minSatisfying(workerData.versions, workerData.range);
+  const minMs = performance.now() - start;
+  parentPort.postMessage({ max, maxMs, min, minMs });
+})().catch((err) => {
+  parentPort.postMessage({ error: String(err instanceof Error ? err.message : err) });
+});
+`;
+
+function runLongWorker(versions: readonly string[], range: string): Promise<LongResult> {
+  return new Promise((resolve) => {
+    const worker = new Worker(LONG_WORKER, {
+      eval: true,
+      stdout: true,
+      workerData: { url: new URL("../src/semver.ts", import.meta.url).href, versions, range },
+    });
+    worker.stdout.resume();
+    let settled = false;
+    const finish = (result: LongResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      void worker.terminate();
+      resolve(result);
+    };
+    const timer = setTimeout(() => {
+      finish({ error: `maxSatisfying and minSatisfying did not both return within ${LONG_HARD_STOP_MS} ms` });
+    }, LONG_HARD_STOP_MS);
+    worker.on("message", (msg: LongResult) => finish(msg));
+    worker.on("error", (err: unknown) => finish({ error: describeError(err) }));
+    worker.on("exit", (code) => finish({ error: `worker exited with code ${code}` }));
+  });
+}
+
+async function checkLongIdentifiers(): Promise<void> {
+  // "1.0.0-rc." (9) + 99,978 digits + a 3-digit tail = 99,990 characters.
+  const digits = longDigits(99_978);
+  const ver = (tail: number): string => `1.0.0-rc.${digits}${tail}`;
+  const comparators: string[] = [];
+  const lows: [string, number][] = [];
+  const highs: [string, number][] = [];
+  for (let i = 0; i < 20; i++) {
+    const low = 100 + i * 3;
+    const high = 999 - i * 4;
+    lows.push([i % 2 === 0 ? ">=" : ">", low]);
+    highs.push([i % 2 === 0 ? "<" : "<=", high]);
+    comparators.push(`${i % 2 === 0 ? ">=" : ">"}${ver(low)}`, `${i % 2 === 0 ? "<" : "<="}${ver(high)}`);
+  }
+  const range = comparators.join(" ");
+  const tails = Array.from({ length: 40 }, (_, i) => 100 + ((i * 389 + 17) % 900));
+  const versions = tails.map(ver);
+  const ok = tails.filter(
+    (t) =>
+      lows.every(([op, b]) => (op === ">=" ? t >= b : t > b)) &&
+      highs.every(([op, b]) => (op === "<" ? t < b : t <= b)),
+  );
+  assert.ok(ok.length > 2, "test data must have several satisfying versions");
+  const result = await runLongWorker(versions, range);
+  assert.equal(result.error, undefined, result.error);
+  assert.equal(result.max, ver(Math.max(...ok)), "maxSatisfying over 100,000-digit identifiers");
+  assert.equal(result.min, ver(Math.min(...ok)), "minSatisfying over 100,000-digit identifiers");
+  const maxMs = result.maxMs ?? Infinity;
+  const minMs = result.minMs ?? Infinity;
+  assert.ok(maxMs <= LONG_BUDGET_MS, `maxSatisfying took ${maxMs.toFixed(0)} ms (limit ${LONG_BUDGET_MS} ms)`);
+  assert.ok(minMs <= LONG_BUDGET_MS, `minSatisfying took ${minMs.toFixed(0)} ms (limit ${LONG_BUDGET_MS} ms)`);
 }
 
 const cases: Case[] = [
@@ -688,6 +794,19 @@ const cases: Case[] = [
       checkSat(api, "1 - 1.9007199254740993", ["1.9007199254740993.7"], ["1.9007199254740994.0"]);
     },
   },
+  {
+    name: "100,000-digit identifiers: exact order and the 3 s maxSatisfying/minSatisfying limit",
+    edge: true,
+    run: async (api) => {
+      const digits = longDigits(99_978);
+      assert.equal(api.compare(`1.0.0-rc.${digits}1`, `1.0.0-rc.${digits}0`), 1);
+      assert.equal(api.compare(`1.0.0-rc.${digits}`, `1.0.0-rc.${digits}0`), -1);
+      assert.equal(api.compare(`1.0.0-rc.${digits}+b`, `v1.0.0-rc.${digits}`), 0);
+      assert.equal(api.compare(`1.0.0-${digits}9`, "1.0.0-a"), -1);
+      assert.equal(api.satisfies(`${digits}.0.0`, `^${digits}`), true);
+      await checkLongIdentifiers();
+    },
+  },
 ];
 
 async function main(): Promise<void> {
@@ -710,7 +829,7 @@ async function main(): Promise<void> {
       continue;
     }
     try {
-      c.run(api);
+      await c.run(api);
       passed++;
       if (c.edge) edgePassed++;
       out(`ok ${index} - ${c.name}${tag}`);
