@@ -42,6 +42,13 @@ remediation PRD.
   `node_modules`. A KPI printed twice in one repeat fails the measurement, and
   the bench harnesses of tasks `16`, `17` and `18` exit without running
   submission exit hooks, so those hooks cannot forge a KPI line.
+- `CRIT-05`: the eval image no longer bakes in secrets or local state.
+  `.dockerignore` now drops `.env` and `.env.*` (keeping `.env.example`),
+  agent and IDE folders (`.claude` with its worktrees, `.codex`, `.opencode`,
+  `.superpowers`, `.idea`, `.vscode`), caches, logs and process files at any
+  depth, plus `evals/results` and build output; the image's `/workspace` fell
+  from 161 MB to 7.1 MB. A test checks the file with Docker's own pattern
+  rules against the installer's exclusions and every tracked file.
 
 ## Unreleased: protocol uplift benchmark
 

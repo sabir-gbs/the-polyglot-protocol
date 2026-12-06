@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
 from conftest import REPO_ROOT, load_script
 
 vw = load_script("validate-workspace.py")
+install_skill = load_script("install-skill.py")
 
 
 def _seed_minimal_workspace(base: Path) -> None:
@@ -178,3 +182,97 @@ def test_benchmark_run_artifacts_are_ignored(tmp_path: Path) -> None:
     assert Path("evals/results/run-1/Notes.md") in files
     assert vw.is_ignored_rel_path(Path("evals/results/run-1/blind/A/x.py"))
     assert not vw.is_ignored_rel_path(Path("evals/tasks/workspaces/x.py"))
+
+
+def _dockerignore_rules() -> list[tuple[bool, re.Pattern[str]]]:
+    """Parse ``.dockerignore`` into ``(negated, regex)`` rules in file order.
+
+    Follows Docker's matcher: a leading ``/`` is dropped, ``**`` spans any
+    number of folders, ``*`` and ``?`` stay inside one path segment, and a
+    rule excludes a path when it matches the path or any of its parents.
+    """
+    rules: list[tuple[bool, re.Pattern[str]]] = []
+    text = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8")
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        negated = line.startswith("!")
+        pattern = line.removeprefix("!").strip().lstrip("/").rstrip("/")
+        regex, i = "", 0
+        while i < len(pattern):
+            if pattern.startswith("**/", i):
+                regex, i = regex + "(?:.*/)?", i + 3
+            elif pattern.startswith("**", i):
+                regex, i = regex + ".*", i + 2
+            elif pattern[i] == "*":
+                regex, i = regex + "[^/]*", i + 1
+            elif pattern[i] == "?":
+                regex, i = regex + "[^/]", i + 1
+            else:
+                regex, i = regex + re.escape(pattern[i]), i + 1
+        rules.append((negated, re.compile(regex)))
+    return rules
+
+
+def _docker_excludes(rules: list[tuple[bool, re.Pattern[str]]], rel: str) -> bool:
+    parts = rel.split("/")
+    candidates = ["/".join(parts[: n + 1]) for n in range(len(parts))]
+    excluded = False
+    for negated, regex in rules:
+        if any(regex.fullmatch(c) for c in candidates):
+            excluded = not negated
+    return excluded
+
+
+def test_dockerignore_keeps_secrets_agent_state_and_results_out() -> None:
+    rules = _dockerignore_rules()
+    names = sorted(install_skill.ALWAYS_EXCLUDED_NAMES | {".superpowers"})
+    must_exclude = [
+        *names,
+        *(f"evals/tasks/01-x/scaffold/{name}" for name in names),
+        *(f"{p}" for p in install_skill.ALWAYS_EXCLUDED_PREFIXES),
+        ".env",
+        ".env.local",
+        ".env.production",
+        "scripts/.env",
+        "evals/tasks/01-x/.env.local",
+        *(f"x{s}" for s in install_skill.ALWAYS_EXCLUDED_SUFFIXES),
+        *(f"evals/tasks/01-x/x{s}" for s in install_skill.ALWAYS_EXCLUDED_SUFFIXES),
+        "suite.out",
+        "evals/results/uplift-pilot/suite.pid",
+        "evals/results",
+        "evals/results/uplift-pilot/report.md",
+        ".claude/worktrees/wt/SKILL.md",
+        ".superpowers/sdd/progress.md",
+        "dist",
+        "build",
+        "coverage",
+    ]
+    leaked = [rel for rel in must_exclude if not _docker_excludes(rules, rel)]
+    assert leaked == []
+    assert not _docker_excludes(rules, ".env.example")
+
+
+def test_dockerignore_keeps_every_tracked_file_the_image_needs() -> None:
+    git = shutil.which("git")
+    assert git is not None
+    tracked = (
+        subprocess.run(
+            [git, "ls-files", "-z"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            check=True,
+        )
+        .stdout.decode("utf-8")
+        .split("\0")
+    )
+    rules = _dockerignore_rules()
+    dropped = [
+        rel
+        for rel in tracked
+        if rel and not rel.startswith("evals/results/") and _docker_excludes(rules, rel)
+    ]
+    assert dropped == []
+    for needed in ("SKILL.md", "scripts/grade-eval.py", "evals/tasks"):
+        assert not _docker_excludes(rules, needed)
