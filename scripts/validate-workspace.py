@@ -25,12 +25,18 @@ IGNORED_DIRS: frozenset[str] = frozenset(
     {
         ".git",
         ".venv",
+        # Agent state and agent worktrees, which hold other checkouts.
+        ".claude",
+        ".superpowers",
         "__pycache__",
         ".pytest_cache",
         ".mypy_cache",
         ".ruff_cache",
     }
 )
+# Builder workspaces and blinded review copies kept by benchmark runs under
+# ``evals/results/<run>/``. They hold model-written code, not repo content.
+RUN_ARTIFACT_DIRS: frozenset[str] = frozenset({"workspaces", "blind", "reviews"})
 REQUIRED_WORKSPACE_FILES: tuple[Path, ...] = (
     Path("SKILL.md"),
     Path("AGENTS.md"),
@@ -75,7 +81,36 @@ def is_ignored_rel_path(rel_path: Path) -> bool:
     Space complexity:
         O(1).
     """
-    return any(part in IGNORED_DIRS for part in rel_path.parts)
+    parts = rel_path.parts
+    if any(part in IGNORED_DIRS for part in parts):
+        return True
+    return is_run_artifact_parts(parts)
+
+
+def is_run_artifact_parts(parts: tuple[str, ...]) -> bool:
+    """Return True for paths inside ``evals/results/<run>/<artifact dir>/``.
+
+    Args:
+        parts: Path components relative to the repository root.
+
+    Returns:
+        True when the path is a benchmark run's workspace, blind or review copy.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(1).
+
+    Space complexity:
+        O(1).
+    """
+    return (
+        len(parts) >= 4
+        and parts[0] == "evals"
+        and parts[1] == "results"
+        and parts[3] in RUN_ARTIFACT_DIRS
+    )
 
 
 def is_eval_fixture_file(rel_path: Path) -> bool:
@@ -204,8 +239,13 @@ def iter_workspace_files(root: Path) -> Iterator[Path]:
         O(D + W), where D is directory depth and W is max entries in one dir.
     """
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
         base = Path(dirpath)
+        rel_parts = base.relative_to(root).parts
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in IGNORED_DIRS and not is_run_artifact_parts((*rel_parts, d))
+        )
         for filename in sorted(filenames):
             yield base / filename
 

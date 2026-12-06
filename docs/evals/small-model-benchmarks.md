@@ -162,12 +162,14 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   with a stub `docker` binary; it has not yet been exercised end to end with a
   real agent image.
 
-## Task-By-Gate Coverage Matrix (18 Concrete Tasks: 12 Core + 3 Held-Out Unseen-Domain + 3 Edge-Case)
+## Task-By-Gate Coverage Matrix (23 Concrete Tasks: 12 Core + 8 Held-Out Unseen-Domain + 3 Edge-Case)
 
 No task leaves language or database engine open to self-selection. Tasks `01`–`10b`
-cover all 14 Tier-1 cards; tasks `11`–`13` are **held-out unseen-domain tasks**
+cover all 14 Tier-1 cards; tasks `11`–`18` are **held-out unseen-domain tasks**
 whose APIs and domains do not appear in any Tier-1 card worked example (isolating
-generalization from worked-example transfer).
+generalization from worked-example transfer). Tasks `14`–`18` are the protocol
+uplift benchmark tasks: each also has a `measure` block that times
+grader-owned `bench/` inputs.
 Tasks `19`–`21` are **edge-case tasks**: their hidden tests concentrate on
 runtime boundaries (empty input, limit and limit+1, `i64` overflow, sort-order
 ties, Unicode normalization and malformed UTF-8, exact exit codes and
@@ -195,19 +197,117 @@ coverage as well as pass or fail.
 | `11-python-cron-window` | held-out | `python.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 | `12-rust-kv-wal` | held-out | `rust.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 | `13-ts-rate-limiter` | held-out | `typescript.md`, `nodejs.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `14-python-log-query` | held-out | `python.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `15-rust-text-diff` | held-out | `rust.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `16-c-base64-codec` | held-out | `c.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `17-cpp-order-book` | held-out | `cpp.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `18-ts-semver-resolver` | held-out | `typescript.md`, `nodejs.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 | `19-python-word-rank` | edge-case | `python.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 | `20-rust-range-merge` | edge-case | `rust.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 | `21-c-utf8-validator` | edge-case | `c.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 
+## Protocol Uplift Benchmark
+
+The uplift benchmark asks whether the protocol helps a low-end builder write
+better software, not only whether it passes. Haiku 5.5 builds each held-out
+task twice, without the protocol (`baseline`) and with it (`treatment`);
+hidden tests and runtime measurements grade both; two blind auditors from
+different model families review each pair as sides `A` and `B`; and a judge
+merges their findings. The design, its pre-registered metrics and the pilot
+deviation are in the repository's `protocol-uplift-benchmark-design.md`
+workflow doc (a lean install leaves it out); the model stack is in [`uplift-benchmark.md`](../../profiles/uplift-benchmark.md).
+
+### Commands
+
+```sh
+python3 scripts/run-ab-suite.py --tasks <ids> --arms baseline treatment --seeds 0 1 2 \
+  --agent-cmd "python3 $PWD/scripts/claude-trial-agent.py --model claude-haiku-5-5 --effort medium" \
+  --model-id claude-haiku-5-5 --provider anthropic --cohort small-fast --effort medium \
+  --isolation cli-native --agent-timeout-seconds 900 \
+  --out evals/results/<run>/records.jsonl --keep-workspaces evals/results/<run>/workspaces \
+  --budget-usd 50 --budget-run-dirs <earlier run dirs>
+python3 scripts/measure-submission.py --run-dir evals/results/<run>
+python3 scripts/review-pairs.py --run-dir "$PWD/evals/results/<run>" --budget-usd 49 \
+  --budget-run-dirs <earlier run dirs> --codex-usd-per-mtok-in 2.00 \
+  --codex-usd-per-mtok-out 10.00 --codex-usd-per-mtok-cached 0.10
+python3 scripts/build-uplift-report.py --run-dir evals/results/<run> \
+  --builder-effort medium --timeout-seconds 900 --budget-run-dirs <earlier run dirs>
+```
+
+Rerunning the measure step skips trials that already have a row in
+`measurements.jsonl` and measures only new ones; delete a trial's rows to
+measure it again. Do not change `scripts/` or a task while builds run; the
+grader-integrity check rejects the trial, and the suite stops.
+
+### Run layout
+
+`evals/results/<run>/` holds `records.jsonl` (one row per build),
+`records.crashed.jsonl`, `measurements.jsonl`, `reviews.jsonl` (one row per
+auditor or judge call), `spend.jsonl` (review spend), `mappings.jsonl` (the
+side mappings, which the report step copies out of `blind/`; build the report
+only after the reviews end), and `report.md`. These files alone rebuild the
+report with the command in its Rerun kit. The builder `workspaces/`, the
+blinded `blind/` copies, and the raw `reviews/` answers stay local: git and
+`validate-workspace.py` ignore them.
+
+### Pilot result (2026-12-06, protocol `00600d8`)
+
+[`evals/results/uplift-pilot/report.md`](../../evals/results/uplift-pilot/report.md):
+5 tasks (`14` to `18`), 3 repeats, both arms, Haiku 5.5 on medium effort.
+
+- **Headline at the ceiling.** All 30 builds passed every gate and every
+  hidden edge case (507 of 507 per arm), so the paired uplift is `+0.00`
+  (15 ties). Tuning had already shown this: Haiku 5.5 passed all 39 baseline
+  tuning runs, and tasks could not be hardened fairly into the 20% to 60%
+  band.
+- **Blind review favours the protocol on tests and structure, not on
+  correctness.** Mean scores over both auditors, baseline to treatment: tests
+  7.44 to 8.74, maintainability 7.67 to 8.37, clarity 7.94 to 8.37, errors
+  8.27 to 8.47; correctness 9.34 to 9.27 and edge cases 8.84 to 8.87 did not
+  move. The judge's merged findings, baseline to treatment: HIGH 8 to 7,
+  MEDIUM 34 to 29, LOW 82 to 80, slightly fewer with the protocol at each
+  level. An earlier version of this page gave the raw auditor sums (HIGH 14
+  to 18, MEDIUM 66 to 49, LOW 81 to 73) as judge findings; those count a
+  defect twice when both auditors find it.
+- **The blinding did not hold.** The auditors named the protocol side in 29 of
+  30 guesses (96.7%), likely from its fuller tests and documentation, so the
+  review scores may carry that knowledge. Read them as a signal, not a
+  measurement.
+- **Cost.** Builds: $2.57 baseline and $4.86 treatment (1.9 times as much).
+  Reviews: $22.39, or $1.49 per pair (sol, opus and the judge). Campaign total
+  with tuning: $36.13 of the $50 cap.
+
+### Fix before the full run
+
+- Make the baseline fail sometimes: harder tasks, or a weaker builder, since
+  Haiku 5.5 on medium clears every task here.
+- Strengthen blinding, for example by also reviewing code with tests and
+  docstrings stripped, or by measuring the guess rate before trusting scores.
+- Record the protocol bundle's hash, not `HEAD` plus `-dirty`: untracked run
+  data marked every trial dirty, and a harness-only commit mid-run split the
+  records into two SHAs. The report now checks `instructions_sha256` per task
+  and arm instead, and the pilot's protocol text was the same throughout.
+- Let the suite record a crashed trial and continue instead of stopping.
+- Abort on agent launch or login failures instead of grading them as `FAIL`.
+  In `review-pairs`, a failed launch is charged the $3 unknown-cost ceiling
+  and saved as `ERROR`, so a resume never retries that pair.
+- Keep the builder out of the repo in `cli-native` mode: it can read every
+  task's `reference/` and `hidden-tests/`. The pilot submissions show no
+  copying (similarity to the reference 0.03 to 0.43), but nothing prevents it.
+
 ## Benchmark Status
 
 - **Grader self-check (`reference/` PASS, `faulty/` FAIL at `G4_tests`)**:
-  `14/18` tasks verified live locally (`01`, `02`, `03`, `04`, `05`, `06`, `07`,
-  `10a`, `11`, `12`, `13`, `19`, `20`, `21` — all `6/6 PASS` on `reference/` and
-  `5/6 FAIL` at `G4_tests` on `faulty/`); `4/18` (`08`, `09a`, `09b`, `10b`) require Docker /
+  `19/23` tasks verified live locally (`01`, `02`, `03`, `04`, `05`, `06`, `07`,
+  `10a`, `11`, `12`, `13`, `14`, `15`, `16`, `17`, `18`, `19`, `20`, `21` — all
+  `6/6 PASS` on `reference/` and `5/6 FAIL` at `G4_tests` on `faulty/`);
+  `4/23` (`08`, `09a`, `09b`, `10b`) require Docker /
   CI (`--verify-self --strict`) where Go, JDK 21, .NET 10 SDK, and PostgreSQL 16
-  are installed. The `docker-eval-matrix` CI job verified all `15/15` in strict
-  mode (zero `BLOCKED`) at harness `2.1.0`.
+  are installed. The `docker-eval-matrix` CI job verified all `18` tasks of
+  `main` (`01`–`13`, `19`–`21`) in strict mode (zero `BLOCKED`) at commit
+  `41c31c5`, harness `2.1.0`. Tasks `14`–`18` and harnesses `2.2.0` (records
+  with `usage` and `edge_cases`) and `2.3.0` (`usage.cached_input_tokens`)
+  have not run in CI yet.
 - **Live LLM A/B Pilot Results ([evals/results/haiku-5-5-pilot.jsonl](../../evals/results/haiku-5-5-pilot.jsonl))**
   (exploratory only: one seed per task, below the `>= 5` paired-trial bar for
   publishing uplift; recorded before harness `2.1.0`, so the records do not

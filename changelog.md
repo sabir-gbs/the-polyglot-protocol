@@ -3,6 +3,31 @@
 All notable changes to The Polyglot Protocol are recorded here. The newest
 entry is first. Dates use `YYYY-MM-DD`.
 
+## Unreleased: protocol uplift benchmark
+
+Branch `feat/protocol-uplift-benchmark`, 2026-12-05.
+
+### Why this change exists
+
+The eval suite checked that the protocol's files are sound, not whether they
+help a low-end model build better software. This benchmark builds each task
+twice with Haiku 5.5, once without the protocol and once with it, then
+grades both with hidden tests and runtime measurements and has two blind
+auditors from different model families review each pair before a judge merges
+their findings.
+
+### Changes
+
+- Five held-out tasks, `14-python-log-query` to `18-ts-semver-resolver`, with
+  reference and faulty solutions and edge-case tallies, hardened in up to two
+  tuning passes each (see the pilot deviation in
+  `docs/workflow/protocol-uplift-benchmark-design.md`).
+- Scripts to run arms in pairs, measure submissions, blind and review pairs,
+  total campaign spend against a cap, and build the report; the
+  `uplift-benchmark` profile names the model stack.
+- `validate-workspace.py` skips the builder workspaces and blinded copies a
+  run keeps under `evals/results/<run>/`, and `.gitignore` excludes them.
+
 ## Unreleased: delusion antipattern
 
 Branch `feat/delusion-antipattern`, 2026-12-05.

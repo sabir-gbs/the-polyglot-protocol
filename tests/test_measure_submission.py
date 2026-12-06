@@ -1,0 +1,455 @@
+"""Tests for ``scripts/measure-submission.py`` and the ``measure`` manifest block."""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+from conftest import load_script
+
+ms = load_script("measure-submission.py")
+vlg = load_script("validate-language-guidance.py")
+
+PY = json.dumps(sys.executable)
+
+
+def make_task(
+    tmp_path: Path, commands: list[dict[str, Any]], **extra: Any
+) -> tuple[Path, Path]:
+    task_dir = tmp_path / "task"
+    (task_dir / "scaffold").mkdir(parents=True)
+    (task_dir / "bench").mkdir()
+    measure: dict[str, Any] = {"commands": commands, "repeats": 5, "uses_gpu": False}
+    measure.update(extra)
+    manifest = {"id": "t", "locked_files": [], "measure": measure}
+    (task_dir / "task.json").write_text(json.dumps(manifest), encoding="utf-8")
+    submission = tmp_path / "sub"
+    submission.mkdir()
+    return task_dir, submission
+
+
+def run(task_dir: Path, submission: Path) -> list[dict[str, Any]]:
+    records = ms.measure_submission(
+        task_dir, submission, arm="baseline", pair_id="p1", seed=1, model_id="m"
+    )
+    return [dict(r) for r in records]
+
+
+def cmd(code: str, timeout: int = 30, name: str = "c") -> dict[str, Any]:
+    quoted = shlex.quote(code)
+    return {
+        "name": name,
+        "command": f"{PY} -c {quoted}",
+        "timeout_seconds": timeout,
+    }
+
+
+def test_records_median_min_max_for_each_metric(tmp_path: Path) -> None:
+    code = (
+        "b = bytearray(50*1024*1024); b[::4096] = b'x'*len(b[::4096]); "
+        "print('KPI ops 1000 ops/s')"
+    )
+    task_dir, sub = make_task(tmp_path, [cmd(code)])
+    (rec,) = run(task_dir, sub)
+    assert rec["status"] == "OK"
+    assert rec["repeats"] == 5
+    assert rec["max_rss_kib"]["median"] >= 40000
+    assert rec["kpis"]["ops"] == {"median": 1000.0, "unit": "ops/s"}
+    assert set(rec["wall_s"]) == {"median", "min", "max"}
+    assert rec["gpu_mem_mib"] is None
+    assert rec["task_id"] == "t"
+    assert rec["arm"] == "baseline"
+
+
+def test_peak_rss_is_isolated_per_repeat(tmp_path: Path) -> None:
+    code = (
+        "import pathlib\n"
+        "p = pathlib.Path('count.txt')\n"
+        "n = int(p.read_text()) + 1 if p.exists() else 1\n"
+        "p.write_text(str(n))\n"
+        "size = 200 if n == 1 else 1\n"
+        "b = bytearray(size*1024*1024); b[::4096] = b'x'*len(b[::4096])\n"
+    )
+    task_dir, sub = make_task(tmp_path, [cmd(code)])
+    (rec,) = run(task_dir, sub)
+    assert rec["status"] == "OK"
+    assert rec["max_rss_kib"]["max"] >= 150000
+    assert rec["max_rss_kib"]["median"] < 100000
+
+
+def test_failed_repeat_is_recorded_not_timed(tmp_path: Path) -> None:
+    code = (
+        "import pathlib, sys\n"
+        "p = pathlib.Path('count.txt')\n"
+        "n = int(p.read_text()) + 1 if p.exists() else 1\n"
+        "p.write_text(str(n))\n"
+        "sys.exit(1 if n == 3 else 0)\n"
+    )
+    task_dir, sub = make_task(tmp_path, [cmd(code)])
+    (rec,) = run(task_dir, sub)
+    assert rec["status"] == "FAILED"
+    assert "exit code 1" in str(rec["error"])
+    assert rec["wall_s"] is None
+    assert rec["cpu_s"] is None
+    assert rec["max_rss_kib"] is None
+
+
+def test_timeout_is_failed(tmp_path: Path) -> None:
+    task_dir, sub = make_task(
+        tmp_path, [cmd("import time; time.sleep(30)", timeout=1)], repeats=2
+    )
+    (rec,) = run(task_dir, sub)
+    assert rec["status"] == "FAILED"
+    assert "timeout" in str(rec["error"])
+    assert rec["wall_s"] is None
+
+
+def test_build_failure_skips_commands(tmp_path: Path) -> None:
+    task_dir, sub = make_task(
+        tmp_path,
+        [cmd("pass", name="a"), cmd("pass", name="b")],
+        build=f"{PY} -c \"import sys; print('boom'); sys.exit(2)\"",
+    )
+    records = run(task_dir, sub)
+    assert [r["status"] for r in records] == ["SKIPPED", "SKIPPED"]
+    assert all("build" in str(r["error"]) for r in records)
+    assert all(r["wall_s"] is None for r in records)
+
+
+def test_task_without_measure_returns_no_records(tmp_path: Path) -> None:
+    task_dir, sub = make_task(tmp_path, [])
+    (task_dir / "task.json").write_text('{"id": "t"}', encoding="utf-8")
+    assert run(task_dir, sub) == []
+
+
+def test_bench_and_locked_files_are_copied(tmp_path: Path) -> None:
+    check = (
+        "import pathlib; assert pathlib.Path('bench/a.txt').exists(); "
+        "assert pathlib.Path('lock.txt').read_text() == 'good'"
+    )
+    task_dir, sub = make_task(tmp_path, [cmd(check)], repeats=1)
+    (task_dir / "bench" / "a.txt").write_text("x", encoding="utf-8")
+    (task_dir / "scaffold" / "lock.txt").write_text("good", encoding="utf-8")
+    manifest = json.loads((task_dir / "task.json").read_text(encoding="utf-8"))
+    manifest["locked_files"] = ["lock.txt"]
+    (task_dir / "task.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (sub / "lock.txt").write_text("tampered", encoding="utf-8")
+    (rec,) = run(task_dir, sub)
+    assert rec["status"] == "OK", rec["error"]
+
+
+def test_gpu_memory_sampled_with_mock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_dir, sub = make_task(
+        tmp_path, [cmd("import time; time.sleep(0.6)")], repeats=1, uses_gpu=True
+    )
+    monkeypatch.setattr(ms, "query_gpu_processes", lambda: {4242: 321})
+    monkeypatch.setattr(ms, "process_tree", lambda root_pid: {root_pid, 4242})
+    (rec,) = run(task_dir, sub)
+    assert rec["gpu_mem_mib"] == {"median": 321.0, "min": 321.0, "max": 321.0}
+
+
+def test_missing_nvidia_smi_records_null_and_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_dir, sub = make_task(tmp_path, [cmd("pass")], repeats=1, uses_gpu=True)
+    monkeypatch.setattr(ms, "query_gpu_processes", lambda: None)
+    (rec,) = run(task_dir, sub)
+    assert rec["status"] == "OK"
+    assert rec["gpu_mem_mib"] is None
+    assert "nvidia-smi" in str(rec["error"])
+
+
+def test_manifest_measure_block_is_validated() -> None:
+    good: dict[str, object] = {
+        "commands": [{"name": "a", "command": "x", "timeout_seconds": 5}],
+        "repeats": 3,
+        "uses_gpu": False,
+    }
+    check = vlg._validate_measure_block
+    assert check("t", good) == []
+    assert any("repeats" in e for e in check("t", {**good, "repeats": 0}))
+    assert any("commands" in e for e in check("t", {**good, "commands": []}))
+    dup = [
+        {"name": "a", "command": "x", "timeout_seconds": 5},
+        {"name": "a", "command": "y", "timeout_seconds": 5},
+    ]
+    assert any("duplicate" in e for e in check("t", {**good, "commands": dup}))
+    assert any("uses_gpu" in e for e in check("t", {**good, "uses_gpu": "no"}))
+    errors = vlg._validate_eval_manifest(
+        vlg.ROOT, "01-python-ledger-cli", {"id": "01-python-ledger-cli", "measure": 5}
+    )[0]
+    assert any("measure must be" in e for e in errors)
+
+
+def test_gpu_pid_outside_process_tree_is_excluded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_dir, sub = make_task(
+        tmp_path, [cmd("import time; time.sleep(0.8)")], repeats=1, uses_gpu=True
+    )
+    seen: dict[str, int] = {}
+
+    def fake_tree(root_pid: int) -> set[int]:
+        seen["root"] = root_pid
+        return {root_pid}
+
+    monkeypatch.setattr(ms, "process_tree", fake_tree)
+    monkeypatch.setattr(
+        ms, "query_gpu_processes", lambda: {seen.get("root", -1): 321, 9999: 500}
+    )
+    (rec,) = run(task_dir, sub)
+    assert rec["gpu_mem_mib"]["max"] == 321.0
+
+
+def test_failed_gpu_query_keeps_earlier_peak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_dir, sub = make_task(
+        tmp_path, [cmd("import time; time.sleep(0.8)")], repeats=1, uses_gpu=True
+    )
+    calls = {"n": 0}
+
+    def flaky() -> dict[int, int] | None:
+        calls["n"] += 1
+        return {4242: 77} if calls["n"] == 1 else None
+
+    monkeypatch.setattr(ms, "query_gpu_processes", flaky)
+    monkeypatch.setattr(ms, "process_tree", lambda root_pid: {root_pid, 4242})
+    (rec,) = run(task_dir, sub)
+    assert rec["gpu_mem_mib"]["max"] == 77.0
+
+
+def test_descendants_are_killed_on_timeout(tmp_path: Path) -> None:
+    pid_file = tmp_path / "bg.pid"
+    command = {
+        "name": "c",
+        "command": f"sleep 60 & echo $! > {shlex.quote(str(pid_file))}; sleep 60",
+        "timeout_seconds": 1,
+    }
+    task_dir, sub = make_task(tmp_path, [command], repeats=1)
+    (rec,) = run(task_dir, sub)
+    assert rec["status"] == "FAILED"
+    bg_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+    def alive() -> bool:
+        try:
+            state = Path(f"/proc/{bg_pid}/stat").read_text(encoding="utf-8")
+        except OSError:
+            return False
+        return state.rsplit(")", 1)[1].split()[0] != "Z"
+
+    for _ in range(40):
+        if not alive():
+            break
+        time.sleep(0.1)
+    assert not alive()
+    assert os.getpid() != bg_pid
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", "-inf"])
+def test_non_finite_kpi_fails_repeat(tmp_path: Path, bad: str) -> None:
+    task_dir, sub = make_task(
+        tmp_path, [cmd(f"print('KPI ops {bad} ops/s')")], repeats=2
+    )
+    (rec,) = run(task_dir, sub)
+    assert rec["status"] == "FAILED"
+    assert "ops" in str(rec["error"])
+    assert rec["wall_s"] is None
+
+
+def test_submission_symlinks_are_not_followed(tmp_path: Path) -> None:
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    check = "import os, sys; sys.exit(0 if os.path.islink('link') else 1)"
+    task_dir, sub = make_task(tmp_path, [cmd(check)], repeats=1)
+    (sub / "link").symlink_to(outside)
+    (rec,) = run(task_dir, sub)
+    assert rec["status"] == "OK", rec["error"]
+
+
+def _prep(task_dir: Path, sub: Path, tmp_path: Path) -> Path:
+    workdir = tmp_path / "work"
+    ms._prepare_workdir(task_dir, sub, workdir)
+    return workdir
+
+
+def test_locked_file_symlink_is_replaced_not_written_through(tmp_path: Path) -> None:
+    task_dir, sub = make_task(tmp_path, [cmd("pass")], repeats=1)
+    (task_dir / "scaffold" / "lock.txt").write_text("LOCKED", encoding="utf-8")
+    manifest = json.loads((task_dir / "task.json").read_text(encoding="utf-8"))
+    manifest["locked_files"] = ["lock.txt"]
+    (task_dir / "task.json").write_text(json.dumps(manifest), encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("original", encoding="utf-8")
+    (sub / "lock.txt").symlink_to(outside)
+    workdir = _prep(task_dir, sub, tmp_path)
+    assert outside.read_text(encoding="utf-8") == "original"
+    assert not (workdir / "lock.txt").is_symlink()
+    assert (workdir / "lock.txt").read_text(encoding="utf-8") == "LOCKED"
+
+
+def test_symlinked_parent_dir_and_bench_are_not_written_through(
+    tmp_path: Path,
+) -> None:
+    task_dir, sub = make_task(tmp_path, [cmd("pass")], repeats=1)
+    (task_dir / "scaffold" / "d").mkdir()
+    (task_dir / "scaffold" / "d" / "lock.txt").write_text("LOCKED", encoding="utf-8")
+    (task_dir / "bench" / "a.txt").write_text("bench", encoding="utf-8")
+    manifest = json.loads((task_dir / "task.json").read_text(encoding="utf-8"))
+    manifest["locked_files"] = ["d/lock.txt"]
+    (task_dir / "task.json").write_text(json.dumps(manifest), encoding="utf-8")
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "lock.txt").write_text("original", encoding="utf-8")
+    (outside_dir / "a.txt").write_text("original", encoding="utf-8")
+    (sub / "d").symlink_to(outside_dir)
+    (sub / "bench").symlink_to(outside_dir)
+    workdir = _prep(task_dir, sub, tmp_path)
+    assert (outside_dir / "lock.txt").read_text(encoding="utf-8") == "original"
+    assert (outside_dir / "a.txt").read_text(encoding="utf-8") == "original"
+    assert (workdir / "d" / "lock.txt").read_text(encoding="utf-8") == "LOCKED"
+    assert (workdir / "bench" / "a.txt").read_text(encoding="utf-8") == "bench"
+    assert not (workdir / "d").is_symlink()
+    assert not (workdir / "bench").is_symlink()
+
+
+def _crash_for_arm(arm: str) -> Any:
+    """Return a ``measure_submission`` stand-in that raises for one arm."""
+    real = ms.measure_submission
+
+    def fake(task_dir: Path, submission: Path, **kwargs: Any) -> Any:
+        if kwargs["arm"] == arm:
+            msg = "disk on fire"
+            raise RuntimeError(msg)
+        return real(task_dir, submission, **kwargs)
+
+    return fake
+
+
+def _read_rows(path: Path) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in path.read_text().splitlines() if line]
+
+
+def test_cli_records_crash_as_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_dir, sub = make_task(tmp_path, [cmd("print(1)", name="a"), cmd("1", name="b")])
+    monkeypatch.setattr(ms, "measure_submission", _crash_for_arm("baseline"))
+    out = tmp_path / "measurements.jsonl"
+    code = ms.main(
+        [
+            "--tasks-dir", str(task_dir.parent), "--task", task_dir.name,
+            "--submission", str(sub), "--arm", "baseline", "--pair-id", "p1",
+            "--seed", "1", "--model-id", "m", "--out", str(out),
+        ]
+    )  # fmt: skip
+    assert code == 0
+    rows = _read_rows(out)
+    assert [r["name"] for r in rows] == ["a", "b"]
+    for row in rows:
+        assert row["status"] == "FAILED"
+        assert "disk on fire" in row["error"]
+        assert row["wall_s"] is None
+        assert (row["task_id"], row["pair_id"], row["arm"]) == ("t", "p1", "baseline")
+
+
+def test_run_dir_loop_keeps_going_after_one_submission_crashes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made, _ = make_task(tmp_path, [cmd("print('KPI ops 5 ops/s')", name="c")])
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    made.rename(tasks_dir / "t")  # run-dir mode finds tasks by their id
+    run_dir = tmp_path / "run"
+    records = []
+    for arm in ("baseline", "treatment"):
+        (run_dir / "workspaces" / "t" / "p1" / arm).mkdir(parents=True)
+        records.append(
+            {"task_id": "t", "pair_id": "p1", "arm": arm, "seed": 0, "model_id": "m"}
+        )
+    # A record whose workspace was not kept is FAILED, not skipped.
+    records.append(
+        {"task_id": "t", "pair_id": "p2", "arm": "baseline", "seed": 1, "model_id": "m"}
+    )
+    (run_dir / "records.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in records), encoding="utf-8"
+    )
+    monkeypatch.setattr(ms, "measure_submission", _crash_for_arm("baseline"))
+    code = ms.main(["--run-dir", str(run_dir), "--tasks-dir", str(tasks_dir)])
+    assert code == 0
+    rows = {
+        (r["pair_id"], r["arm"]): r for r in _read_rows(run_dir / "measurements.jsonl")
+    }
+    assert rows[("p1", "baseline")]["status"] == "FAILED"
+    assert "disk on fire" in rows[("p1", "baseline")]["error"]
+    assert rows[("p1", "treatment")]["status"] == "OK"
+    assert rows[("p1", "treatment")]["kpis"]["ops"]["median"] == 5.0
+    assert rows[("p2", "baseline")]["status"] == "FAILED"
+    assert "workspace" in rows[("p2", "baseline")]["error"]
+
+
+def _one_pair_run(tmp_path: Path) -> tuple[Path, Path, list[dict[str, Any]]]:
+    """Return ``(tasks_dir, run_dir, records)`` for one pair of kept workspaces."""
+    made, _ = make_task(tmp_path, [cmd("print('KPI ops 5 ops/s')", name="c")])
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    made.rename(tasks_dir / "t")
+    run_dir = tmp_path / "run"
+    records: list[dict[str, Any]] = []
+    for arm in ("baseline", "treatment"):
+        (run_dir / "workspaces" / "t" / "p1" / arm).mkdir(parents=True)
+        records.append(
+            {"task_id": "t", "pair_id": "p1", "arm": arm, "seed": 0, "model_id": "m"}
+        )
+    return tasks_dir, run_dir, records
+
+
+def _write_records(run_dir: Path, records: list[dict[str, Any]]) -> None:
+    (run_dir / "records.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in records), encoding="utf-8"
+    )
+
+
+def test_run_dir_rerun_skips_trials_already_measured(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tasks_dir, run_dir, records = _one_pair_run(tmp_path)
+    # The same trial listed twice (an --append rerun) is measured once.
+    _write_records(run_dir, [*records, records[0]])
+    argv = ["--run-dir", str(run_dir), "--tasks-dir", str(tasks_dir)]
+    assert ms.main(argv) == 0
+    out = run_dir / "measurements.jsonl"
+    first = _read_rows(out)
+    assert sorted((r["pair_id"], r["arm"]) for r in first) == [
+        ("p1", "baseline"),
+        ("p1", "treatment"),
+    ]
+    capsys.readouterr()
+    # A second run adds no row and says why.
+    assert ms.main(argv) == 0
+    assert _read_rows(out) == first
+    err = capsys.readouterr().err
+    assert "SKIP p1 baseline (m): already in" in err
+    assert "SKIP p1 treatment (m): already in" in err
+
+
+def test_run_dir_rerun_measures_only_new_trials(tmp_path: Path) -> None:
+    tasks_dir, run_dir, records = _one_pair_run(tmp_path)
+    _write_records(run_dir, records[:1])
+    argv = ["--run-dir", str(run_dir), "--tasks-dir", str(tasks_dir)]
+    assert ms.main(argv) == 0
+    _write_records(run_dir, records)
+    assert ms.main(argv) == 0
+    rows = _read_rows(run_dir / "measurements.jsonl")
+    assert [(r["pair_id"], r["arm"]) for r in rows] == [
+        ("p1", "baseline"),
+        ("p1", "treatment"),
+    ]

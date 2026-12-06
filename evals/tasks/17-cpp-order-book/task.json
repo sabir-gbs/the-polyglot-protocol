@@ -1,0 +1,86 @@
+{
+  "id": "17-cpp-order-book",
+  "title": "C++23 Limit Order Book With Price-Time Priority (Held-Out)",
+  "split": "held-out",
+  "cards": [
+    "docs/languages/cpp.md"
+  ],
+  "locked_files": [
+    "include/order_book.hpp",
+    "include/test_check.hpp"
+  ],
+  "source_globs": [
+    "src/order_book.cpp",
+    "tests/test_order_book.cpp"
+  ],
+  "required_files": [
+    "src/order_book.cpp",
+    "tests/test_order_book.cpp"
+  ],
+  "expected_faulty_fail_gates": [
+    "G4_tests"
+  ],
+  "public_commands": [
+    "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Iinclude src/order_book.cpp tests/test_order_book.cpp -o test_ob",
+    "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wnon-virtual-dtor -Wold-style-cast -Iinclude -fsyntax-only src/order_book.cpp tests/test_order_book.cpp",
+    "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude src/order_book.cpp tests/test_order_book.cpp -o test_ob_san && ./test_ob_san"
+  ],
+  "banned_patterns": [
+    {
+      "pattern": "\\bnew\\s+",
+      "reason": "raw owning new prohibited; follow Rule of Zero"
+    },
+    {
+      "pattern": "\\bdelete\\s+",
+      "reason": "raw owning delete prohibited; follow Rule of Zero"
+    },
+    {
+      "pattern": "\\b(?:malloc|calloc|realloc|free)\\s*\\(",
+      "reason": "manual C heap management prohibited; use RAII containers"
+    }
+  ],
+  "gates": {
+    "G1_build": {
+      "applicable": true,
+      "required_tools": [
+        "g++>=14"
+      ],
+      "command": "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Iinclude src/order_book.cpp tests/test_order_book.cpp -o test_ob"
+    },
+    "G2_lint": {
+      "applicable": true,
+      "required_tools": [
+        "g++>=14"
+      ],
+      "command": "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wnon-virtual-dtor -Wold-style-cast -Iinclude -fsyntax-only src/order_book.cpp tests/test_order_book.cpp"
+    },
+    "G3_types_sanitizers": {
+      "applicable": true,
+      "required_tools": [
+        "g++>=14"
+      ],
+      "command": "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude src/order_book.cpp tests/test_order_book.cpp -o test_ob_san && ./test_ob_san",
+      "timeout_seconds": 180
+    },
+    "G4_tests": {
+      "applicable": true,
+      "required_tools": [
+        "g++>=14"
+      ],
+      "command": "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude src/order_book.cpp tests/test_order_book.cpp -o test_ob_san && g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude src/order_book.cpp hidden_tests/test_hidden_order_book.cpp -o test_ob_hidden && { ./test_ob_san 2>&1; pub=$?; ./test_ob_hidden 2>&1; hid=$?; [ \"$pub\" -eq 0 ] && [ \"$hid\" -eq 0 ]; }",
+      "timeout_seconds": 300
+    }
+  },
+  "measure": {
+    "build": "g++ -std=c++23 -O2 -DNDEBUG -Iinclude src/order_book.cpp bench/bench-order-book.cpp -o bench_order_book",
+    "commands": [
+      {
+        "name": "orders-1m",
+        "command": "./bench_order_book 1000000",
+        "timeout_seconds": 120
+      }
+    ],
+    "repeats": 5,
+    "uses_gpu": false
+  }
+}
