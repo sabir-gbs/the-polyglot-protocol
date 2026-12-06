@@ -34,8 +34,8 @@ typedef struct {
 typedef struct {
     unsigned flags;
     uint8_t quad[4];  /* 6-bit values of the current partial quantum */
-    size_t quad_len;  /* significant symbols in the current quantum (0..3) */
-    size_t pad_len;   /* '=' symbols in the current quantum */
+    size_t quad_len;  /* significant symbols, '=' included, in the current quantum (0..3) */
+    size_t pad_len;   /* how many of those symbols are '=' */
     bool finished;    /* a padded quantum has been completed */
     size_t consumed;  /* total input bytes accepted by update calls */
 } b64_decoder;
