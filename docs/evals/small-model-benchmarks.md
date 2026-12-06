@@ -214,9 +214,8 @@ task twice, without the protocol (`baseline`) and with it (`treatment`);
 hidden tests and runtime measurements grade both; two blind auditors from
 different model families review each pair as sides `A` and `B`; and a judge
 merges their findings. The design, its pre-registered metrics and the pilot
-deviation are in
-[`protocol-uplift-benchmark-design.md`](../workflow/protocol-uplift-benchmark-design.md);
-the model stack is in [`uplift-benchmark.md`](../../profiles/uplift-benchmark.md).
+deviation are in the repository's `protocol-uplift-benchmark-design.md`
+workflow doc (a lean install leaves it out); the model stack is in [`uplift-benchmark.md`](../../profiles/uplift-benchmark.md).
 
 ### Commands
 
