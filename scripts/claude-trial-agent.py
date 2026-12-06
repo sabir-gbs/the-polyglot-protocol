@@ -6,8 +6,10 @@ settings never contaminate Baseline or Treatment arms.
 
 The CLI runs with ``--output-format json``. The adapter prints the model's
 final ``result`` text and, when ``POLYGLOT_USAGE_FILE`` is set, appends one
-JSON usage line per call (``cost_usd``, ``input_tokens``, ``output_tokens``,
-``duration_ms``) so the trial driver can sum builder spend.
+JSON usage line per call (``cost_usd``, ``input_tokens``,
+``cached_input_tokens``, ``output_tokens``, ``duration_ms``) so the trial
+driver can sum builder spend. ``input_tokens`` is the CLI's uncached input;
+``cached_input_tokens`` adds its cache reads and cache writes.
 """
 
 from __future__ import annotations
@@ -87,7 +89,8 @@ def parse_cli_output(stdout: str, elapsed_ms: int) -> tuple[str, dict[str, objec
 
     Returns:
         ``(text, usage)``, where ``usage`` has the keys ``cost_usd``,
-        ``input_tokens``, ``output_tokens``, and ``duration_ms``.
+        ``input_tokens``, ``cached_input_tokens``, ``output_tokens``, and
+        ``duration_ms``.
 
     Raises:
         None.
@@ -103,6 +106,7 @@ def parse_cli_output(stdout: str, elapsed_ms: int) -> tuple[str, dict[str, objec
         return stdout, {
             "cost_usd": None,
             "input_tokens": 0,
+            "cached_input_tokens": 0,
             "output_tokens": 0,
             "duration_ms": elapsed_ms,
         }
@@ -122,6 +126,8 @@ def parse_cli_output(stdout: str, elapsed_ms: int) -> tuple[str, dict[str, objec
     return (result if isinstance(result, str) else stdout), {
         "cost_usd": cost,
         "input_tokens": _count(tokens.get("input_tokens")) or 0,
+        "cached_input_tokens": (_count(tokens.get("cache_read_input_tokens")) or 0)
+        + (_count(tokens.get("cache_creation_input_tokens")) or 0),
         "output_tokens": _count(tokens.get("output_tokens")) or 0,
         "duration_ms": duration if duration is not None else elapsed_ms,
     }

@@ -37,6 +37,8 @@ DEFAULT_EFFORT = "medium"
 USAGE_FILE_ENV = "POLYGLOT_USAGE_FILE"
 DOCKER_USAGE_PATH = "/tmp/usage.jsonl"  # noqa: S108
 USAGE_COUNT_KEYS: tuple[str, ...] = ("input_tokens", "output_tokens", "duration_ms")
+# Optional per-call count (cache reads + writes); older agents leave it out.
+CACHED_INPUT_KEY = "cached_input_tokens"
 # Build output and tool caches left out of kept workspaces (not the submission).
 KEEP_SKIP_DIRS: frozenset[str] = frozenset(
     {
@@ -560,12 +562,14 @@ def _build_agent_env(
     return env, forward
 
 
-def _usage_line(raw: str) -> tuple[float | None, list[int]] | None:
-    """Parse one usage JSONL line into ``(cost_usd, counts)``.
+def _usage_line(raw: str) -> tuple[float | None, list[int], int | None] | None:
+    """Parse one usage JSONL line into ``(cost_usd, counts, cached_input)``.
 
-    ``counts`` follows ``USAGE_COUNT_KEYS``. Returns None when the line is not
-    a usage object with non-negative counts and a non-negative or null cost.
-    A NaN or infinite cost gives ``cost_usd`` None (unknown).
+    ``counts`` follows ``USAGE_COUNT_KEYS``; ``cached_input`` is the optional
+    ``cached_input_tokens`` count, or None when the line has none. Returns
+    None when the line is not a usage object with non-negative counts and a
+    non-negative or null cost. A NaN or infinite cost gives ``cost_usd`` None
+    (unknown).
     """
     try:
         line: object = json.loads(raw)
@@ -579,13 +583,18 @@ def _usage_line(raw: str) -> tuple[float | None, list[int]] | None:
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             return None
         counts.append(value)
+    cached = line.get(CACHED_INPUT_KEY)
+    if cached is not None and (
+        isinstance(cached, bool) or not isinstance(cached, int) or cached < 0
+    ):
+        return None
     cost = line.get("cost_usd")
     if cost is None:
-        return None, counts
+        return None, counts, cached
     if isinstance(cost, bool) or not isinstance(cost, (int, float)) or cost < 0:
         return None
     # A NaN or infinite cost is not a real amount: count the call as unknown.
-    return (float(cost) if math.isfinite(cost) else None), counts
+    return (float(cost) if math.isfinite(cost) else None), counts, cached
 
 
 def summarize_usage(usage_file: Path) -> dict[str, object] | None:
@@ -593,14 +602,16 @@ def summarize_usage(usage_file: Path) -> dict[str, object] | None:
 
     Lines that are not valid usage objects are skipped. ``cost_usd`` is null
     when any counted call had an unknown cost, because a partial sum would
-    understate spend.
+    understate spend. ``cached_input_tokens`` sums the calls that reported it
+    and is left out when none did.
 
     Args:
         usage_file: JSONL file named by ``POLYGLOT_USAGE_FILE``.
 
     Returns:
         ``{"cost_usd", "input_tokens", "output_tokens", "duration_ms",
-        "calls"}``, or None when the file is missing or holds no valid line.
+        "calls"}`` plus ``cached_input_tokens`` when a call reported it, or
+        None when the file is missing or holds no valid line.
 
     Raises:
         None.
@@ -615,6 +626,7 @@ def summarize_usage(usage_file: Path) -> dict[str, object] | None:
         return None
     totals = [0] * len(USAGE_COUNT_KEYS)
     cost_total: float | None = 0.0
+    cached_total: int | None = None
     calls = 0
     # Undecodable bytes only spoil their own line, never the whole summary.
     text = usage_file.read_text(encoding="utf-8", errors="replace")
@@ -622,18 +634,23 @@ def summarize_usage(usage_file: Path) -> dict[str, object] | None:
         parsed = _usage_line(raw) if raw.strip() else None
         if parsed is None:
             continue
-        cost, counts = parsed
+        cost, counts, cached = parsed
         calls += 1
+        if cached is not None:
+            cached_total = (cached_total or 0) + cached
         totals = [a + b for a, b in zip(totals, counts, strict=True)]
         # One unknown cost makes the trial's total unknown.
         cost_total = None if cost is None or cost_total is None else cost_total + cost
     if calls == 0:
         return None
-    return {
+    summary: dict[str, object] = {
         "cost_usd": None if cost_total is None else round(cost_total, 6),
         **dict(zip(USAGE_COUNT_KEYS, totals, strict=True)),
         "calls": calls,
     }
+    if cached_total is not None:
+        summary[CACHED_INPUT_KEY] = cached_total
+    return summary
 
 
 def record_timed_out_call(usage_file: Path, timeout_seconds: int) -> None:

@@ -1130,9 +1130,15 @@ def _cost(
         ]
     if not (run_dir / "spend.jsonl").is_file():
         lines += ["No review spend ledger (`spend.jsonl`) found.", ""]
-    lines += ["Builder usage per arm (from trial records):", ""]
-    lines += ["| Arm | Trials | Input tokens | Output tokens | Calls | Cost |"]
-    lines += ["| --- | --- | --- | --- | --- | --- |"]
+    lines += [
+        "Builder usage per arm (from trial records). Uncached input leaves out "
+        "prompt-cache reads and writes, which have their own column; trials "
+        "from before harness 2.3.0 did not record them.",
+        "",
+        "| Arm | Trials | Uncached input tokens | Cached input tokens "
+        "(cache reads + writes) | Output tokens | Calls | Cost |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
     for arm in ARMS:
         recs = [r for r in records if _str(r.get("arm")) == arm]
         usage = [_dict(r.get("usage")) for r in recs]
@@ -1141,10 +1147,21 @@ def _cost(
         calls = sum(int(_num(u.get("calls")) or 0) for u in usage)
         cost = sum(_num(u.get("cost_usd")) or 0.0 for u in usage)
         lines.append(
-            f"| {arm} | {len(recs)} | {tokens_in} | {tokens_out} | {calls} "
-            f"| {_money(cost)} |"
+            f"| {arm} | {len(recs)} | {tokens_in} | {_cached_cell(usage)} "
+            f"| {tokens_out} | {calls} | {_money(cost)} |"
         )
     return [*lines, ""]
+
+
+def _cached_cell(usage: list[Record]) -> str:
+    """Sum ``cached_input_tokens``, saying how many trials recorded it."""
+    known = [n for u in usage if (n := _num(u.get("cached_input_tokens"))) is not None]
+    if not known:
+        return NOT_RECORDED
+    total = int(sum(known))
+    if len(known) == len(usage):
+        return str(total)
+    return f"{total} ({len(known)} of {len(usage)} trials)"
 
 
 def _mixed_instructions(records: list[Record]) -> list[tuple[str, str, int]]:

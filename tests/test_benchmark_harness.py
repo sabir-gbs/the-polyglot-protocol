@@ -169,6 +169,17 @@ def test_record_accepts_usage_and_edge_cases_fields() -> None:
     inverted = {**filled, "edge_cases": {"passed": 3, "total": 2}}
     assert any("edge_cases" in e for e in grader.validate_record_invariants(inverted))
 
+    # Harness 2.3.0 adds the optional cached input count.
+    cached = {**filled, "usage": {**USAGE_LINE, "calls": 1, "cached_input_tokens": 9}}
+    assert grader.validate_record_invariants(cached) == []
+    bad_cached = {
+        **filled,
+        "usage": {**USAGE_LINE, "calls": 1, "cached_input_tokens": -1},
+    }
+    assert any("usage" in e for e in grader.validate_record_invariants(bad_cached))
+    extra = {**filled, "usage": {**USAGE_LINE, "calls": 1, "surprise": 1}}
+    assert any("usage" in e for e in grader.validate_record_invariants(extra))
+
 
 # --- claude-trial-agent.py --------------------------------------------------
 
@@ -186,7 +197,12 @@ def test_trial_agent_writes_usage_line_and_prints_result(
     cli_json = {
         "result": "done",
         "total_cost_usd": 0.12,
-        "usage": {"input_tokens": 10, "output_tokens": 5},
+        "usage": {
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "cache_read_input_tokens": 700,
+            "cache_creation_input_tokens": 300,
+        },
         "duration_ms": 900,
     }
     _make_executable(
@@ -214,7 +230,10 @@ def test_trial_agent_writes_usage_line_and_prints_result(
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "done"
     lines = usage_file.read_text(encoding="utf-8").splitlines()
-    assert [json.loads(line) for line in lines] == [USAGE_LINE]
+    # Cached input (reads and writes) is kept apart from uncached input.
+    assert [json.loads(line) for line in lines] == [
+        {**USAGE_LINE, "cached_input_tokens": 1000}
+    ]
     argv = json.loads(argv_log.read_text(encoding="utf-8"))
     assert argv[argv.index("--effort") + 1] == "medium"
     assert argv[argv.index("--output-format") + 1] == "json"
@@ -250,6 +269,7 @@ def test_trial_agent_survives_unparsable_cli_output(tmp_path: Path) -> None:
     line = json.loads(usage_file.read_text(encoding="utf-8"))
     assert line["cost_usd"] is None
     assert (line["input_tokens"], line["output_tokens"]) == (0, 0)
+    assert line["cached_input_tokens"] == 0
     assert isinstance(line["duration_ms"], int)
     assert line["duration_ms"] >= 0
 
@@ -542,8 +562,9 @@ def test_suite_parser_defaults_for_timeout_and_effort() -> None:
 
 
 def test_harness_version_marks_usage_and_edge_case_fields() -> None:
-    # Records with ``usage`` and ``edge_cases`` come from harness 2.2.0 or later.
-    assert grader.HARNESS_VERSION == "2.2.0"
+    # Records with ``usage`` and ``edge_cases`` come from harness 2.2.0 or
+    # later; ``usage.cached_input_tokens`` from 2.3.0 or later.
+    assert grader.HARNESS_VERSION == "2.3.0"
 
 
 def _priced_agent(tmp_path: Path, cost: float) -> Path:
@@ -708,3 +729,39 @@ def test_suite_budget_check_fails_closed_on_a_nan_total(tmp_path: Path) -> None:
 
     with pytest.raises(ab_suite.BudgetReachedError):
         ab_suite._check_budget(NanSpend, [tmp_path], 50.0, 1.0, "t:seed-0")
+
+
+def test_usage_summary_sums_cached_input_when_calls_report_it(tmp_path: Path) -> None:
+    usage_file = tmp_path / "usage.jsonl"
+    lines = [
+        {**USAGE_LINE, "cached_input_tokens": 1000},
+        {**USAGE_LINE, "cached_input_tokens": 500},
+        USAGE_LINE,  # a call that did not report it (e.g. killed by timeout)
+    ]
+    usage_file.write_text("".join(json.dumps(x) + "\n" for x in lines))
+    usage = trial_driver.summarize_usage(usage_file)
+    assert usage is not None
+    assert usage["cached_input_tokens"] == 1500
+    assert usage["input_tokens"] == 30
+    assert (
+        grader.validate_record_invariants({**_reference_record(), "usage": usage}) == []
+    )
+
+
+def test_usage_summary_leaves_cached_input_out_when_no_call_reports_it(
+    tmp_path: Path,
+) -> None:
+    usage_file = tmp_path / "usage.jsonl"
+    usage_file.write_text(json.dumps(USAGE_LINE) + "\n")
+    usage = trial_driver.summarize_usage(usage_file)
+    assert usage is not None
+    assert "cached_input_tokens" not in usage
+
+
+def test_usage_line_with_a_bad_cached_count_is_skipped(tmp_path: Path) -> None:
+    usage_file = tmp_path / "usage.jsonl"
+    lines = [{**USAGE_LINE, "cached_input_tokens": -5}, USAGE_LINE]
+    usage_file.write_text("".join(json.dumps(x) + "\n" for x in lines))
+    usage = trial_driver.summarize_usage(usage_file)
+    assert usage is not None
+    assert usage["calls"] == 1

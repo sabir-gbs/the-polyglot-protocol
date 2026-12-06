@@ -31,7 +31,7 @@ from typing import NotRequired, TypedDict, TypeGuard
 
 ROOT = Path(__file__).resolve().parents[1]
 EVALS_DIR = ROOT / "evals" / "tasks"
-HARNESS_VERSION = "2.2.0"
+HARNESS_VERSION = "2.3.0"
 
 
 def load_expected_eval_tasks(root: Path = ROOT) -> frozenset[str]:
@@ -90,6 +90,8 @@ class Usage(TypedDict):
     output_tokens: int
     duration_ms: int
     calls: int
+    # Cache reads + writes; harness 2.3.0 and later, when the agent reports it.
+    cached_input_tokens: NotRequired[int]
 
 
 class EvalRecord(TypedDict):
@@ -1089,6 +1091,7 @@ ALLOWED_RECORD_KEYS: frozenset[str] = REQUIRED_RECORD_KEYS | {
 USAGE_KEYS: frozenset[str] = frozenset(
     {"cost_usd", "input_tokens", "output_tokens", "duration_ms", "calls"}
 )
+OPTIONAL_USAGE_KEYS: frozenset[str] = frozenset({"cached_input_tokens"})
 VALID_ISOLATION: frozenset[str | None] = frozenset(
     {None, "home", "cli-native", "docker"}
 )
@@ -1201,15 +1204,21 @@ def _validate_usage(usage: object) -> list[str]:
     """Validate the optional ``usage`` object (``None`` is allowed)."""
     if usage is None:
         return []
-    if not isinstance(usage, dict) or set(usage.keys()) != USAGE_KEYS:
-        return [f"usage keys must be exactly {sorted(USAGE_KEYS)}"]
+    if not isinstance(usage, dict) or not (
+        USAGE_KEYS <= set(usage.keys()) <= USAGE_KEYS | OPTIONAL_USAGE_KEYS
+    ):
+        return [
+            f"usage keys must be {sorted(USAGE_KEYS)}, optionally with "
+            f"{sorted(OPTIONAL_USAGE_KEYS)}"
+        ]
     errors: list[str] = []
     cost = usage["cost_usd"]
     if cost is not None and (
         isinstance(cost, bool) or not isinstance(cost, (int, float)) or cost < 0
     ):
         errors.append("usage.cost_usd must be a number >= 0 or null")
-    for key in ("input_tokens", "output_tokens", "duration_ms", "calls"):
+    counted = ("input_tokens", "output_tokens", "duration_ms", "calls")
+    for key in (*counted, *sorted(OPTIONAL_USAGE_KEYS & set(usage.keys()))):
         if not _is_count(usage[key]):
             errors.append(f"usage.{key} must be an integer >= 0")
     return errors

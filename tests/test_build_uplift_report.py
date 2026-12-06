@@ -815,3 +815,28 @@ def test_rerun_kit_prints_the_full_rebuild_command(tmp_path: Path) -> None:
     # rebuilds the same bytes.
     assert "`mappings.jsonl`" in kit
     assert "blind/` present" not in kit
+
+
+def test_builder_usage_shows_cached_input_in_its_own_column(tmp_path: Path) -> None:
+    rows = _base_records()  # 4 trials per arm, 100 uncached input tokens each
+    for row in rows:
+        if row["arm"] == "treatment":
+            usage = dict(row["usage"])  # type: ignore[call-overload]
+            usage["cached_input_tokens"] = 2500
+            row["usage"] = usage
+    text = _build(_make_run(tmp_path, rows))
+    assert (
+        "| Arm | Trials | Uncached input tokens | Cached input tokens "
+        "(cache reads + writes) | Output tokens | Calls | Cost |"
+    ) in text
+    assert "| baseline | 4 | 400 | not recorded | 200 | 8 | $2.00 |" in text
+    assert "| treatment | 4 | 400 | 10000 | 200 | 8 | $2.00 |" in text
+
+
+def test_builder_cached_input_recorded_for_some_trials_says_so(tmp_path: Path) -> None:
+    rows = _base_records()
+    usage = dict(rows[0]["usage"])  # type: ignore[call-overload]
+    usage["cached_input_tokens"] = 70
+    rows[0]["usage"] = usage  # t1-s1 baseline only
+    text = _build(_make_run(tmp_path, rows))
+    assert "| baseline | 4 | 400 | 70 (1 of 4 trials) | 200 | 8 | $2.00 |" in text

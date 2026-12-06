@@ -293,8 +293,9 @@ mappings, and the raw `reviews/` answers stay local: git and
   CI (`--verify-self --strict`) where Go, JDK 21, .NET 10 SDK, and PostgreSQL 16
   are installed. The `docker-eval-matrix` CI job verified all `18` tasks of
   `main` (`01`–`13`, `19`–`21`) in strict mode (zero `BLOCKED`) at commit
-  `41c31c5`, harness `2.1.0`. Tasks `14`–`18` and harness `2.2.0` (records
-  with `usage` and `edge_cases`) have not run in CI yet.
+  `41c31c5`, harness `2.1.0`. Tasks `14`–`18` and harnesses `2.2.0` (records
+  with `usage` and `edge_cases`) and `2.3.0` (`usage.cached_input_tokens`)
+  have not run in CI yet.
 - **Live LLM A/B Pilot Results ([evals/results/haiku-5-5-pilot.jsonl](../../evals/results/haiku-5-5-pilot.jsonl))**
   (exploratory only: one seed per task, below the `>= 5` paired-trial bar for
   publishing uplift; recorded before harness `2.1.0`, so the records do not

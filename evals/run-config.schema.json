@@ -102,6 +102,11 @@
       "properties": {
         "cost_usd": { "type": ["number", "null"], "minimum": 0 },
         "input_tokens": { "type": "integer", "minimum": 0 },
+        "cached_input_tokens": {
+          "description": "Cache reads plus cache writes (harness 2.3.0 and later); left out when the agent does not report it.",
+          "type": "integer",
+          "minimum": 0
+        },
         "output_tokens": { "type": "integer", "minimum": 0 },
         "duration_ms": { "type": "integer", "minimum": 0 },
         "calls": { "type": "integer", "minimum": 0 }
