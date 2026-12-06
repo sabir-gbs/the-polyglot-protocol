@@ -151,8 +151,9 @@ The limits below are for a debug build (`cargo build`, without `--release`).
   process runs with its address space limited to 512 MiB (as set by
   `ulimit -v 524288`). If an allocation fails under that limit, the run fails.
 - Two files of 100,000 lines each (lines of under 100 bytes) that have little
-  in common: at most 10% of the lines of each file also occur anywhere in the
-  other file, so the minimal diff removes and adds almost every line. Within
+  in common: at most 10% of the lines of each file (counting every line,
+  repeats included) also occur anywhere in the other file, so the minimal
+  diff removes and adds almost every line. Within
   10 seconds, under the same 512 MiB address-space limit.
 
 All these limits apply to the whole run of the built debug binary, from start
