@@ -874,3 +874,23 @@ def test_containment_not_recorded_is_stated_without_a_banner(tmp_path: Path) -> 
     text = _build(_make_run(tmp_path))
     assert "UNCONTAINED" not in text
     assert "Builder containment: not recorded (8 trials)." in text
+
+
+def _errored_reviews_section(text: str) -> str:
+    """Return the body of the report's "Invalid or errored reviews" section."""
+    body = text.split("### Invalid or errored reviews", 1)[1]
+    return body.split("###", 1)[0]
+
+
+def test_launch_error_retried_by_a_rerun_is_not_listed(tmp_path: Path) -> None:
+    run = _make_run(tmp_path)
+    scores = {"A": dict.fromkeys(CRITERIA, 4), "B": dict.fromkeys(CRITERIA, 2)}
+    retried = _review("t1-s1", "auditor_b", None, status="LAUNCH_ERROR")
+    still_failing = _review("t1-s2", "auditor_b", None, status="LAUNCH_ERROR")
+    _write_jsonl(
+        run / "reviews.jsonl",
+        [retried, still_failing, _review("t1-s1", "auditor_b", scores)],
+    )
+    section = _errored_reviews_section(_build(run))
+    assert "t1-s1" not in section
+    assert "t1-s2 auditor_b: LAUNCH_ERROR" in section

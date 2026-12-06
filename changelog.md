@@ -17,6 +17,14 @@ remediation PRD.
   unless `--allow-host-repo-access` is passed; records carry
   `host_repo_access` (harness `2.4.0`) and the report flags uncontained
   trials.
+- `CRIT-02`: launch and login failures stop the run instead of corrupting
+  it. A builder that never reaches a model on attempt 0 raises a
+  `launch_error` crash (no repairs, no `FAIL` record); `run-ab-suite.py`
+  stops with exit 4 and a clear message, and `--continue-on-crash` logs other
+  crashed trials and runs the rest. `review-pairs.py` charges such a reviewer
+  call $0.00, saves it as `LAUNCH_ERROR`, stops with exit 4, and retries it on
+  a rerun. The profile's builder command uses `{repo_root}` so it starts from
+  any workspace.
 
 ## Unreleased: protocol uplift benchmark
 

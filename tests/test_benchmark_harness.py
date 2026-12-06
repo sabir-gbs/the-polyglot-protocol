@@ -1055,3 +1055,286 @@ def test_trial_cli_accepts_sandbox_isolation(tmp_path: Path) -> None:
     row = json.loads(out.read_text(encoding="utf-8"))
     assert row["isolation"] == "sandbox"
     assert row["host_repo_access"] is False
+
+
+# --- CRIT-02: builder launch and login failures -------------------------------
+
+PROFILE_PATH = REPO_ROOT / "profiles" / "uplift-benchmark.md"
+NOT_LOGGED_IN = "Not logged in · Please run /login"
+ZERO_USAGE_LINE = {
+    "cost_usd": 0,
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "duration_ms": 80,
+}
+LAUNCH_FAILURE_BODIES = {
+    "exit-127": "import sys\nsys.exit(127)\n",
+    "not-logged-in": (
+        f"import sys\nprint({NOT_LOGGED_IN!r}, file=sys.stderr)\nsys.exit(1)\n"
+    ),
+    "zero-usage-then-exit-1": (
+        "import json, os, sys\n"
+        "with open(os.environ['POLYGLOT_USAGE_FILE'], 'a') as fh:\n"
+        f"    fh.write(json.dumps({ZERO_USAGE_LINE!r}) + '\\n')\n"
+        f"print({NOT_LOGGED_IN!r}, file=sys.stderr)\n"
+        "sys.exit(1)\n"
+    ),
+}
+LAUNCH_FAILURE_CASES = ("missing-binary", "missing-script", *LAUNCH_FAILURE_BODIES)
+
+
+def _launch_failure_cmd(tmp_path: Path, case: str) -> str:
+    """Return an agent command that fails before any model call is made."""
+    if case == "missing-binary":
+        return str(tmp_path / "no-such-agent")
+    if case == "missing-script":
+        return f"{sys.executable} {tmp_path / 'no-such-agent.py'}"
+    agent = tmp_path / f"{case}.py"
+    agent.write_text(LAUNCH_FAILURE_BODIES[case], encoding="utf-8")
+    return f"{sys.executable} {agent}"
+
+
+def _count_agent_calls(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Count real agent launches by wrapping ``_invoke_agent``; return the log."""
+    calls: list[int] = []
+    real = trial_driver._invoke_agent
+
+    def counting(*args: object, **kwargs: object) -> object:
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(trial_driver, "_invoke_agent", counting)
+    return calls
+
+
+@pytest.mark.parametrize("case", LAUNCH_FAILURE_CASES)
+def test_builder_launch_failure_aborts_on_attempt_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    calls = _count_agent_calls(monkeypatch)
+    with pytest.raises(trial_driver.TrialCrashedError) as info:
+        trial_driver.run_single_trial(
+            SQL_TASK,
+            "baseline",
+            _launch_failure_cmd(tmp_path, case),
+            model_id="mock-model",
+            provider="local-test",
+            max_repairs=3,
+            root=REPO_ROOT,
+        )
+    assert info.value.launch_error is True
+    assert len(calls) == 1  # no repair attempt after a launch failure
+    assert "launch" in str(info.value)
+    assert "attempt 0" in str(info.value)
+
+
+def test_trial_cli_writes_no_record_for_a_launch_failure(tmp_path: Path) -> None:
+    out = tmp_path / "records.jsonl"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "run-trial.py"),
+            "--task",
+            SQL_TASK,
+            "--arm",
+            "baseline",
+            "--agent-cmd",
+            _launch_failure_cmd(tmp_path, "exit-127"),
+            "--model-id",
+            "mock-model",
+            "--provider",
+            "local-test",
+            "--out",
+            str(out),
+        ],
+        capture_output=True,
+        text=True,
+        cwd=REPO_ROOT,
+        timeout=600,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert not out.exists()
+    assert "launch" in proc.stderr
+    assert "Traceback" not in proc.stderr
+
+
+def test_profile_builder_command_runs_from_any_workspace(tmp_path: Path) -> None:
+    validator = load_script("validate-workspace.py")
+    data = validator.extract_profile_json(PROFILE_PATH.read_text(encoding="utf-8"))
+    template = data["harnesses"]["claude-builder"]["command"]
+    assert template.startswith("python3 {repo_root}/scripts/claude-trial-agent.py ")
+    argv = trial_driver._format_agent_command(
+        template,
+        workspace=tmp_path,
+        prompt=tmp_path / "PROMPT.md",
+        feedback=tmp_path / "feedback.txt",
+        attempt=0,
+        model="claude-haiku-5-5",
+        repo_root=REPO_ROOT,
+    )
+    assert argv[1] == str(REPO_ROOT / "scripts" / "claude-trial-agent.py")
+    assert argv[argv.index("--model") + 1] == "claude-haiku-5-5"
+    proc = subprocess.run(
+        [*argv, "--help"],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "--model" in proc.stdout
+
+
+def _seed_zero_crash_agent(tmp_path: Path) -> Path:
+    """Write an agent whose seed-0 trials crash the grader after a clean exit.
+
+    It leaves a file whose name is not valid UTF-8 in the workspace, which the
+    grader cannot encode: a real trial crash that is not a launch failure.
+    """
+    agent = tmp_path / "seed_zero_crash_agent.py"
+    agent.write_text(
+        "import os\n"
+        "if os.environ.get('EVAL_SEED') == '0':\n"
+        "    with open(os.fsencode('sql') + b'/bad\\xff.sql', 'w') as fh:\n"
+        "        fh.write('select 1;\\n')\n",
+        encoding="utf-8",
+    )
+    return agent
+
+
+def _jsonl_rows(path: Path) -> list[dict[str, object]]:
+    """Return the rows of a JSONL file, or ``[]`` when it does not exist."""
+    if not path.is_file():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.mark.parametrize("extra", [(), ("--continue-on-crash",)])
+def test_suite_aborts_on_a_builder_launch_failure(
+    tmp_path: Path, extra: tuple[str, ...]
+) -> None:
+    run = tmp_path / "run"
+    proc = _run_suite_cli(
+        run,
+        "--agent-cmd",
+        _launch_failure_cmd(tmp_path, "missing-script"),
+        "--seeds",
+        "0",
+        "1",
+        *extra,
+    )
+    assert proc.returncode == 4, proc.stderr
+    assert "Traceback" not in proc.stderr
+    assert "launch" in proc.stderr
+    assert "records.crashed.jsonl" in proc.stderr
+    assert _jsonl_rows(run / "records.jsonl") == []  # no fake FAIL rows
+    crashed = _jsonl_rows(run / "records.crashed.jsonl")
+    assert len(crashed) == 1  # stopped at the first of four trials
+    assert crashed[0]["launch_error"] is True
+
+
+def test_suite_stops_on_a_trial_crash_without_continue_flag(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    agent = _seed_zero_crash_agent(tmp_path)
+    proc = _run_suite_cli(
+        run, "--agent-cmd", f"{sys.executable} {agent}", "--seeds", "0", "1"
+    )
+    assert proc.returncode == 4, proc.stderr
+    assert "Traceback" not in proc.stderr
+    assert "--continue-on-crash" in proc.stderr
+    crashed = _jsonl_rows(run / "records.crashed.jsonl")
+    assert len(crashed) == 1
+    assert crashed[0]["launch_error"] is False
+
+
+def test_suite_continue_on_crash_finishes_the_other_trials(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    agent = _seed_zero_crash_agent(tmp_path)
+    proc = _run_suite_cli(
+        run,
+        "--agent-cmd",
+        f"{sys.executable} {agent}",
+        "--seeds",
+        "0",
+        "1",
+        "--continue-on-crash",
+    )
+    assert proc.returncode == 4, proc.stderr
+    assert "Traceback" not in proc.stderr
+    records = _jsonl_rows(run / "records.jsonl")
+    assert sorted((r["seed"], r["arm"]) for r in records) == [
+        (1, "baseline"),
+        (1, "treatment"),
+    ]
+    crashed = _jsonl_rows(run / "records.crashed.jsonl")
+    assert sorted((c["seed"], c["arm"]) for c in crashed) == [
+        (0, "baseline"),
+        (0, "treatment"),
+    ]
+    assert all(c["launch_error"] is False for c in crashed)
+    assert json.loads(proc.stdout)["crashed_trials"] == 2
+
+
+def test_launch_failure_rule_excludes_timeouts_edits_and_model_output() -> None:
+    rule = trial_driver.is_launch_failure
+    paid = {"cost_usd": 0.02, "output_tokens": 0}
+    answered = {"cost_usd": 0.0, "output_tokens": 5}
+    free = {"cost_usd": 0, "output_tokens": 0}
+    unknown_cost = {"cost_usd": None, "output_tokens": 0}
+    assert rule(exit_code=1, timed_out=False, workspace_changed=False, usage=None)
+    assert rule(exit_code=127, timed_out=False, workspace_changed=False, usage=free)
+    assert rule(
+        exit_code=1, timed_out=False, workspace_changed=False, usage=unknown_cost
+    )
+    assert not rule(exit_code=0, timed_out=False, workspace_changed=False, usage=None)
+    assert not rule(exit_code=None, timed_out=True, workspace_changed=False, usage=None)
+    assert not rule(exit_code=1, timed_out=False, workspace_changed=True, usage=None)
+    assert not rule(exit_code=1, timed_out=False, workspace_changed=False, usage=paid)
+    assert not rule(
+        exit_code=1, timed_out=False, workspace_changed=False, usage=answered
+    )
+
+
+REAL_ATTEMPT_BODIES = {
+    "timeout": "import time\ntime.sleep(30)\n",
+    "edit-then-exit-1": (
+        "import sys\nopen('sql/up.sql', 'a').write('-- edited\\n')\nsys.exit(1)\n"
+    ),
+    "model-output-then-exit-1": (
+        "import json, os, sys\n"
+        "with open(os.environ['POLYGLOT_USAGE_FILE'], 'a') as fh:\n"
+        "    fh.write(json.dumps({'cost_usd': 0.01, 'input_tokens': 50,"
+        " 'output_tokens': 7, 'duration_ms': 300}) + '\\n')\n"
+        "sys.exit(1)\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(REAL_ATTEMPT_BODIES))
+def test_real_model_attempt_continues_into_repair(tmp_path: Path, case: str) -> None:
+    counter = tmp_path / "calls.txt"
+    agent = tmp_path / "agent.py"
+    # Only attempt 0 misbehaves; the repair attempt exits cleanly.
+    agent.write_text(
+        "import os, sys\n"
+        f"with open({str(counter)!r}, 'a') as fh:\n"
+        "    fh.write(os.environ['EVAL_ATTEMPT'] + '\\n')\n"
+        "if os.environ['EVAL_ATTEMPT'] != '0':\n"
+        "    sys.exit(0)\n" + REAL_ATTEMPT_BODIES[case],
+        encoding="utf-8",
+    )
+    record = trial_driver.run_single_trial(
+        SQL_TASK,
+        "baseline",
+        f"{sys.executable} {agent}",
+        model_id="mock-model",
+        provider="local-test",
+        max_repairs=1,
+        agent_timeout_seconds=2,
+        root=REPO_ROOT,
+    )
+    assert counter.read_text(encoding="utf-8").split() == ["0", "1"]
+    assert record["repair_iterations"] == 1
+    assert record["overall_status"] == "FAIL"

@@ -235,7 +235,7 @@ workflow doc (a lean install leaves it out); the model stack is in [`uplift-benc
 
 ```sh
 python3 scripts/run-ab-suite.py --tasks <ids> --arms baseline treatment --seeds 0 1 2 \
-  --agent-cmd "python3 $PWD/scripts/claude-trial-agent.py --model claude-haiku-5-5 --effort medium" \
+  --agent-cmd "python3 {repo_root}/scripts/claude-trial-agent.py --model {model} --effort medium" \
   --model-id claude-haiku-5-5 --provider anthropic --cohort small-fast --effort medium \
   --isolation sandbox --agent-timeout-seconds 900 \
   --out evals/results/<run>/records.jsonl --keep-workspaces evals/results/<run>/workspaces \
@@ -247,6 +247,18 @@ python3 scripts/review-pairs.py --run-dir "$PWD/evals/results/<run>" --budget-us
 python3 scripts/build-uplift-report.py --run-dir evals/results/<run> \
   --builder-effort medium --timeout-seconds 900 --budget-run-dirs <earlier run dirs>
 ```
+
+The builder runs inside its trial workspace, so `--agent-cmd` names repository
+scripts as `{repo_root}/scripts/...`; `{model}` is the `--model-id` value.
+A builder that fails before reaching a model on its first attempt (it cannot
+start, or exits non-zero with no edit, no output tokens and no spend, as when
+it is not logged in) stops the suite with exit 4 instead of being graded
+`FAIL`; the trial goes to `records.crashed.jsonl` with `launch_error: true`.
+Any other trial crash also stops the suite with exit 4, unless
+`--continue-on-crash` logs it there and runs the remaining trials (the suite
+still exits 4). `review-pairs.py` treats a reviewer CLI that cannot start or
+log in the same way: it charges $0.00, saves a `LAUNCH_ERROR` row, and stops
+with exit 4; a rerun keeps finished reviews and retries that one.
 
 Rerunning the measure step skips trials that already have a row in
 `measurements.jsonl` and measures only new ones; delete a trial's rows to
@@ -301,10 +313,10 @@ blinded `blind/` copies, and the raw `reviews/` answers stay local: git and
   data marked every trial dirty, and a harness-only commit mid-run split the
   records into two SHAs. The report now checks `instructions_sha256` per task
   and arm instead, and the pilot's protocol text was the same throughout.
-- Let the suite record a crashed trial and continue instead of stopping.
-- Abort on agent launch or login failures instead of grading them as `FAIL`.
-  In `review-pairs`, a failed launch is charged the $3 unknown-cost ceiling
-  and saved as `ERROR`, so a resume never retries that pair.
+- Done: the suite can record a crashed trial and continue
+  (`--continue-on-crash`), and a builder or reviewer launch or login failure
+  now stops the run instead of being graded `FAIL` or charged the $3
+  unknown-cost ceiling; a rerun retries the failed review.
 - Done: the pilot ran in `cli-native` mode, where the builder could read every
   task's `reference/` and `hidden-tests/` (the pilot submissions show no
   copying: similarity to the reference 0.03 to 0.43). The suite now defaults

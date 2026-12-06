@@ -710,6 +710,25 @@ def _leak_section(
     return lines
 
 
+def _unretried(reviews: list[Record]) -> list[Record]:
+    """Drop ``LAUNCH_ERROR`` reviews that a later rerun retried.
+
+    ``review-pairs.py`` retries a review whose CLI never reached a model, so a
+    later row for the same pair and role replaces it. A launch error with no
+    later row is kept.
+    """
+    last = {
+        (_str(review.get("pair_id")), _str(review.get("role"))): index
+        for index, review in enumerate(reviews)
+    }
+    return [
+        review
+        for index, review in enumerate(reviews)
+        if _str(review.get("status")) != "LAUNCH_ERROR"
+        or last[(_str(review.get("pair_id")), _str(review.get("role")))] == index
+    ]
+
+
 def _ok_reviews(reviews: list[Record], roles: tuple[str, ...]) -> list[Record]:
     """Return ``OK`` reviews whose role is in ``roles``."""
     return [
@@ -1297,7 +1316,7 @@ def _limits(
     bad = sorted(
         f"{_str(r.get('pair_id'))} {_str(r.get('role'))}: {_str(r.get('status'))} "
         f"after {r.get('attempts')} attempt(s)"
-        for r in reviews
+        for r in _unretried(reviews)
         if _str(r.get("status")) not in {"OK", "LEAK"}
     )
     lines += [f"- {entry}" for entry in bad] if bad else ["None."]

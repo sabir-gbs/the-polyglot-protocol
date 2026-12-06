@@ -12,7 +12,7 @@ live only in this file.
   "name": "uplift-benchmark",
   "harnesses": {
     "claude-builder": {
-      "command": "python3 scripts/claude-trial-agent.py --model {model} --effort medium",
+      "command": "python3 {repo_root}/scripts/claude-trial-agent.py --model {model} --effort medium",
       "roles": ["worker"]
     },
     "codex-high": {
@@ -64,7 +64,10 @@ independence. The judge's agreement tags `sol-only` and `opus-only` name
 
 ## Command Placeholders
 
-`{model}` is the model identifier from `fallback`. `{prompt_file}` is the file
+`{model}` is the model identifier from `fallback`. The builder command runs
+in its trial workspace, so it names the adapter as
+`{repo_root}/scripts/claude-trial-agent.py`; `scripts/run-trial.py` fills
+`{repo_root}` with the repository root and `{model}` with `--model-id`. `{prompt_file}` is the file
 holding the rendered review prompt, fed on standard input. `{output_file}` is
 where Codex writes its final answer (`-o`); Claude Code prints a JSON object
 whose `result` field holds the answer. `{workdir}` is a private copy of the

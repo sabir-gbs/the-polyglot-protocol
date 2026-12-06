@@ -11,6 +11,7 @@ import argparse
 import json
 import re
 import shutil
+import subprocess
 import sys
 import time
 from collections.abc import Callable
@@ -1120,3 +1121,143 @@ def test_progress_lines_are_flushed_per_pair(monkeypatch: pytest.MonkeyPatch) ->
         "p:seed-0: judge=OK\n",
         "p:seed-0: judge=OK\np:1: judge=OK\n",
     ]
+
+
+# --------------------------------------------------------------------------- #
+# CRIT-02: reviewer launch and login failures
+# --------------------------------------------------------------------------- #
+
+# Trimmed from a real ``claude -p --output-format json`` run without a login.
+NOT_LOGGED_IN_JSON = json.dumps(
+    {
+        "type": "result",
+        "subtype": "success",
+        "is_error": True,
+        "api_error": "no_credential",
+        "result": "Not logged in · Please run /login",
+        "total_cost_usd": 0,
+        "usage": {
+            "input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "output_tokens": 0,
+        },
+        "duration_ms": 81,
+    }
+)
+SECOND_PAIR_ID = "t1-demo:seed-1"
+
+
+def _add_second_pair(harness: Harness) -> None:
+    """Copy the harness pair to a second pair, ``seed-1``, in the run dir."""
+    run_dir = harness.run_dir
+    shutil.copytree(
+        run_dir / "workspaces" / TASK_ID / PAIR_ID,
+        run_dir / "workspaces" / TASK_ID / SECOND_PAIR_ID,
+    )
+    for name in ("records.jsonl", "measurements.jsonl"):
+        path = run_dir / name
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        extra = [{**row, "pair_id": SECOND_PAIR_ID, "seed": 1} for row in rows]
+        Harness._write_jsonl(path, rows + extra)
+
+
+def _run_review_cli(
+    harness: Harness, bin_dir: Path
+) -> subprocess.CompletedProcess[str]:
+    """Run ``scripts/review-pairs.py`` as a real subprocess with ``bin_dir`` CLIs.
+
+    ``PATH`` holds only ``bin_dir`` and the interpreter's folder, so a host
+    ``claude`` or ``codex`` can never stand in for a missing stub.
+    """
+    env = {
+        "PATH": f"{bin_dir}:{Path(sys.executable).parent}",
+        "STUB_DIR": str(harness.stub_dir),
+        "HOME": str(harness.stub_dir),
+    }
+    return subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "review-pairs.py"),
+            "--run-dir",
+            str(harness.run_dir),
+            "--profile",
+            str(PROFILE),
+            "--budget-usd",
+            "50",
+            "--tasks-dir",
+            str(harness.tasks_dir),
+            "--codex-usd-per-mtok-in",
+            "2",
+            "--codex-usd-per-mtok-out",
+            "10",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=600,
+        check=False,
+    )
+
+
+def test_missing_reviewer_binary_is_free_aborts_and_resumes(
+    harness: Harness, tmp_path: Path
+) -> None:
+    _add_second_pair(harness)
+    full_bin = tmp_path / "bin"
+    codex_only = tmp_path / "bin-codex-only"
+    codex_only.mkdir()
+    (codex_only / "codex").symlink_to(full_bin / "codex")
+
+    first = _run_review_cli(harness, codex_only)
+    assert first.returncode == 4, first.stderr
+    assert "Traceback" not in first.stderr
+    assert "launch" in first.stderr
+    auditor_b = harness.roles["auditor_b"].model
+    charges = [e for e in harness.spend() if e["model_id"] == auditor_b]
+    assert [e["cost_usd"] for e in charges] == [0.0]  # not the $3 ceiling
+    assert all(e["estimated"] is False for e in charges)
+    statuses = {(r["pair_id"], r["role"]): r["status"] for r in harness.reviews()}
+    assert statuses[(PAIR_ID, "auditor_b")] == "LAUNCH_ERROR"
+    # The run stopped: no judge on the first pair, nothing on the second.
+    assert (PAIR_ID, "judge") not in statuses
+    assert all(pair != SECOND_PAIR_ID for pair, _role in statuses)
+    assert not (harness.run_dir / "blind" / SECOND_PAIR_ID).exists()
+
+    second = _run_review_cli(harness, full_bin)
+    assert second.returncode == 0, second.stderr
+    latest = {(r["pair_id"], r["role"]): r["status"] for r in harness.reviews()}
+    for pair in (PAIR_ID, SECOND_PAIR_ID):
+        for role in ("auditor_a", "auditor_b", "judge"):
+            assert latest[(pair, role)] == "OK", (pair, role)
+    # The finished auditor_a review of the first pair was reused, not rerun.
+    assert len(harness.calls_for("auditor_a")) == 2
+    assert len(harness.calls_for("auditor_b")) == 2
+
+
+def test_not_logged_in_reviewer_is_a_free_launch_error(harness: Harness) -> None:
+    harness.set_raw("auditor_b", NOT_LOGGED_IN_JSON)
+    harness.set_value("exit", "auditor_b", 1)
+    assert harness.run() == 4
+    assert len(harness.calls_for("auditor_b")) == 1  # not retried
+    record = harness.review("auditor_b")
+    assert record["status"] == "LAUNCH_ERROR"
+    assert record["cost_usd"] == 0.0
+    charges = [e for e in harness.spend() if e["role"] == "auditor_b"]
+    assert [e["cost_usd"] for e in charges] == [0.0]
+    assert harness.calls_for("judge") == []
+
+
+def test_launch_failure_rule_keeps_model_errors_as_errors() -> None:
+    mod = _mod()
+    usage = mod.CallUsage
+    free = usage(0.0, {"input": 0, "output": 0}, estimated=False)
+    unknown = usage(None, None, estimated=True)
+    paid = usage(0.01, {"input": 1200, "output": 0}, estimated=False)
+    assert mod.is_launch_failure(127, "", unknown)
+    assert mod.is_launch_failure(1, NOT_LOGGED_IN_JSON, free)
+    assert mod.is_launch_failure(2, "sh: 1: claude: not found\n", unknown)
+    assert not mod.is_launch_failure(0, "", unknown)
+    assert not mod.is_launch_failure(1, '{"type": "thread.started"}\n', unknown)
+    assert not mod.is_launch_failure(1, "{}", paid)
+    assert not mod.is_launch_failure(None, "", unknown)  # a timeout

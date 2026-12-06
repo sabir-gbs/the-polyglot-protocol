@@ -10,8 +10,8 @@ submission of the same task and seed), this script:
    edge-case counts, and measurements, labelled ``A`` and ``B`` only;
 3. runs the judge on both auditor reviews;
 4. parses every answer against its line contract, retries a broken answer
-   once, and records the result in ``reviews.jsonl`` (``OK``, ``INVALID``, or
-   ``ERROR``); raw answers go under ``reviews/``;
+   once, and records the result in ``reviews.jsonl`` (``OK``, ``INVALID``,
+   ``ERROR``, or ``LAUNCH_ERROR``); raw answers go under ``reviews/``;
 5. appends the cost of every model call to ``spend.jsonl`` and refuses the
    next call once the campaign total reaches ``--budget-usd``. The campaign
    total (``scripts/uplift-spend.py``) covers builder spend in the records,
@@ -32,11 +32,17 @@ The contracts are defined in ``evals/review/auditor-prompt.md`` and
 profile (``profiles/uplift-benchmark.md``); the judge uses the profile's
 ``orchestrator`` role.
 
+A reviewer CLI that fails before it reaches a model (a non-zero exit with no
+JSON output, as for a missing binary, or with zero tokens and zero cost, as
+when it is not logged in) is charged $0.00, recorded as ``LAUNCH_ERROR``, and stops
+the run at once: every later call would fail the same way.
+
 A rerun reuses finished reviews from ``reviews.jsonl``, so a run stopped at the
-budget cap can resume after the cap is raised.
+budget cap can resume after the cap is raised. ``LAUNCH_ERROR`` reviews are
+not reused: a rerun retries them.
 
 Exit codes: 0 done, 1 some reviews invalid or failed, 2 bad input,
-3 budget reached.
+3 budget reached, 4 a reviewer CLI could not start or log in.
 """
 
 # No ``from __future__ import annotations``: Python 3.14 already defers
@@ -95,6 +101,7 @@ MAX_INSIGHTS = 10
 MAX_GATE_EVIDENCE_CHARS = 1500
 # Charged to the spend ledger for a call whose cost cannot be determined.
 DEFAULT_UNKNOWN_CALL_USD = 3.00
+LAUNCH_ERROR = "LAUNCH_ERROR"
 # Spend totals are float sums; this keeps 49.9 + 0.1 counting as 50.0.
 BUDGET_EPSILON = 1e-9
 
@@ -143,6 +150,10 @@ class BudgetReachedError(RuntimeError):
     """Raised before a model call when the spend ledger has reached the cap."""
 
 
+class ReviewLaunchError(RuntimeError):
+    """A reviewer CLI failed before reaching a model; the run stops."""
+
+
 @dataclass(frozen=True)
 class AuditorResult:
     """A parsed auditor answer: rubric scores, findings, and the arm guess."""
@@ -179,13 +190,23 @@ class CallUsage:
     estimated: bool
 
 
+def _free_call() -> CallUsage:
+    """Return the usage of a call that never reached a model: $0.00, no tokens."""
+    return CallUsage(0.0, {"input": 0, "output": 0}, estimated=False)
+
+
 @dataclass(frozen=True)
 class CallResult:
-    """Answer text, usage, and error (None on a clean exit) of one call."""
+    """Answer text, usage, and error (None on a clean exit) of one call.
+
+    ``launch_error`` is True when the CLI never reached a model (see
+    ``is_launch_failure``); such a call is free.
+    """
 
     text: str
     usage: CallUsage
     error: str | None
+    launch_error: bool = False
 
 
 @dataclass(frozen=True)
@@ -906,6 +927,57 @@ def parse_call_usage(
     return None, CallUsage(None, tokens, estimated=True)
 
 
+def _has_json_output(stdout: str) -> bool:
+    """Return whether standard output, or any line of it, is a JSON object."""
+    for chunk in (stdout, *stdout.splitlines()):
+        try:
+            value = json.loads(chunk)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict):
+            return True
+    return False
+
+
+def is_launch_failure(returncode: int | None, stdout: str, usage: CallUsage) -> bool:
+    """Return whether a reviewer call failed before reaching a model.
+
+    A launch failure exits non-zero and either prints no JSON at all (as when
+    the shell cannot find or run the CLI, exit 127 or 126) or reports a zero
+    cost with zero tokens (Claude Code's answer when it is not logged in).
+    A timeout
+    (``returncode`` None), a clean exit, or a call that used tokens or cost
+    money is a model error, never a launch failure.
+
+    Args:
+        returncode: The CLI's exit code, or None when it timed out.
+        stdout: The CLI's standard output.
+        usage: Usage parsed from ``stdout``.
+
+    Returns:
+        True for a launch or login failure.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(B) for output size B.
+
+    Space complexity:
+        O(B).
+    """
+    if returncode is None or returncode == 0:
+        return False
+    if not _has_json_output(stdout):
+        return True
+    tokens = usage.tokens
+    return (
+        usage.cost_usd == 0
+        and tokens is not None
+        and tokens["input"] + tokens["output"] == 0
+    )
+
+
 def render_command(spec: RoleSpec, **paths: Path) -> str:
     """Fill a profile command's placeholders with shell-quoted values.
 
@@ -955,10 +1027,12 @@ def run_harness(
         rates: Per-Mtok prices for token-only CLIs, or None.
 
     Returns:
-        The call's answer, usage, and error (None on exit code 0).
+        The call's answer, usage, and error (None on exit code 0). A call that
+        never reached a model (the shell cannot start, or
+        ``is_launch_failure``) has ``launch_error`` set and a zero cost.
 
     Raises:
-        OSError: If the shell cannot be started.
+        None.
 
     Time complexity:
         O(T + B) for run time T and output size B.
@@ -974,18 +1048,23 @@ def run_harness(
         spec, workdir=workdir, prompt_file=prompt_file, output_file=output_file
     )
     output_file.unlink(missing_ok=True)
-    proc = subprocess.Popen(  # noqa: S602 - profile commands need shell redirection
-        command,
-        shell=True,
-        cwd=workdir,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        start_new_session=True,
-    )
+    try:
+        proc = subprocess.Popen(  # noqa: S602 - profile commands need shell redirection
+            command,
+            shell=True,
+            cwd=workdir,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=True,
+        )
+    except OSError as exc:
+        output_file.with_suffix(".stderr").write_text(f"{exc}\n", encoding="utf-8")
+        output_file.write_text("", encoding="utf-8")
+        return CallResult("", _free_call(), f"launch failed: {exc}", launch_error=True)
     try:
         stdout, stderr = proc.communicate(timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
@@ -998,10 +1077,20 @@ def run_harness(
     output_file.with_suffix(".stdout").write_text(stdout, encoding="utf-8")
     output_file.with_suffix(".stderr").write_text(stderr, encoding="utf-8")
     text, usage = parse_call_usage(stdout, rates)
-    if error is not None and error.startswith("timed out"):
+    timed_out = error is not None and error.startswith("timed out")
+    if timed_out:
         # A killed call leaves no final usage; any partial count would
         # understate the spend, so its cost is unknown (charged the ceiling).
         usage = CallUsage(None, None, estimated=True)
+    elif is_launch_failure(proc.returncode, stdout, usage):
+        output_file.write_text(text or "", encoding="utf-8")
+        detail = stderr.strip().splitlines()[-1:] or ["no error output"]
+        return CallResult(
+            text or "",
+            _free_call(),
+            f"launch failed: exit {proc.returncode}: {detail[0][:300]}",
+            launch_error=True,
+        )
     if text is None:
         text = (
             output_file.read_text(encoding="utf-8", errors="replace")
@@ -1329,10 +1418,38 @@ def run_review(
         outcome.usages.append(call.usage)
         outcome.attempts = attempt
         outcome.raw_path = output_file.relative_to(ctx.run_dir).as_posix()
+        if call.launch_error:
+            # Retrying cannot help: the CLI never reached a model.
+            output_file.with_suffix(".error.txt").write_text(
+                f"{call.error}\n", encoding="utf-8"
+            )
+            outcome.status, outcome.parsed = LAUNCH_ERROR, None
+            break
         outcome.status, outcome.parsed = _check_answer(call, role, output_file)
         if outcome.status == "OK":
             break
     return build_record(pair, spec, outcome)
+
+
+def _launch_stop(ctx: ReviewContext, record: Record) -> ReviewLaunchError:
+    """Return the error that stops the run after a ``LAUNCH_ERROR`` record."""
+    role = str(record.get("role"))
+    spec = ctx.roles[role]
+    error_file = ctx.run_dir / Path(str(record.get("raw_path"))).with_suffix(
+        ".error.txt"
+    )
+    reason = (
+        error_file.read_text(encoding="utf-8").strip()
+        if error_file.is_file()
+        else "launch failed"
+    )
+    msg = (
+        f"{record.get('pair_id')} {role}: reviewer CLI did not reach a model "
+        f"({reason}). Check that the {spec.harness} command is installed and "
+        "logged in, then rerun: finished reviews are kept and this one is "
+        "retried. Charged $0.00."
+    )
+    return ReviewLaunchError(msg)
 
 
 def _run_auditors(
@@ -1342,7 +1459,8 @@ def _run_auditors(
 
     Finished reviews are saved even when the other auditor fails or hits the
     budget cap; the error is raised after saving, a ``BudgetReachedError``
-    first so the run stops with the budget exit code.
+    first so the run stops with the budget exit code, then a
+    ``ReviewLaunchError`` for a ``LAUNCH_ERROR`` review.
     """
     results: dict[str, Record] = {}
     futures: dict[str, Future[Record]] = {}
@@ -1364,8 +1482,13 @@ def _run_auditors(
             continue
         ctx.save(record)
         results[role] = record
+    errors.sort(key=lambda error: not isinstance(error, BudgetReachedError))
+    if errors and isinstance(errors[0], BudgetReachedError):
+        raise errors[0]
+    for role in AUDITOR_ROLES:
+        if role in futures and results.get(role, {}).get("status") == LAUNCH_ERROR:
+            raise _launch_stop(ctx, results[role])
     if errors:
-        errors.sort(key=lambda error: not isinstance(error, BudgetReachedError))
         raise errors[0]
     return {role: results[role] for role in AUDITOR_ROLES}
 
@@ -1430,6 +1553,8 @@ def _run_judge(
         prompt = render_prompt(ctx.templates[JUDGE_ROLE], judge_values)
         record = run_review(ctx, pair, JUDGE_ROLE, prompt, blind_dir)
     ctx.save(record)
+    if record.get("status") == LAUNCH_ERROR:
+        raise _launch_stop(ctx, record)
     return record
 
 
@@ -1742,9 +1867,11 @@ def _select_pairs(args: argparse.Namespace) -> list[Pair]:
 
 def _build_context(args: argparse.Namespace, blind_fn: BlindFn | None) -> ReviewContext:
     """Load the profile, templates, measurements, and earlier reviews."""
+    # A LAUNCH_ERROR review never reached a model: leave it out so it is retried.
     existing = {
         (str(row.get("pair_id")), str(row.get("role"))): row
         for row in read_jsonl(args.run_dir / "reviews.jsonl")
+        if row.get("status") != LAUNCH_ERROR
     }
     return ReviewContext(
         run_dir=args.run_dir,
@@ -1771,6 +1898,9 @@ def _review_all(ctx: ReviewContext, pairs: list[Pair]) -> int:
         except BudgetReachedError as error:
             print(f"STOP {error}", file=sys.stderr)
             return 3
+        except ReviewLaunchError as error:
+            print(f"STOP launch failure: {error}", file=sys.stderr)
+            return 4
         except (RuntimeError, OSError) as error:
             print(f"ERROR {pair.pair_id}: {error}", file=sys.stderr)
             failed = True
@@ -1796,7 +1926,7 @@ def main(argv: list[str] | None = None, *, blind_pair_fn: BlindFn | None = None)
 
     Returns:
         Exit code: 0 done, 1 some reviews invalid or failed, 2 bad input,
-        3 budget reached.
+        3 budget reached, 4 a reviewer CLI could not start or log in.
 
     Raises:
         None.

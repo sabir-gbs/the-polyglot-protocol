@@ -307,19 +307,25 @@ def _format_agent_command(
     prompt: Path,
     feedback: Path,
     attempt: int,
+    model: str,
     effort: str = DEFAULT_EFFORT,
+    repo_root: Path = ROOT,
 ) -> list[str]:
     """Expand the agent command template's placeholders safely.
 
     Placeholders: ``{workspace}``, ``{prompt}``, ``{feedback}``, ``{attempt}``,
-    and ``{effort}``.
+    ``{model}``, ``{effort}``, and ``{repo_root}``. The agent runs with the
+    workspace as its working directory, so a profile command names a repo
+    script as ``{repo_root}/scripts/<name>.py``, never by a relative path.
     """
     rendered = template.format(
         workspace=shlex.quote(str(workspace)),
         prompt=shlex.quote(str(prompt)),
         feedback=shlex.quote(str(feedback)),
         attempt=attempt,
+        model=shlex.quote(model),
         effort=shlex.quote(effort),
+        repo_root=shlex.quote(str(repo_root)),
     )
     return shlex.split(rendered)
 
@@ -349,13 +355,20 @@ def _invoke_agent(
     On timeout the whole process group is killed. When the turn runs in a
     Docker sandbox, ``container_name`` is also killed and removed, because the
     container keeps running after its ``docker run`` client dies.
+
+    Raises:
+        AgentLaunchError: If the agent program cannot be started at all.
     """
-    proc = subprocess.Popen(  # noqa: S603
-        cmd,
-        cwd=workspace,
-        env=env,
-        start_new_session=True,
-    )
+    try:
+        proc = subprocess.Popen(  # noqa: S603
+            cmd,
+            cwd=workspace,
+            env=env,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        msg = f"cannot start the agent command {cmd[0]!r}: {exc}"
+        raise AgentLaunchError(msg) from exc
     try:
         proc.wait(timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
@@ -952,18 +965,191 @@ def record_timed_out_call(usage_file: Path, timeout_seconds: int) -> None:
         fh.write(lead + json.dumps(line) + "\n")
 
 
+class AgentLaunchError(RuntimeError):
+    """The agent program could not be started (missing binary, no permission)."""
+
+
 class TrialCrashedError(RuntimeError):
     """A trial failed after it may have spent money on model calls.
 
     The message is the original error's message. ``usage`` holds the spend
     summed from the usage file before the trial directory was deleted (None
     when no call wrote a usage line), so callers can still record it.
+    ``launch_error`` is True when the builder never reached a model (it could
+    not start, or exited on attempt 0 without output; see
+    ``is_launch_failure``): every later trial would fail the same way.
     """
 
-    def __init__(self, message: str, *, usage: dict[str, object] | None) -> None:
-        """Store the original ``message`` and the crashed trial's ``usage``."""
+    def __init__(
+        self,
+        message: str,
+        *,
+        usage: dict[str, object] | None,
+        launch_error: bool = False,
+    ) -> None:
+        """Store ``message``, the crashed trial's ``usage``, and ``launch_error``."""
         super().__init__(message)
         self.usage = usage
+        self.launch_error = launch_error
+
+
+def is_launch_failure(
+    *,
+    exit_code: int | None,
+    timed_out: bool,
+    workspace_changed: bool,
+    usage: dict[str, object] | None,
+) -> bool:
+    """Return whether an attempt-0 agent run failed before reaching a model.
+
+    A launch failure (missing script, bad interpreter, no login) exits non-zero
+    without editing the workspace and without any model output or spend. A
+    timeout, an edit, an output token, or a positive cost is a real model
+    attempt and goes on into the repair loop instead.
+
+    Args:
+        exit_code: Agent exit code, or None when it was killed.
+        timed_out: Whether the attempt hit its wall-clock limit.
+        workspace_changed: Whether any workspace file changed in the attempt.
+        usage: ``summarize_usage`` result for the trial so far, or None.
+
+    Returns:
+        True only for a non-zero exit with no edit, no output tokens, and a
+        cost that is zero or unknown.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(1).
+
+    Space complexity:
+        O(1).
+    """
+    if timed_out or exit_code in (None, 0) or workspace_changed:
+        return False
+    if usage is None:
+        return True
+    output = usage.get("output_tokens")
+    cost = usage.get("cost_usd")
+    no_output = isinstance(output, int) and output == 0
+    return no_output and (cost is None or cost == 0)
+
+
+def workspace_snapshot(workspace: Path) -> dict[str, str]:
+    """Fingerprint every entry under ``workspace`` without following links.
+
+    Args:
+        workspace: Trial workspace.
+
+    Returns:
+        ``{hex of the relative path: fingerprint}``: a regular file's
+        SHA-256, a symlink's target, ``"dir"``, or ``"special"`` for a FIFO,
+        socket, or device (never opened).
+
+    Raises:
+        OSError: If an entry cannot be read.
+
+    Time complexity:
+        O(B) for B bytes under the workspace (linked folders are not walked).
+
+    Space complexity:
+        O(N) for N entries.
+    """
+    snapshot: dict[str, str] = {}
+    for dirpath, dirnames, filenames in os.walk(workspace):
+        base = Path(dirpath)
+        for name in [*dirnames, *filenames]:
+            item = base / name
+            key = os.fsencode(item.relative_to(workspace)).hex()
+            if item.is_symlink():
+                snapshot[key] = "link:" + os.fsencode(os.readlink(item)).hex()
+            elif item.is_dir():
+                snapshot[key] = "dir"
+            elif item.is_file():
+                snapshot[key] = hashlib.sha256(item.read_bytes()).hexdigest()
+            else:
+                # Never open a FIFO or device: reading it could block forever.
+                snapshot[key] = "special"
+    return snapshot
+
+
+def _launch_crash(
+    label: str, program: str, reason: str, usage_file: Path
+) -> TrialCrashedError:
+    """Return the error for a builder that never reached a model."""
+    msg = (
+        f"error: builder launch failed on {label}: {reason}. Check that the "
+        f"agent command starts ({program}) and is logged in; nothing was graded."
+    )
+    return TrialCrashedError(msg, usage=summarize_usage(usage_file), launch_error=True)
+
+
+def _run_agent_attempt(
+    cmd: list[str],
+    *,
+    label: str,
+    program: str,
+    check_launch: bool,
+    workspace: Path,
+    env: dict[str, str],
+    timeout_seconds: int,
+    container_name: str | None,
+    usage_file: Path,
+    staged: list[StagedCredential],
+) -> None:
+    """Run one agent attempt and stop the trial if it never reached a model.
+
+    Args:
+        cmd: Full command, sandbox wrapper included.
+        label: ``"attempt N of <task> <arm>"``, for the error message.
+        program: The agent command before any sandbox wrapper, for the error.
+        check_launch: Apply ``is_launch_failure`` (attempt 0 only).
+        workspace: Trial workspace (the agent's working directory).
+        env: Agent environment.
+        timeout_seconds: Wall-clock limit for the attempt.
+        container_name: Docker container to kill on timeout, or None.
+        usage_file: Trial usage JSONL file.
+        staged: Credentials staged into the sandbox home.
+
+    Returns:
+        None.
+
+    Raises:
+        TrialCrashedError: With ``launch_error=True`` if the agent cannot be
+            started, or if ``check_launch`` and the attempt is a launch
+            failure.
+
+    Time complexity:
+        O(T + B) for agent run time T and workspace size B.
+
+    Space complexity:
+        O(N) for the workspace snapshot of N entries.
+    """
+    before = workspace_snapshot(workspace) if check_launch else None
+    try:
+        exit_code, timed_out = _invoke_agent(
+            cmd,
+            workspace=workspace,
+            env=env,
+            timeout_seconds=timeout_seconds,
+            container_name=container_name,
+        )
+    except AgentLaunchError as exc:
+        raise _launch_crash(label, program, str(exc), usage_file) from exc
+    return_refreshed_credentials(staged)
+    if timed_out:
+        record_timed_out_call(usage_file, timeout_seconds)
+    if before is not None and is_launch_failure(
+        exit_code=exit_code,
+        timed_out=timed_out,
+        workspace_changed=workspace_snapshot(workspace) != before,
+        usage=summarize_usage(usage_file),
+    ):
+        reason = (
+            f"exit {exit_code} with no workspace edit, no model output, and no spend"
+        )
+        raise _launch_crash(label, program, reason, usage_file)
 
 
 @contextlib.contextmanager
@@ -1113,7 +1299,8 @@ def run_single_trial(
         agent_cmd: Command template executed in the workspace; receives
             ``EVAL_PROMPT_FILE``, ``EVAL_FEEDBACK_FILE``, ``EVAL_ATTEMPT``,
             ``EVAL_EFFORT``, ``POLYGLOT_USAGE_FILE``, and isolated ``HOME`` /
-            ``XDG_CONFIG_HOME`` / ``CODEX_HOME``.
+            ``XDG_CONFIG_HOME`` / ``CODEX_HOME``. Its placeholders are listed
+            in ``_format_agent_command``; ``{model}`` is ``model_id``.
         model_id: Model identifier for provenance.
         provider: Model provider for provenance.
         cohort: Model size cohort.
@@ -1147,7 +1334,10 @@ def run_single_trial(
             for example grader-owned files changing during an agent attempt, a
             grader error, or a schema-invalid record. It is a ``RuntimeError``
             that keeps the original message and carries the trial's ``usage``.
-            A failed ``keep_workspace`` copy only prints a warning.
+            It has ``launch_error=True``, with no record and no repair
+            attempt, when the agent cannot start or attempt 0 fails before
+            reaching a model (``is_launch_failure``). A failed
+            ``keep_workspace`` copy only prints a warning.
 
     Time complexity:
         O(R * T), where R <= 4 attempts and T is agent + grading runtime.
@@ -1226,8 +1416,11 @@ def run_single_trial(
                 prompt=prompt_arg,
                 feedback=fb_arg,
                 attempt=attempt,
+                model=model_id,
                 effort=effort,
+                repo_root=root,
             )
+            program = shlex.join(cmd)
             container_name: str | None = None
             if docker_image:
                 container_name = f"polyglot-trial-{uuid.uuid4().hex[:12]}-a{attempt}"
@@ -1254,16 +1447,18 @@ def run_single_trial(
                     read_only_files=[feedback_file],
                     read_only_mounts=external_symlink_targets(workspace),
                 )
-            _exit_code, timed_out = _invoke_agent(
+            _run_agent_attempt(
                 cmd,
+                label=f"attempt {attempt} of {task_id} {arm}",
+                program=program,
+                check_launch=attempt == 0,
                 workspace=workspace,
                 env=env,
                 timeout_seconds=agent_timeout_seconds,
                 container_name=container_name,
+                usage_file=usage_file,
+                staged=staged,
             )
-            return_refreshed_credentials(staged)
-            if timed_out:
-                record_timed_out_call(usage_file, agent_timeout_seconds)
             _assert_grader_files_unchanged(
                 guarded_paths, expected_digest, attempt=attempt, task_id=task_id
             )

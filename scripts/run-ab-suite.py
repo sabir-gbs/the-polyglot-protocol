@@ -80,8 +80,10 @@ def crashed_trials_path(out_path: Path) -> Path:
     """Return the sidecar JSONL holding crashed trials next to ``out_path``.
 
     For ``records.jsonl`` this is ``records.crashed.jsonl``. Each line is
-    ``{"task_id", "arm", "seed", "pair_id", "model_id", "error", "usage"}``,
-    where ``usage`` has the trial-record ``usage`` shape or is null.
+    ``{"task_id", "arm", "seed", "pair_id", "model_id", "error", "usage",
+    "launch_error"}``, where ``usage`` has the trial-record ``usage`` shape or
+    is null, and ``launch_error`` is True when the builder never reached a
+    model (it could not start or was not logged in).
 
     Args:
         out_path: The suite's records JSONL path.
@@ -159,6 +161,25 @@ def _check_budget(
             f"cap; stopping before {next_trial}. Records already written are kept."
         )
         raise BudgetReachedError(msg)
+
+
+CRASH_EXIT = 4
+LAUNCH_HINT = (
+    "the builder never reached a model: check that --agent-cmd starts from the "
+    "trial workspace (name repo scripts as {repo_root}/scripts/...) and that "
+    "its CLI is logged in"
+)
+
+
+def _crash_note(exc: RuntimeError, crashed_path: Path | None) -> str:
+    """Return the stderr diagnostic for a trial crash that stopped the suite."""
+    where = f"; its spend is in {crashed_path}" if crashed_path is not None else ""
+    if getattr(exc, "launch_error", False):
+        return f"STOP builder launch failure: {exc}\n{LAUNCH_HINT}{where}."
+    return (
+        f"STOP trial crashed: {exc}{where}. Rerun with --continue-on-crash to "
+        "log crashed trials and finish the others."
+    )
 
 
 def _append_crashed_trial(path: Path, entry: dict[str, object]) -> None:
@@ -242,6 +263,7 @@ def run_ab_suite(
     budget_usd: float | None = None,
     budget_run_dirs: list[Path] | None = None,
     unknown_trial_usd: float | None = None,
+    continue_on_crash: bool = False,
     root: Path = ROOT,
 ) -> dict[str, object]:
     """Run all paired trials in ``schedule`` and return analyzed uplift summary.
@@ -284,15 +306,23 @@ def run_ab_suite(
             Each must exist as a directory; only this run's own dir may be new.
         unknown_trial_usd: Ceiling for a trial with unknown cost, also used as
             the expected cost of the next trial (default from the helper).
+        continue_on_crash: Log a crashed trial to
+            ``crashed_trials_path(out_path)`` and go on with the next one,
+            instead of stopping. A launch failure still stops the suite,
+            because every later trial would fail the same way.
         root: Repository root directory.
 
     Returns:
-        Summary dictionary produced by ``scripts/analyze-results.py``.
+        Summary dictionary produced by ``scripts/analyze-results.py``, plus
+        ``crashed_trials``: the number of trials this run logged as crashed
+        (0 unless ``continue_on_crash``).
 
     Raises:
         RuntimeError: If a trial crashes (``TrialCrashedError``, for example a
-            schema-invalid record or changed grader files). The trial's spend
-            is first appended to ``crashed_trials_path(out_path)``.
+            schema-invalid record or changed grader files) and
+            ``continue_on_crash`` is False, or the builder cannot reach a
+            model (``launch_error=True``) on its first attempt. The trial's
+            spend is first appended to ``crashed_trials_path(out_path)``.
         ValueError: If ``max_repairs`` is outside 0-3; a budget is set
             without ``out_path`` named ``records.jsonl``; ``budget_usd`` or
             ``unknown_trial_usd`` is not a finite number >= 0; the isolation
@@ -341,6 +371,7 @@ def run_ab_suite(
     schedule = build_schedule(tasks, arms, seeds, shuffle_seed=shuffle_seed)
     keep_dirs = _keep_dirs(schedule, keep_workspaces)
     records: list[dict[str, object]] = []
+    crashed = 0
 
     if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -374,7 +405,7 @@ def run_ab_suite(
                 root=root,
             )
         except trial_mod.TrialCrashedError as exc:
-            # Keep the crashed trial's spend before the suite stops.
+            # Keep the crashed trial's spend before the suite stops or goes on.
             if out_path is not None:
                 _append_crashed_trial(
                     crashed_trials_path(out_path),
@@ -386,15 +417,21 @@ def run_ab_suite(
                         "model_id": model_id,
                         "error": str(exc),
                         "usage": exc.usage,
+                        "launch_error": exc.launch_error,
                     },
                 )
-            raise
+            if exc.launch_error or not continue_on_crash:
+                raise
+            crashed += 1
+            print(f"CRASHED {pair_id} {arm}: {exc}", file=sys.stderr, flush=True)
+            continue
         records.append(rec)
         if out_path is not None:
             with out_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(rec) + "\n")
 
     summary: dict[str, object] = analyzer_mod.summarize_records(records)
+    summary["crashed_trials"] = crashed
     return summary
 
 
@@ -502,11 +539,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="cost charged for a trial with unknown cost, and the expected cost "
         "of the next trial (default: 1.00)",
     )
+    parser.add_argument(
+        "--continue-on-crash",
+        action="store_true",
+        help="log a crashed trial to <out>.crashed.jsonl and run the rest "
+        f"(exit {CRASH_EXIT} at the end); a builder launch failure still stops",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point for ``run-ab-suite.py``."""
+    """CLI entry point for ``run-ab-suite.py``.
+
+    Exit codes: 0 done, 2 bad input, 3 budget reached, 4 a trial crashed or
+    the builder could not reach a model (see ``<out>.crashed.jsonl``).
+    """
     args = build_parser().parse_args(argv)
     try:
         summary = _run_from_args(args)
@@ -519,7 +566,21 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(exc, file=sys.stderr)
         return 2
+    except RuntimeError as exc:
+        # run-trial.py is loaded per run, so match its error class by name.
+        if type(exc).__name__ != "TrialCrashedError":
+            raise
+        print(_crash_note(exc, crashed_trials_path(args.out)), file=sys.stderr)
+        return CRASH_EXIT
     print(json.dumps(summary, indent=2))
+    crashed = summary.get("crashed_trials")
+    if isinstance(crashed, int) and crashed > 0:
+        print(
+            f"WARNING: {crashed} trial(s) crashed and were logged to "
+            f"{crashed_trials_path(args.out)}; their pairs are incomplete.",
+            file=sys.stderr,
+        )
+        return CRASH_EXIT
     return 0
 
 
@@ -548,6 +609,7 @@ def _run_from_args(args: argparse.Namespace) -> dict[str, object]:
         budget_usd=args.budget_usd,
         budget_run_dirs=args.budget_run_dirs,
         unknown_trial_usd=args.unknown_trial_usd,
+        continue_on_crash=args.continue_on_crash,
         root=ROOT,
     )
 
