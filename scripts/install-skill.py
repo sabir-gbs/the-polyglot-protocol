@@ -68,11 +68,16 @@ DEV_ONLY_TOP_LEVEL: frozenset[str] = frozenset(
 DEV_ONLY_SCRIPTS: frozenset[str] = frozenset(
     {
         "analyze-results.py",
+        "blind-pair.py",
+        "build-uplift-report.py",
         "claude-trial-agent.py",
         "grade-eval.py",
+        "measure-submission.py",
+        "review-pairs.py",
         "run-ab-suite.py",
         "run-eval.py",
         "run-trial.py",
+        "uplift-spend.py",
     }
 )
 

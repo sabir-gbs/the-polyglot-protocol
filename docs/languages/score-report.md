@@ -4,9 +4,11 @@
 
 - Structural & contract validation: `PASS`
 - Executable eval grader self-check (`reference/` PASS, `faulty/` FAIL at `G4_tests`):
-  `11/15` verified live locally (`01`–`07`, `10a`, `11`–`13` all `6/6 PASS`);
-  `4/15` (`08`, `09a`, `09b`, `10b`) require `evals/environment/Dockerfile`
-  with `--verify-self --strict`; the Docker CI job verified all `15/15`
+  `19/23` verified live locally (`01`–`07`, `10a`, `11`–`21` all `6/6 PASS`);
+  `4/23` (`08`, `09a`, `09b`, `10b`) require `evals/environment/Dockerfile`
+  with `--verify-self --strict`; the Docker CI job verified all `18` tasks of
+  `main` (`01`–`13`, `19`–`21`) at commit `41c31c5`, harness `2.1.0`; tasks
+  `14`–`18` and harnesses `2.2.0` and `2.3.0` have not run in CI yet
 - Live LLM A/B pilot (`evals/results/haiku-5-5-pilot.jsonl`, exploratory, one
   seed per task, below the `>= 5` paired-trial publishing bar): `18` paired
   trials (`claude-haiku-5-5`, 3 core + 3 held-out × `baseline` /
@@ -29,7 +31,7 @@ python3 -m pytest tests/ -v
   verification gates, `<= 260`-line compact limit): `14/14`
 - Human-readable language/runtime README files: `24/24`
 - Operational language governance files: `13/13`
-- Executable eval task packages (`evals/tasks/*`): `15/15` (`12` core covering all 14 Tier-1 cards + `3` held-out unseen-domain tasks)
+- Executable eval task packages (`evals/tasks/*`): `23/23` (`12` core covering all 14 Tier-1 cards + `8` held-out unseen-domain tasks + `3` edge-case tasks)
 - Small-model execution loop (`docs/workflow/small-model-execution-loop.md`): present
 - Small-model benchmark suite (`docs/evals/small-model-benchmarks.md`): present
 - Shared universal guardrails (`docs/languages/universal-guardrails.md`): present

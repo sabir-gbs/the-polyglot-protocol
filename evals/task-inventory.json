@@ -15,6 +15,11 @@
     "11-python-cron-window",
     "12-rust-kv-wal",
     "13-ts-rate-limiter",
+    "14-python-log-query",
+    "15-rust-text-diff",
+    "16-c-base64-codec",
+    "17-cpp-order-book",
+    "18-ts-semver-resolver",
     "19-python-word-rank",
     "20-rust-range-merge",
     "21-c-utf8-validator"
@@ -22,7 +27,12 @@
   "held_out_tasks": [
     "11-python-cron-window",
     "12-rust-kv-wal",
-    "13-ts-rate-limiter"
+    "13-ts-rate-limiter",
+    "14-python-log-query",
+    "15-rust-text-diff",
+    "16-c-base64-codec",
+    "17-cpp-order-book",
+    "18-ts-semver-resolver"
   ],
   "edge_case_tasks": [
     "19-python-word-rank",

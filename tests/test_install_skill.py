@@ -79,6 +79,15 @@ def test_custom_target_install_output_and_lean_contents(
     assert not (target / "scripts" / "run-trial.py").exists()
     assert not (target / "scripts" / "run-ab-suite.py").exists()
     assert not (target / "scripts" / "analyze-results.py").exists()
+    # Uplift benchmark scripts are eval tooling, not part of the lean skill.
+    for dev_script in (
+        "measure-submission.py",
+        "blind-pair.py",
+        "review-pairs.py",
+        "build-uplift-report.py",
+        "uplift-spend.py",
+    ):
+        assert not (target / "scripts" / dev_script).exists(), dev_script
     workflow_files = sorted(p.name for p in (target / "docs" / "workflow").iterdir())
     assert workflow_files == [
         "artifact-group-audit-workflow.md",

@@ -13,10 +13,14 @@ import argparse
 import importlib.util
 import json
 import random
+import sys
 from pathlib import Path
 from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[1]
+# Match ``scripts/run-trial.py`` defaults.
+DEFAULT_AGENT_TIMEOUT_S = 300
+DEFAULT_EFFORT = "medium"
 
 
 def _load_sibling(script_name: str, root: Path = ROOT) -> ModuleType:
@@ -72,6 +76,120 @@ def build_schedule(
     return schedule
 
 
+def crashed_trials_path(out_path: Path) -> Path:
+    """Return the sidecar JSONL holding crashed trials next to ``out_path``.
+
+    For ``records.jsonl`` this is ``records.crashed.jsonl``. Each line is
+    ``{"task_id", "arm", "seed", "pair_id", "model_id", "error", "usage"}``,
+    where ``usage`` has the trial-record ``usage`` shape or is null.
+
+    Args:
+        out_path: The suite's records JSONL path.
+
+    Returns:
+        Sidecar path in the same directory.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(1).
+
+    Space complexity:
+        O(1).
+    """
+    return out_path.with_name(f"{out_path.stem}.crashed.jsonl")
+
+
+class BudgetReachedError(RuntimeError):
+    """Raised before a trial that could take campaign spend past the cap."""
+
+
+def _budget_dirs(
+    spend_mod: ModuleType,
+    out_path: Path | None,
+    budget_usd: float | None,
+    budget_run_dirs: list[Path],
+) -> list[Path]:
+    """Return the campaign's run dirs (the current one first), or ``[]``.
+
+    The current run dir may be new; every listed earlier run dir must exist,
+    so a mistyped path cannot silently drop its spend from the cap.
+
+    Raises:
+        ValueError: If a budget is set but ``out_path`` is not
+            ``<run-dir>/records.jsonl``, where the spend helper reads it; if
+            ``budget_run_dirs`` is given without a budget; or if a listed run
+            dir is missing or not a directory.
+    """
+    if budget_usd is None:
+        if budget_run_dirs:
+            msg = "error: --budget-run-dirs needs --budget-usd"
+            raise ValueError(msg)
+        return []
+    spend_mod.require_run_dirs(budget_run_dirs)
+    if out_path is None or out_path.name != "records.jsonl":
+        msg = (
+            "error: --budget-usd needs --out <run-dir>/records.jsonl so this "
+            "run's builder spend counts toward the cap"
+        )
+        raise ValueError(msg)
+    return [out_path.parent, *budget_run_dirs]
+
+
+def _check_budget(
+    spend_mod: ModuleType,
+    run_dirs: list[Path],
+    budget_usd: float,
+    unknown_trial_usd: float,
+    next_trial: str,
+) -> None:
+    """Refuse the next trial when spend plus one trial ceiling passes the cap.
+
+    Raises:
+        BudgetReachedError: If ``campaign total + unknown_trial_usd`` is above
+            ``budget_usd``.
+    """
+    total = float(spend_mod.campaign_total(run_dirs, unknown_trial_usd))
+    # Written to fail closed: a NaN total stops the suite.
+    if not total + unknown_trial_usd <= budget_usd + 1e-9:
+        msg = (
+            f"budget reached: campaign spend ${total:.2f} plus the next-trial "
+            f"ceiling ${unknown_trial_usd:.2f} would pass the ${budget_usd:.2f} "
+            f"cap; stopping before {next_trial}. Records already written are kept."
+        )
+        raise BudgetReachedError(msg)
+
+
+def _append_crashed_trial(path: Path, entry: dict[str, object]) -> None:
+    """Append one crashed-trial line to the sidecar file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\n")
+
+
+def _keep_dirs(
+    schedule: list[tuple[str, str, int, str]], keep_root: Path | None
+) -> list[Path | None]:
+    """Return each scheduled trial's kept-workspace folder (or None).
+
+    Raises:
+        FileExistsError: If any folder already exists, so a rerun never mixes
+            new workspaces with old ones.
+    """
+    if keep_root is None:
+        return [None] * len(schedule)
+    dirs = [keep_root / task / pair / arm for task, arm, _seed, pair in schedule]
+    existing = [str(d) for d in dirs if d.exists()]
+    if existing:
+        msg = (
+            f"error: --keep-workspaces folders already exist: {existing[:3]}; "
+            "choose a new keep directory"
+        )
+        raise FileExistsError(msg)
+    return list(dirs)
+
+
 def run_ab_suite(
     tasks: list[str],
     arms: list[str],
@@ -90,6 +208,12 @@ def run_ab_suite(
     shuffle_seed: int = 42,
     append: bool = False,
     max_repairs: int = 3,
+    agent_timeout_seconds: int = DEFAULT_AGENT_TIMEOUT_S,
+    effort: str = DEFAULT_EFFORT,
+    keep_workspaces: Path | None = None,
+    budget_usd: float | None = None,
+    budget_run_dirs: list[Path] | None = None,
+    unknown_trial_usd: float | None = None,
     root: Path = ROOT,
 ) -> dict[str, object]:
     """Run all paired trials in ``schedule`` and return analyzed uplift summary.
@@ -114,16 +238,37 @@ def run_ab_suite(
         max_repairs: Repair attempts per trial after the first (0-3). With
             ``0`` each record is the first attempt, so its ``G4_tests``
             status is pass@1 on G4.
+        agent_timeout_seconds: Wall-clock limit for each agent attempt.
+        effort: Builder reasoning effort passed to every trial.
+        keep_workspaces: Optional directory; each finished workspace is copied
+            to ``<keep_workspaces>/<task_id>/<pair_id>/<arm>/``.
+        budget_usd: Optional campaign cap in USD. Before each trial the
+            campaign total (``scripts/uplift-spend.py`` over this run's
+            directory and ``budget_run_dirs``) plus ``unknown_trial_usd`` must
+            not pass it. Needs ``out_path`` named ``records.jsonl``.
+        budget_run_dirs: Earlier run dirs of the same campaign (tuning rounds).
+            Each must exist as a directory; only this run's own dir may be new.
+        unknown_trial_usd: Ceiling for a trial with unknown cost, also used as
+            the expected cost of the next trial (default from the helper).
         root: Repository root directory.
 
     Returns:
         Summary dictionary produced by ``scripts/analyze-results.py``.
 
     Raises:
-        RuntimeError: If a trial emits a schema-invalid record.
-        ValueError: If ``max_repairs`` is outside 0-3.
+        RuntimeError: If a trial crashes (``TrialCrashedError``, for example a
+            schema-invalid record or changed grader files). The trial's spend
+            is first appended to ``crashed_trials_path(out_path)``.
+        ValueError: If ``max_repairs`` is outside 0-3; a budget is set
+            without ``out_path`` named ``records.jsonl``; ``budget_usd`` or
+            ``unknown_trial_usd`` is not a finite number >= 0;
+            ``budget_run_dirs`` is given without a budget; or a listed run dir
+            is missing or not a directory.
+        BudgetReachedError: Before a trial that could pass ``budget_usd``;
+            records already written stay intact.
         FileExistsError: If ``out_path`` already holds records and ``append``
-            is False.
+            is False, or a kept-workspace folder for this schedule already
+            exists (checked before any trial runs).
 
     Time complexity:
         O(T * S * A * R), where R <= 4 attempts per trial.
@@ -144,30 +289,69 @@ def run_ab_suite(
         raise FileExistsError(msg)
     trial_mod = _load_sibling("run-trial.py", root)
     analyzer_mod = _load_sibling("analyze-results.py", root)
+    spend_mod = _load_sibling("uplift-spend.py", root)
+    trial_ceiling = (
+        float(spend_mod.DEFAULT_UNKNOWN_TRIAL_USD)
+        if unknown_trial_usd is None
+        else unknown_trial_usd
+    )
+    if budget_usd is not None:
+        spend_mod.require_finite_non_negative("--budget-usd", budget_usd)
+    spend_mod.require_finite_non_negative("--unknown-trial-usd", trial_ceiling)
+    budget_dirs = _budget_dirs(
+        spend_mod, out_path, budget_usd, list(budget_run_dirs or [])
+    )
     schedule = build_schedule(tasks, arms, seeds, shuffle_seed=shuffle_seed)
+    keep_dirs = _keep_dirs(schedule, keep_workspaces)
     records: list[dict[str, object]] = []
 
     if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    for task_id, arm, seed, pair_id in schedule:
-        rec: dict[str, object] = trial_mod.run_single_trial(
-            task_id,
-            arm,
-            agent_cmd,
-            model_id=model_id,
-            provider=provider,
-            cohort=cohort,
-            temperature=temperature,
-            max_output_tokens=max_output_tokens,
-            seed=seed,
-            pair_id=pair_id,
-            docker_image=docker_image,
-            docker_network=docker_network,
-            isolation=isolation,
-            max_repairs=max_repairs,
-            root=root,
-        )
+    for (task_id, arm, seed, pair_id), keep_dir in zip(
+        schedule, keep_dirs, strict=True
+    ):
+        if budget_usd is not None:
+            _check_budget(
+                spend_mod, budget_dirs, budget_usd, trial_ceiling, f"{pair_id} {arm}"
+            )
+        try:
+            rec: dict[str, object] = trial_mod.run_single_trial(
+                task_id,
+                arm,
+                agent_cmd,
+                model_id=model_id,
+                provider=provider,
+                cohort=cohort,
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+                seed=seed,
+                pair_id=pair_id,
+                docker_image=docker_image,
+                docker_network=docker_network,
+                isolation=isolation,
+                max_repairs=max_repairs,
+                agent_timeout_seconds=agent_timeout_seconds,
+                effort=effort,
+                keep_workspace=keep_dir,
+                root=root,
+            )
+        except trial_mod.TrialCrashedError as exc:
+            # Keep the crashed trial's spend before the suite stops.
+            if out_path is not None:
+                _append_crashed_trial(
+                    crashed_trials_path(out_path),
+                    {
+                        "task_id": task_id,
+                        "arm": arm,
+                        "seed": seed,
+                        "pair_id": pair_id,
+                        "model_id": model_id,
+                        "error": str(exc),
+                        "usage": exc.usage,
+                    },
+                )
+            raise
         records.append(rec)
         if out_path is not None:
             with out_path.open("a", encoding="utf-8") as fh:
@@ -233,6 +417,46 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="add records to an existing non-empty --out file instead of refusing",
     )
+    parser.add_argument(
+        "--agent-timeout-seconds",
+        type=int,
+        default=DEFAULT_AGENT_TIMEOUT_S,
+        help=f"wall-clock limit per agent attempt (default: {DEFAULT_AGENT_TIMEOUT_S})",
+    )
+    parser.add_argument(
+        "--effort",
+        default=DEFAULT_EFFORT,
+        help=f"builder reasoning effort as EVAL_EFFORT (default: {DEFAULT_EFFORT})",
+    )
+    parser.add_argument(
+        "--keep-workspaces",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="copy each finished workspace to DIR/<task>/<pair_id>/<arm>/",
+    )
+    parser.add_argument(
+        "--budget-usd",
+        type=float,
+        default=None,
+        help="campaign spend cap; stop (exit 3) before a trial that could pass it",
+    )
+    parser.add_argument(
+        "--budget-run-dirs",
+        nargs="+",
+        type=Path,
+        default=[],
+        metavar="DIR",
+        help="earlier run dirs of the campaign (each must exist); this run's "
+        "dir is always included and may be new",
+    )
+    parser.add_argument(
+        "--unknown-trial-usd",
+        type=float,
+        default=None,
+        help="cost charged for a trial with unknown cost, and the expected cost "
+        "of the next trial (default: 1.00)",
+    )
     return parser
 
 
@@ -243,6 +467,12 @@ def main(argv: list[str] | None = None) -> int:
         summary = _run_from_args(args)
     except FileExistsError as exc:
         print(exc)
+        return 2
+    except BudgetReachedError as exc:
+        print(f"STOP {exc}", file=sys.stderr)
+        return 3
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
         return 2
     print(json.dumps(summary, indent=2))
     return 0
@@ -266,6 +496,12 @@ def _run_from_args(args: argparse.Namespace) -> dict[str, object]:
         isolation=args.isolation,
         append=args.append,
         max_repairs=args.max_repairs,
+        agent_timeout_seconds=args.agent_timeout_seconds,
+        effort=args.effort,
+        keep_workspaces=args.keep_workspaces,
+        budget_usd=args.budget_usd,
+        budget_run_dirs=args.budget_run_dirs,
+        unknown_trial_usd=args.unknown_trial_usd,
         root=ROOT,
     )
 
