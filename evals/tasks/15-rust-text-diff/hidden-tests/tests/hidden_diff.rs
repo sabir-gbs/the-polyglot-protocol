@@ -4,6 +4,7 @@
 //! how many edge cases passed. It prints `HIDDEN_OK <nonce>` only when every
 //! case passes, and `EDGE_CASES <passed>/<total>` as its last line.
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Read;
@@ -16,10 +17,20 @@ use std::time::{Duration, Instant};
 const RUN_TIMEOUT: Duration = Duration::from_secs(60);
 const PERF_LIMIT: Duration = Duration::from_secs(10);
 /// Debug-build limit for the whole 100,000-line run (about 16,000 changed
-/// lines). The reference takes about 2.5 s here. An O(N*M) search needs about
+/// lines). The reference takes about 0.2 s here, and a plain linear-space
+/// Myers search over all lines about 3.5 s. An O(N*M) search needs about
 /// 10^10 steps, far over this limit, and a full O(N*M) table or an O(D^2)
 /// Myers trace also breaks the memory limit below.
 const LARGE_PERF_LIMIT: Duration = Duration::from_secs(30);
+/// Debug-build limit for two 100,000-line files that have little in common
+/// (every minimal diff has 181,000 removed plus added lines). The
+/// reference and a submission that skips lines found in only one file both
+/// take about 0.2 s here. A Myers search over all lines needs about D^2 / 2,
+/// so over 10^10, steps and runs for minutes.
+const DISJOINT_PERF_LIMIT: Duration = Duration::from_secs(10);
+/// How long a run that has already broken its time limit may go on before it
+/// is killed, so a slow submission does not stall the whole hidden run.
+const DISJOINT_RUN_TIMEOUT: Duration = Duration::from_secs(20);
 /// Address-space limit for the 100,000-line case, in KiB (512 MiB).
 const MEMORY_LIMIT_KIB: u32 = 524_288;
 const NO_NEWLINE: &[u8] = b"\\ No newline at end of file";
@@ -56,26 +67,26 @@ fn read_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Ve
 fn run_in<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<RunOutput, String> {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_textdiff"));
     cmd.args(args);
-    run_command(dir, cmd)
+    run_command(dir, cmd, RUN_TIMEOUT)
 }
 
 /// Runs textdiff with its address space limited to `MEMORY_LIMIT_KIB`.
 /// A failed allocation then aborts the process, which fails the case.
-fn run_memory_limited(dir: &Path, args: &[&str]) -> Result<RunOutput, String> {
+fn run_memory_limited(dir: &Path, args: &[&str], timeout: Duration) -> Result<RunOutput, String> {
     let script = format!("ulimit -v {MEMORY_LIMIT_KIB} || exit 99; exec \"$0\" \"$@\"");
     let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c")
         .arg(script)
         .arg(env!("CARGO_BIN_EXE_textdiff"))
         .args(args);
-    let out = run_command(dir, cmd)?;
+    let out = run_command(dir, cmd, timeout)?;
     if out.code == Some(99) {
         return Err("grader host could not set the memory limit".into());
     }
     Ok(out)
 }
 
-fn run_command(dir: &Path, mut cmd: Command) -> Result<RunOutput, String> {
+fn run_command(dir: &Path, mut cmd: Command, timeout: Duration) -> Result<RunOutput, String> {
     let start = Instant::now();
     let mut child = cmd
         .current_dir(dir)
@@ -90,10 +101,10 @@ fn run_command(dir: &Path, mut cmd: Command) -> Result<RunOutput, String> {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
-                if start.elapsed() > RUN_TIMEOUT {
+                if start.elapsed() > timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(format!("timed out after {}s", RUN_TIMEOUT.as_secs()));
+                    return Err(format!("timed out after {}s", timeout.as_secs()));
                 }
                 thread::sleep(Duration::from_millis(2));
             }
@@ -236,7 +247,17 @@ fn split_lines(data: &[u8]) -> Vec<&[u8]> {
     out
 }
 
+/// Minimal number of removed plus added lines. Lines that occur in only one
+/// file are always changes, so the search runs on the other lines only.
 fn edit_distance(a: &[&[u8]], b: &[&[u8]]) -> usize {
+    let in_a: HashSet<&[u8]> = a.iter().copied().collect();
+    let in_b: HashSet<&[u8]> = b.iter().copied().collect();
+    let a_kept: Vec<&[u8]> = a.iter().copied().filter(|l| in_b.contains(l)).collect();
+    let b_kept: Vec<&[u8]> = b.iter().copied().filter(|l| in_a.contains(l)).collect();
+    a.len() - a_kept.len() + b.len() - b_kept.len() + myers_distance(&a_kept, &b_kept)
+}
+
+fn myers_distance(a: &[&[u8]], b: &[&[u8]]) -> usize {
     let n = a.len() as isize;
     let m = b.len() as isize;
     let max = n + m;
@@ -879,7 +900,7 @@ fn core_large_edit_distance_bounded_memory(dir: &Path) -> CaseResult {
     let old = join_lines(&old_lines);
     let new = join_lines(&new_lines);
     write_pair(dir, old.as_bytes(), new.as_bytes())?;
-    let out = run_memory_limited(dir, &["old.txt", "new.txt"])?;
+    let out = run_memory_limited(dir, &["old.txt", "new.txt"], RUN_TIMEOUT)?;
     if out.code != Some(1) {
         return Err(format!(
             "exit code {:?}, want 1 (memory limit {} MiB); stderr {}",
@@ -1233,6 +1254,54 @@ fn edge_very_long_lines(dir: &Path) -> CaseResult {
     run_and_check(dir, old.as_bytes(), new.as_bytes(), 2).map(|_| ())
 }
 
+fn edge_mostly_different_large_files(dir: &Path) -> CaseResult {
+    // Two unrelated 100,000-line files that share only `}` lines and a few
+    // section headers: about 9.6% of the lines of each file also occur in
+    // the other one, so every minimal diff has 181,000 changed lines.
+    let mut rng = Rng(0x0dd5_eed5_1dea_f00d);
+    let total = 100_000;
+    let (mut old_lines, mut new_lines) = (Vec::new(), Vec::new());
+    for i in 0..total {
+        old_lines.push(if i % 200 == 0 {
+            format!("fn section_{}() {{", i / 200)
+        } else if i % 11 == 10 {
+            "}".to_string()
+        } else {
+            format!("let a{i} = compute({}, {});", rng.below(1000), i % 17)
+        });
+        new_lines.push(if i % 200 == 7 {
+            format!("fn section_{}() {{", i / 200)
+        } else if i % 11 == 5 {
+            "}".to_string()
+        } else {
+            format!("const B{i}: u32 = {};", rng.below(100_000))
+        });
+    }
+    let old = join_lines(&old_lines);
+    let new = join_lines(&new_lines);
+    write_pair(dir, old.as_bytes(), new.as_bytes())?;
+    let out = run_memory_limited(dir, &["old.txt", "new.txt"], DISJOINT_RUN_TIMEOUT)?;
+    if out.code != Some(1) {
+        return Err(format!(
+            "exit code {:?}, want 1 (memory limit {} MiB); stderr {}",
+            out.code,
+            MEMORY_LIMIT_KIB / 1024,
+            show(&out.stderr)
+        ));
+    }
+    if !out.stderr.is_empty() {
+        return Err(format!("stderr not empty: {}", show(&out.stderr)));
+    }
+    if out.elapsed > DISJOINT_PERF_LIMIT {
+        return Err(format!(
+            "100,000-line diff of mostly different files took {:.2}s, limit {}s",
+            out.elapsed.as_secs_f64(),
+            DISJOINT_PERF_LIMIT.as_secs()
+        ));
+    }
+    check_valid_diff(old.as_bytes(), new.as_bytes(), 3, &out.stdout)
+}
+
 #[cfg(unix)]
 fn os_path(bytes: &[u8]) -> OsString {
     use std::os::unix::ffi::OsStrExt;
@@ -1470,6 +1539,11 @@ const CASES: &[Case] = &[
         name: "edge_very_long_lines",
         edge: true,
         run: edge_very_long_lines,
+    },
+    Case {
+        name: "edge_mostly_different_large_files",
+        edge: true,
+        run: edge_mostly_different_large_files,
     },
     Case {
         name: "edge_non_utf8_path_in_error",

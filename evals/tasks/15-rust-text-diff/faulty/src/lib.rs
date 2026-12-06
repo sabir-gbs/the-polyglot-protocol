@@ -256,18 +256,45 @@ pub fn diff_lines(a: &[&[u8]], b: &[&[u8]]) -> Vec<Op> {
         }
     }
 
-    let mut deleted = vec![false; a_ids.len()];
-    let mut inserted = vec![false; b_ids.len()];
-    let size = 2 * (a_ids.len() + b_ids.len()) + 4;
+    // A line that occurs in only one file can never be matched, so it is
+    // always a change. Searching only the lines found in both files keeps
+    // the search short when the files have little in common, and the
+    // longest common subsequence (so minimality) is unchanged.
+    let mut in_a = vec![false; ids.len()];
+    let mut in_b = vec![false; ids.len()];
+    for &id in &a_ids {
+        in_a[id] = true;
+    }
+    for &id in &b_ids {
+        in_b[id] = true;
+    }
+    let a_keep: Vec<usize> = (0..a_ids.len()).filter(|&i| in_b[a_ids[i]]).collect();
+    let b_keep: Vec<usize> = (0..b_ids.len()).filter(|&j| in_a[b_ids[j]]).collect();
+    let a_sub: Vec<usize> = a_keep.iter().map(|&i| a_ids[i]).collect();
+    let b_sub: Vec<usize> = b_keep.iter().map(|&j| b_ids[j]).collect();
+
+    let mut sub_deleted = vec![false; a_sub.len()];
+    let mut sub_inserted = vec![false; b_sub.len()];
+    let size = 2 * (a_sub.len() + b_sub.len()) + 4;
     let mut search = Search {
-        a: &a_ids,
-        b: &b_ids,
+        a: &a_sub,
+        b: &b_sub,
         forward: vec![0; size],
         backward: vec![0; size],
-        deleted: &mut deleted,
-        inserted: &mut inserted,
+        deleted: &mut sub_deleted,
+        inserted: &mut sub_inserted,
     };
-    search.compare(0, a_ids.len(), 0, b_ids.len());
+    search.compare(0, a_sub.len(), 0, b_sub.len());
+
+    // Map the result back: unsearched lines are changes.
+    let mut deleted = vec![true; a_ids.len()];
+    let mut inserted = vec![true; b_ids.len()];
+    for (&i, &gone) in a_keep.iter().zip(&sub_deleted) {
+        deleted[i] = gone;
+    }
+    for (&j, &gone) in b_keep.iter().zip(&sub_inserted) {
+        inserted[j] = gone;
+    }
 
     // Walk both change maps. A deleted line is always emitted before an
     // inserted one, which keeps each change run in "removals first" order.
