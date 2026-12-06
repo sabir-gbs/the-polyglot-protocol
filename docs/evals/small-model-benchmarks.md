@@ -260,6 +260,15 @@ still exits 4). `review-pairs.py` treats a reviewer CLI that cannot start or
 log in the same way: it charges $0.00, saves a `LAUNCH_ERROR` row, and stops
 with exit 4; a rerun keeps finished reviews and retries that one.
 
+The cap is enforced before every model call. The suite starts a trial, and
+each repair attempt within it, only if the campaign total plus
+`--unknown-trial-usd` stays within `--budget-usd`; a repair that does not fit
+stops the suite with exit 3 and logs the trial (`budget_stop: true`) to
+`records.crashed.jsonl` without grading it. `review-pairs.py` holds
+`--unknown-call-usd` for every running call, so its two parallel auditors
+cannot both pass the cap, and charges every call that started, even when
+saving its output fails or the run is interrupted.
+
 Rerunning the measure step skips trials that already have a row in
 `measurements.jsonl` and measures only new ones; delete a trial's rows to
 measure it again. Do not change `scripts/` or a task while builds run; the

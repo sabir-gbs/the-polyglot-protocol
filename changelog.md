@@ -25,6 +25,14 @@ remediation PRD.
   call $0.00, saves it as `LAUNCH_ERROR`, stops with exit 4, and retries it on
   a rerun. The profile's builder command uses `{repo_root}` so it starts from
   any workspace.
+- `CRIT-03`: the spend cap holds under concurrency and failures.
+  `review-pairs.py` reserves the unknown-call ceiling under a lock before
+  each call and settles it in a `finally` block, so parallel auditors cannot
+  both pass the cap and a call whose output cannot be saved, or that is
+  interrupted (its process group is killed), is still charged. The suite
+  passes the remaining budget into each trial, which refuses a repair
+  attempt that could pass it. `grade-eval.py` rejects a NaN or infinite
+  `usage.cost_usd`.
 
 ## Unreleased: protocol uplift benchmark
 

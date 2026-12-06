@@ -18,6 +18,7 @@ import argparse
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -1219,8 +1220,12 @@ def _validate_usage(usage: object) -> list[str]:
         ]
     errors: list[str] = []
     cost = usage["cost_usd"]
+    # NaN slips past ``< 0`` and would poison every spend total it reaches.
     if cost is not None and (
-        isinstance(cost, bool) or not isinstance(cost, (int, float)) or cost < 0
+        isinstance(cost, bool)
+        or not isinstance(cost, (int, float))
+        or not math.isfinite(cost)
+        or cost < 0
     ):
         errors.append("usage.cost_usd must be a number >= 0 or null")
     counted = ("input_tokens", "output_tokens", "duration_ms", "calls")

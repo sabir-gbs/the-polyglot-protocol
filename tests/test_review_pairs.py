@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from datetime import date
@@ -775,11 +777,11 @@ def test_judge_prompt_contains_measurements_and_grades_but_no_arm_names(
 
 def test_budget_cap_stops_before_next_call(harness: Harness) -> None:
     # Builder spend from the trial records counts toward the same cap.
-    harness.set_builder_costs(40.0, 9.9)
-    harness.set_value("cost", "auditor_b", 0.10)
+    harness.set_builder_costs(40.0, 4.0)
+    harness.set_value("cost", "auditor_b", 3.0)
     assert harness.run() == 3
-    # Both auditors started below the cap; the judge call would follow the
-    # spend that reached 50.0, so it is never made.
+    # Both auditors fit with a $3 hold each (44 + 3 + 3 = 50); after they
+    # settle, the judge's $3 hold would pass the cap, so it is never made.
     assert len(harness.calls_for("auditor_a")) == 1
     assert len(harness.calls_for("auditor_b")) == 1
     assert harness.calls_for("judge") == []
@@ -788,7 +790,16 @@ def test_budget_cap_stops_before_next_call(harness: Harness) -> None:
     assert harness.review("auditor_b")["status"] == "OK"
     assert [r for r in harness.reviews() if r["role"] == "judge"] == []
     total = sum(float(str(entry["cost_usd"])) for entry in harness.spend())
-    assert total + 49.9 >= 50.0
+    assert total + 44.0 > 50.0 - 3.0  # the next call's hold no longer fits
+    assert total + 44.0 <= 50.0  # and the cap itself was never passed
+
+
+def test_no_call_starts_when_its_hold_could_pass_the_cap(harness: Harness) -> None:
+    # $0.10 under the cap, but a call of unknown cost is charged $3.
+    harness.set_builder_costs(40.0, 9.9)
+    assert harness.run() == 3
+    assert harness.calls() == []
+    assert harness.reviews() == []
 
 
 def test_budget_already_reached_makes_no_call(harness: Harness) -> None:
@@ -1064,9 +1075,9 @@ def test_budget_charges_the_ceiling_for_a_non_finite_cost(tmp_path: Path) -> Non
     mod = _mod()
     ledger = tmp_path / "spend.jsonl"
     budget = mod.Budget(ledger, 10.0, 3.0)
-    budget.charge("auditor_a", "m", mod.CallUsage(float("nan"), None, True))
-    budget.charge("auditor_a", "m", mod.CallUsage(float("inf"), None, True))
-    budget.charge("auditor_a", "m", mod.CallUsage(-1.0, None, True))
+    for cost in (float("nan"), float("inf"), -1.0):
+        assert budget.reserve(3.0)
+        budget.settle("auditor_a", "m", mod.CallUsage(cost, None, True), 3.0)
     rows = [json.loads(line) for line in ledger.read_text().splitlines()]
     assert [row["cost_usd"] for row in rows] == [3.0, 3.0, 3.0]
     assert all(row["estimated"] is True for row in rows)
@@ -1076,8 +1087,8 @@ def test_budget_charges_the_ceiling_for_a_non_finite_cost(tmp_path: Path) -> Non
 def test_budget_fails_closed_when_the_spend_is_not_a_number(tmp_path: Path) -> None:
     mod = _mod()
     budget = mod.Budget(tmp_path / "spend.jsonl", 10.0, spent_usd=float("nan"))
-    with pytest.raises(mod.BudgetReachedError):
-        budget.authorize()
+    assert budget.reserve(0.0) is False
+    assert budget.reserved == 0.0
 
 
 def test_codex_cost_that_overflows_is_unknown() -> None:
@@ -1261,3 +1272,141 @@ def test_launch_failure_rule_keeps_model_errors_as_errors() -> None:
     assert not mod.is_launch_failure(1, '{"type": "thread.started"}\n', unknown)
     assert not mod.is_launch_failure(1, "{}", paid)
     assert not mod.is_launch_failure(None, "", unknown)  # a timeout
+
+
+# --------------------------------------------------------------------------- #
+# CRIT-03: spend cap under concurrency and failures
+# --------------------------------------------------------------------------- #
+
+
+def _review_ctx(harness: Harness, budget: object) -> tuple[object, object, Path]:
+    """Return ``(ctx, pair, blind_dir)`` to call ``run_review`` directly."""
+    mod = harness.mod
+    pairs, _skipped = mod.find_pairs(harness.run_dir)
+    ctx = mod.ReviewContext(
+        run_dir=harness.run_dir,
+        tasks_dir=harness.tasks_dir,
+        roles=harness.roles,
+        blind_fn=harness.fake_blind_pair,
+        templates={},
+        measurements=[],
+        existing={},
+        budget=budget,
+        rates=(2.0, 10.0),
+    )
+    blind_dir, _mapping = mod.ensure_blinded(ctx, pairs[0])
+    return ctx, pairs[0], blind_dir
+
+
+def test_budget_reserve_lets_one_of_two_racing_calls_through(tmp_path: Path) -> None:
+    mod = _mod()
+    budget = mod.Budget(tmp_path / "spend.jsonl", 3.50, 3.00)
+    barrier = threading.Barrier(2)
+    granted: list[bool] = []
+
+    def race() -> None:
+        barrier.wait()
+        granted.append(budget.reserve(3.00))
+
+    threads = [threading.Thread(target=race) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(granted) == [False, True]
+    assert budget.reserved == pytest.approx(3.00)
+    budget.settle("auditor_a", "m", mod.CallUsage(0.40, None, False), 3.00)
+    assert budget.reserved == 0.0
+    assert budget.spent == pytest.approx(0.40)
+
+
+def test_parallel_auditors_cannot_overshoot_the_cap(harness: Harness) -> None:
+    mod = harness.mod
+    for role in ("auditor_a", "auditor_b"):
+        harness.set_value("sleep", role, 0.5)
+    budget = mod.Budget(harness.run_dir / "spend.jsonl", 3.50, 3.00)
+    ctx, pair, blind_dir = _review_ctx(harness, budget)
+    barrier = threading.Barrier(2)
+    outcomes: dict[str, str] = {}
+
+    def review(role: str) -> None:
+        barrier.wait()
+        try:
+            record = mod.run_review(ctx, pair, role, "prompt", blind_dir)
+            outcomes[role] = str(record["status"])
+        except mod.BudgetReachedError:
+            outcomes[role] = "BUDGET_EXCEEDED"
+
+    threads = [
+        threading.Thread(target=review, args=(role,))
+        for role in ("auditor_a", "auditor_b")
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(outcomes.values()) == ["BUDGET_EXCEEDED", "OK"]
+    assert len(harness.calls()) == 1  # exactly one subprocess ran
+    assert budget.spent <= 3.50
+    assert budget.reserved == 0.0
+
+
+@pytest.mark.parametrize("error", [OSError("disk full"), KeyboardInterrupt()])
+def test_call_is_charged_when_saving_its_output_fails(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch, error: BaseException
+) -> None:
+    mod = harness.mod
+    budget = mod.Budget(harness.run_dir / "spend.jsonl", 50.0, 0.75)
+    ctx, pair, blind_dir = _review_ctx(harness, budget)
+    real_write = Path.write_text
+
+    def failing_write(
+        self: Path,
+        data: str,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+    ) -> int:
+        if self.suffix == ".stdout":
+            raise error
+        return real_write(self, data, encoding, errors, newline)
+
+    with monkeypatch.context() as patch, pytest.raises(type(error)):
+        patch.setattr(Path, "write_text", failing_write)
+        mod.run_review(ctx, pair, "auditor_b", "prompt", blind_dir)
+    assert len(harness.calls_for("auditor_b")) == 1  # the paid call did run
+    assert (harness.run_dir / "spend.jsonl").is_file()
+    rows = [(r["role"], r["cost_usd"], r["estimated"]) for r in harness.spend()]
+    assert rows == [("auditor_b", 0.75, True)]
+    assert budget.reserved == 0.0
+    assert budget.spent == pytest.approx(0.75)
+
+
+def test_interrupted_call_is_killed_and_charged(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = harness.mod
+    harness.set_value("sleep", "auditor_b", 30)
+    budget = mod.Budget(harness.run_dir / "spend.jsonl", 50.0, 0.75)
+    ctx, pair, blind_dir = _review_ctx(harness, budget)
+    started: list[int] = []
+    real_communicate = subprocess.Popen.communicate
+
+    def interrupted(
+        self: subprocess.Popen[str],
+        data: str | None = None,
+        timeout: float | None = None,
+    ) -> tuple[str, str]:
+        if not started:
+            started.append(self.pid)
+            raise KeyboardInterrupt
+        return real_communicate(self, data, timeout)
+
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(subprocess.Popen, "communicate", interrupted)
+        mod.run_review(ctx, pair, "auditor_b", "prompt", blind_dir)
+    with pytest.raises(ProcessLookupError):
+        os.kill(started[0], 0)  # the reviewer process was killed and reaped
+    rows = [(r["role"], r["cost_usd"], r["estimated"]) for r in harness.spend()]
+    assert rows == [("auditor_b", 0.75, True)]
+    assert budget.reserved == 0.0

@@ -1338,3 +1338,100 @@ def test_real_model_attempt_continues_into_repair(tmp_path: Path, case: str) -> 
     assert counter.read_text(encoding="utf-8").split() == ["0", "1"]
     assert record["repair_iterations"] == 1
     assert record["overall_status"] == "FAIL"
+
+
+# --- CRIT-03: spend-cap gaps ---------------------------------------------------
+
+
+@pytest.mark.parametrize("cost", [float("nan"), float("inf"), float("-inf")])
+def test_record_with_a_non_finite_usage_cost_is_rejected(cost: float) -> None:
+    record = _reference_record()
+    record["usage"] = {**USAGE_LINE, "cost_usd": cost, "calls": 1}
+    errors = grader.validate_record_invariants(record)
+    assert "usage.cost_usd must be a number >= 0 or null" in errors
+
+
+def _costly_agent(tmp_path: Path, cost: float) -> Path:
+    """Write an agent that bills ``cost`` per call and never fixes the task."""
+    agent = tmp_path / "costly_agent.py"
+    line = {**USAGE_LINE, "cost_usd": cost}
+    agent.write_text(
+        "import json, os\n"
+        "with open(os.environ['POLYGLOT_USAGE_FILE'], 'a') as fh:\n"
+        f"    fh.write(json.dumps({line!r}) + '\\n')\n",
+        encoding="utf-8",
+    )
+    return agent
+
+
+def test_repair_is_not_started_when_it_could_pass_the_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _count_agent_calls(monkeypatch)
+    with pytest.raises(trial_driver.TrialCrashedError) as info:
+        trial_driver.run_single_trial(
+            SQL_TASK,
+            "baseline",
+            f"{sys.executable} {_costly_agent(tmp_path, 1.80)}",
+            model_id="mock-model",
+            provider="local-test",
+            max_repairs=3,
+            budget_remaining_usd=2.00,
+            repair_reserve_usd=0.50,
+            root=REPO_ROOT,
+        )
+    assert len(calls) == 1  # repair attempt 1 is never spawned
+    assert info.value.budget_stop is True
+    assert info.value.launch_error is False
+    assert info.value.usage == {**USAGE_LINE, "cost_usd": 1.8, "calls": 1}
+    assert "budget" in str(info.value)
+
+
+def test_repairs_run_while_the_budget_allows_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _count_agent_calls(monkeypatch)
+    record = trial_driver.run_single_trial(
+        SQL_TASK,
+        "baseline",
+        f"{sys.executable} {_costly_agent(tmp_path, 0.10)}",
+        model_id="mock-model",
+        provider="local-test",
+        max_repairs=2,
+        budget_remaining_usd=2.00,
+        repair_reserve_usd=0.50,
+        root=REPO_ROOT,
+    )
+    assert len(calls) == 3
+    assert record["repair_iterations"] == 2
+
+
+def test_suite_stops_a_trial_before_a_repair_that_could_pass_the_cap(
+    tmp_path: Path,
+) -> None:
+    run = tmp_path / "run"
+    agent = _costly_agent(tmp_path, 1.80)
+    proc = _run_suite_cli(
+        run,
+        "--agent-cmd",
+        f"{sys.executable} {agent}",
+        "--arms",
+        "baseline",
+        "--max-repairs",
+        "3",
+        "--budget-usd",
+        "2.00",
+        "--unknown-trial-usd",
+        "0.50",
+    )
+    assert proc.returncode == 3, proc.stderr
+    assert "Traceback" not in proc.stderr
+    assert "STOP" in proc.stderr
+    assert _jsonl_rows(run / "records.jsonl") == []
+    crashed = _jsonl_rows(run / "records.crashed.jsonl")
+    assert len(crashed) == 1
+    assert crashed[0]["budget_stop"] is True
+    usage = crashed[0]["usage"]
+    assert isinstance(usage, dict)
+    assert usage["calls"] == 1  # only attempt 0 ran
+    assert usage["cost_usd"] == 1.8

@@ -81,9 +81,11 @@ def crashed_trials_path(out_path: Path) -> Path:
 
     For ``records.jsonl`` this is ``records.crashed.jsonl``. Each line is
     ``{"task_id", "arm", "seed", "pair_id", "model_id", "error", "usage",
-    "launch_error"}``, where ``usage`` has the trial-record ``usage`` shape or
-    is null, and ``launch_error`` is True when the builder never reached a
-    model (it could not start or was not logged in).
+    "launch_error", "budget_stop"}``, where ``usage`` has the trial-record
+    ``usage`` shape or is null, ``launch_error`` is True when the builder
+    never reached a model (it could not start or was not logged in), and
+    ``budget_stop`` is True when a repair attempt was not started because it
+    could pass the campaign cap.
 
     Args:
         out_path: The suite's records JSONL path.
@@ -145,8 +147,11 @@ def _check_budget(
     budget_usd: float,
     unknown_trial_usd: float,
     next_trial: str,
-) -> None:
+) -> float:
     """Refuse the next trial when spend plus one trial ceiling passes the cap.
+
+    Returns:
+        The campaign total so far, in USD.
 
     Raises:
         BudgetReachedError: If ``campaign total + unknown_trial_usd`` is above
@@ -161,6 +166,7 @@ def _check_budget(
             f"cap; stopping before {next_trial}. Records already written are kept."
         )
         raise BudgetReachedError(msg)
+    return total
 
 
 CRASH_EXIT = 4
@@ -180,6 +186,49 @@ def _crash_note(exc: RuntimeError, crashed_path: Path | None) -> str:
         f"STOP trial crashed: {exc}{where}. Rerun with --continue-on-crash to "
         "log crashed trials and finish the others."
     )
+
+
+def _log_crash(
+    exc: RuntimeError,
+    out_path: Path | None,
+    trial: dict[str, object],
+    *,
+    continue_on_crash: bool,
+) -> None:
+    """Log a crashed trial's spend, then stop the suite unless it may go on.
+
+    Args:
+        exc: The ``TrialCrashedError`` (from the loaded ``run-trial.py``).
+        out_path: Suite records path, or None (then nothing is logged).
+        trial: Trial identity: task, arm, seed, pair and model.
+        continue_on_crash: Whether an ordinary crash lets the suite go on.
+
+    Returns:
+        None when the suite goes on with the next trial.
+
+    Raises:
+        BudgetReachedError: If a repair was refused by the budget.
+        RuntimeError: ``exc`` itself for a launch failure, or for any crash
+            without ``continue_on_crash``.
+    """
+    launch_error = bool(getattr(exc, "launch_error", False))
+    budget_stop = bool(getattr(exc, "budget_stop", False))
+    if out_path is not None:
+        _append_crashed_trial(
+            crashed_trials_path(out_path),
+            {
+                **trial,
+                "error": str(exc),
+                "usage": getattr(exc, "usage", None),
+                "launch_error": launch_error,
+                "budget_stop": budget_stop,
+            },
+        )
+    if budget_stop:
+        msg = f"{exc}. Records already written are kept."
+        raise BudgetReachedError(msg) from exc
+    if launch_error or not continue_on_crash:
+        raise exc
 
 
 def _append_crashed_trial(path: Path, entry: dict[str, object]) -> None:
@@ -301,7 +350,9 @@ def run_ab_suite(
         budget_usd: Optional campaign cap in USD. Before each trial the
             campaign total (``scripts/uplift-spend.py`` over this run's
             directory and ``budget_run_dirs``) plus ``unknown_trial_usd`` must
-            not pass it. Needs ``out_path`` named ``records.jsonl``.
+            not pass it, and before each repair attempt the trial's spend so
+            far plus ``unknown_trial_usd`` must fit in what was left. Needs
+            ``out_path`` named ``records.jsonl``.
         budget_run_dirs: Earlier run dirs of the same campaign (tuning rounds).
             Each must exist as a directory; only this run's own dir may be new.
         unknown_trial_usd: Ceiling for a trial with unknown cost, also used as
@@ -330,8 +381,9 @@ def run_ab_suite(
             ``sandbox`` cannot run on this host (``SandboxUnavailableError``);
             ``budget_run_dirs`` is given without a budget; or a listed run dir
             is missing or not a directory.
-        BudgetReachedError: Before a trial that could pass ``budget_usd``;
-            records already written stay intact.
+        BudgetReachedError: Before a trial, or a repair attempt, that could
+            pass ``budget_usd``; records already written stay intact, and a
+            trial stopped mid-way is logged to ``crashed_trials_path``.
         FileExistsError: If ``out_path`` already holds records and ``append``
             is False, or a kept-workspace folder for this schedule already
             exists (checked before any trial runs).
@@ -379,10 +431,12 @@ def run_ab_suite(
     for (task_id, arm, seed, pair_id), keep_dir in zip(
         schedule, keep_dirs, strict=True
     ):
+        remaining: float | None = None
         if budget_usd is not None:
-            _check_budget(
+            spent = _check_budget(
                 spend_mod, budget_dirs, budget_usd, trial_ceiling, f"{pair_id} {arm}"
             )
+            remaining = budget_usd - spent
         try:
             rec: dict[str, object] = trial_mod.run_single_trial(
                 task_id,
@@ -402,26 +456,23 @@ def run_ab_suite(
                 agent_timeout_seconds=agent_timeout_seconds,
                 effort=effort,
                 keep_workspace=keep_dir,
+                budget_remaining_usd=remaining,
+                repair_reserve_usd=trial_ceiling,
                 root=root,
             )
         except trial_mod.TrialCrashedError as exc:
-            # Keep the crashed trial's spend before the suite stops or goes on.
-            if out_path is not None:
-                _append_crashed_trial(
-                    crashed_trials_path(out_path),
-                    {
-                        "task_id": task_id,
-                        "arm": arm,
-                        "seed": seed,
-                        "pair_id": pair_id,
-                        "model_id": model_id,
-                        "error": str(exc),
-                        "usage": exc.usage,
-                        "launch_error": exc.launch_error,
-                    },
-                )
-            if exc.launch_error or not continue_on_crash:
-                raise
+            _log_crash(
+                exc,
+                out_path,
+                {
+                    "task_id": task_id,
+                    "arm": arm,
+                    "seed": seed,
+                    "pair_id": pair_id,
+                    "model_id": model_id,
+                },
+                continue_on_crash=continue_on_crash,
+            )
             crashed += 1
             print(f"CRASHED {pair_id} {arm}: {exc}", file=sys.stderr, flush=True)
             continue

@@ -12,8 +12,12 @@ submission of the same task and seed), this script:
 4. parses every answer against its line contract, retries a broken answer
    once, and records the result in ``reviews.jsonl`` (``OK``, ``INVALID``,
    ``ERROR``, or ``LAUNCH_ERROR``); raw answers go under ``reviews/``;
-5. appends the cost of every model call to ``spend.jsonl`` and refuses the
-   next call once the campaign total reaches ``--budget-usd``. The campaign
+5. appends the cost of every model call to ``spend.jsonl`` and refuses a
+   call unless the campaign total, plus a hold of ``--unknown-call-usd`` for
+   each call still running and for this one, stays within ``--budget-usd``
+   (so the two parallel auditors cannot both pass the cap). Every started
+   call is charged, even if saving its output fails or it is interrupted.
+   The campaign
    total (``scripts/uplift-spend.py``) covers builder spend in the records,
    crashed trials, and review spend, over this run directory and every
    ``--budget-run-dirs`` directory (each must exist), so builds and reviews
@@ -188,6 +192,13 @@ class CallUsage:
     cost_usd: float | None
     tokens: dict[str, int] | None
     estimated: bool
+
+
+@dataclass
+class CallTracker:
+    """Set by ``run_harness`` once the reviewer process has started."""
+
+    started: bool = False
 
 
 def _free_call() -> CallUsage:
@@ -1011,6 +1022,7 @@ def run_harness(
     output_file: Path,
     timeout_seconds: int,
     rates: tuple[float, ...] | None,
+    tracker: CallTracker | None = None,
 ) -> CallResult:
     """Run one reviewer command and collect its answer and usage.
 
@@ -1025,6 +1037,8 @@ def run_harness(
         output_file: Where the answer text is written (Codex writes it itself).
         timeout_seconds: Wall-clock limit; the process group is killed after.
         rates: Per-Mtok prices for token-only CLIs, or None.
+        tracker: Marked ``started`` as soon as the process runs, so a caller
+            can charge a call that raised afterwards.
 
     Returns:
         The call's answer, usage, and error (None on exit code 0). A call that
@@ -1032,7 +1046,8 @@ def run_harness(
         ``is_launch_failure``) has ``launch_error`` set and a zero cost.
 
     Raises:
-        None.
+        OSError: If an output file cannot be written.
+        KeyboardInterrupt: If interrupted; the process group is killed first.
 
     Time complexity:
         O(T + B) for run time T and output size B.
@@ -1065,6 +1080,8 @@ def run_harness(
         output_file.with_suffix(".stderr").write_text(f"{exc}\n", encoding="utf-8")
         output_file.write_text("", encoding="utf-8")
         return CallResult("", _free_call(), f"launch failed: {exc}", launch_error=True)
+    if tracker is not None:
+        tracker.started = True
     try:
         stdout, stderr = proc.communicate(timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
@@ -1072,6 +1089,13 @@ def run_harness(
             os.killpg(proc.pid, signal.SIGKILL)
         stdout, stderr = proc.communicate()
         error: str | None = f"timed out after {timeout_seconds}s"
+    except BaseException:
+        # Interrupted (Ctrl-C): the reviewer runs in its own session, so it
+        # would keep spending unless its whole process group is killed.
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        raise
     else:
         error = None if proc.returncode == 0 else f"exit {proc.returncode}"
     output_file.with_suffix(".stdout").write_text(stdout, encoding="utf-8")
@@ -1107,10 +1131,14 @@ def run_harness(
 
 
 class Budget:
-    """Thread-safe spend ledger that refuses calls once the cap is reached.
+    """Thread-safe spend ledger that never lets running calls pass the cap.
 
     The starting total is the campaign spend so far (builds, crashed builds,
-    and review calls, estimated charges included); each new call adds to it.
+    and review calls, estimated charges included); each settled call adds to
+    it. Before a call starts, ``reserve`` holds its worst-case cost (the
+    unknown-call ceiling) under the same lock that checks the cap, so two
+    calls started at once can never both pass it; ``settle`` releases the
+    hold and records what the call really cost.
     """
 
     def __init__(
@@ -1126,7 +1154,8 @@ class Budget:
         Args:
             ledger: This run's ``spend.jsonl``; new calls are appended to it.
             limit_usd: Campaign cap in USD.
-            unknown_call_usd: Charge for a call whose cost is unknown.
+            unknown_call_usd: Charge for a call whose cost is unknown, and the
+                amount held for each call while it runs.
             spent_usd: Campaign spend so far, from ``campaign_total``.
         """
         self._ledger = ledger
@@ -1134,6 +1163,8 @@ class Budget:
         self._unknown_call_usd = unknown_call_usd
         self._lock = Lock()
         self._spent = spent_usd
+        self._reserved = 0.0
+        self._holds = 0
 
     @property
     def spent(self) -> float:
@@ -1141,47 +1172,121 @@ class Budget:
         with self._lock:
             return self._spent
 
-    def authorize(self) -> None:
-        """Raise ``BudgetReachedError`` if the next call must not be made."""
+    @property
+    def reserved(self) -> float:
+        """Return the USD held for calls that are still running."""
         with self._lock:
-            # Written to fail closed: a NaN spend or limit stops the run.
-            if not self._spent < self._limit - BUDGET_EPSILON:
-                msg = (
-                    f"budget reached: spent ${self._spent:.4f} of "
-                    f"${self._limit:.2f}; no further model call is made"
-                )
-                raise BudgetReachedError(msg)
+            return self._reserved
 
-    def charge(self, role: str, model_id: str, usage: CallUsage) -> None:
-        """Append one call to the ledger.
+    @property
+    def unknown_call_usd(self) -> float:
+        """Return the charge for a call of unknown cost (also its hold)."""
+        return self._unknown_call_usd
+
+    def reserve(self, estimated_usd: float) -> bool:
+        """Hold ``estimated_usd`` for a call about to start.
+
+        Args:
+            estimated_usd: Worst-case cost of the call.
+
+        Returns:
+            True, with the amount held, iff ``spent + reserved +
+            estimated_usd`` stays within the cap; False otherwise (nothing
+            is held). A NaN anywhere refuses.
+
+        Raises:
+            None.
+
+        Time complexity:
+            O(1).
+
+        Space complexity:
+            O(1).
+        """
+        with self._lock:
+            # Written to fail closed: a NaN spend, hold, or limit refuses.
+            total = self._spent + self._reserved + estimated_usd
+            if not total <= self._limit + BUDGET_EPSILON:
+                return False
+            self._reserved += estimated_usd
+            self._holds += 1
+            return True
+
+    def refusal(self, estimated_usd: float) -> str:
+        """Return the message for a call that ``reserve`` refused."""
+        with self._lock:
+            return (
+                f"budget reached: spent ${self._spent:.4f} and held "
+                f"${self._reserved:.2f} for running calls of the "
+                f"${self._limit:.2f} cap; a call that may cost "
+                f"${estimated_usd:.2f} is not made"
+            )
+
+    def settle(
+        self,
+        role: str,
+        model_id: str,
+        usage: CallUsage | None,
+        reserved_usd: float,
+    ) -> None:
+        """Release a call's hold and append what it cost to the ledger.
 
         A call whose cost cannot be determined (timeout, unparsed output,
         missing usage, or a NaN, infinite or negative cost) is charged the
-        unknown-call ceiling, marked estimated, so the cap is never reached on
-        an undercount.
+        unknown-call ceiling, marked estimated, so the cap is never reached
+        on an undercount. ``usage`` None means the call never started: the
+        hold is released and nothing is charged.
+
+        Args:
+            role: Review role of the call.
+            model_id: Model the call used.
+            usage: The call's usage, or None if it never started.
+            reserved_usd: Amount ``reserve`` held for this call.
+
+        Returns:
+            None.
+
+        Raises:
+            OSError: If the ledger cannot be written; the hold is still
+                released and the spend still counted.
+
+        Time complexity:
+            O(1).
+
+        Space complexity:
+            O(1).
         """
-        stage = JUDGE_ROLE if role == JUDGE_ROLE else "review"
-        cost = usage.cost_usd
-        known = cost is not None and math.isfinite(cost) and cost >= 0
-        if cost is None or not known:
-            cost = self._unknown_call_usd
-            print(
-                f"WARNING: cost unknown for a {role} call; charged the "
-                f"unknown-call ceiling ${cost:.2f} (estimated).",
-                file=sys.stderr,
-            )
-        entry = {
-            "stage": stage,
-            "role": role,
-            "model_id": model_id,
-            "cost_usd": cost,
-            "estimated": usage.estimated or not known,
-        }
+        entry: dict[str, object] | None = None
+        cost = 0.0
+        if usage is not None:
+            stage = JUDGE_ROLE if role == JUDGE_ROLE else "review"
+            given = usage.cost_usd
+            known = given is not None and math.isfinite(given) and given >= 0
+            if known and given is not None:
+                cost = given
+            else:
+                cost = self._unknown_call_usd
+                print(
+                    f"WARNING: cost unknown for a {role} call; charged the "
+                    f"unknown-call ceiling ${cost:.2f} (estimated).",
+                    file=sys.stderr,
+                )
+            entry = {
+                "stage": stage,
+                "role": role,
+                "model_id": model_id,
+                "cost_usd": cost,
+                "estimated": usage.estimated or not known,
+            }
         with self._lock:
-            self._ledger.parent.mkdir(parents=True, exist_ok=True)
-            with self._ledger.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(entry) + "\n")
+            self._holds -= 1
+            # Exactly zero once no call runs, whatever rounding left behind.
+            self._reserved = 0.0 if self._holds <= 0 else self._reserved - reserved_usd
             self._spent += cost
+            if entry is not None:
+                self._ledger.parent.mkdir(parents=True, exist_ok=True)
+                with self._ledger.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(entry) + "\n")
 
 
 def _sum_usage(usages: list[CallUsage]) -> tuple[float | None, dict[str, int] | None]:
@@ -1385,8 +1490,8 @@ def run_review(
         The review record (status ``OK``, ``INVALID``, or ``ERROR``).
 
     Raises:
-        BudgetReachedError: Before any attempt once the cap is reached; the
-            unfinished review is then not recorded.
+        BudgetReachedError: Before any attempt whose unknown-call hold could
+            pass the cap; the unfinished review is then not recorded.
 
     Time complexity:
         O(MAX_ATTEMPTS * call time).
@@ -1399,22 +1504,9 @@ def run_review(
     prompt_file = pair_dir / f"{role}-prompt.md"
     prompt_file.write_text(prompt, encoding="utf-8")
     outcome = ReviewOutcome()
-    budget = ctx.budget
     for attempt in range(1, MAX_ATTEMPTS + 1):
-        if budget is not None:
-            budget.authorize()
         output_file = pair_dir / f"{role}-attempt-{attempt}.txt"
-        with review_copy(blind_dir) as workdir:
-            call = run_harness(
-                spec,
-                workdir=workdir,
-                prompt_file=prompt_file,
-                output_file=output_file,
-                timeout_seconds=ctx.timeout_seconds,
-                rates=ctx.rates,
-            )
-        if budget is not None:
-            budget.charge(role, spec.model, call.usage)
+        call = _paid_call(ctx, spec, prompt_file, output_file, blind_dir)
         outcome.usages.append(call.usage)
         outcome.attempts = attempt
         outcome.raw_path = output_file.relative_to(ctx.run_dir).as_posix()
@@ -1429,6 +1521,73 @@ def run_review(
         if outcome.status == "OK":
             break
     return build_record(pair, spec, outcome)
+
+
+def _paid_call(
+    ctx: ReviewContext,
+    spec: RoleSpec,
+    prompt_file: Path,
+    output_file: Path,
+    blind_dir: Path,
+) -> CallResult:
+    """Make one reviewer call inside a budget hold that is always settled.
+
+    The hold (the unknown-call ceiling) is taken before the call starts. The
+    ``finally`` block settles it on every exit, ``KeyboardInterrupt``
+    included: with the call's usage, with the unknown-call ceiling when the
+    process started but its result was lost, or with nothing when it never
+    started.
+
+    Args:
+        ctx: Review context with the budget.
+        spec: Role that makes the call.
+        prompt_file: Rendered prompt.
+        output_file: Answer file for this attempt.
+        blind_dir: Blinded pair to copy for the reviewer.
+
+    Returns:
+        The call result.
+
+    Raises:
+        BudgetReachedError: If the hold would let spend pass the cap; no
+            call is made.
+        OSError: If the copy or an output file cannot be written.
+
+    Time complexity:
+        O(call time + S) for the size S of the blinded pair.
+
+    Space complexity:
+        O(S) on disk for the private copy.
+    """
+    budget = ctx.budget
+    hold = 0.0
+    if budget is not None:
+        hold = budget.unknown_call_usd
+        if not budget.reserve(hold):
+            raise BudgetReachedError(budget.refusal(hold))
+    tracker = CallTracker()
+    call: CallResult | None = None
+    try:
+        with review_copy(blind_dir) as workdir:
+            call = run_harness(
+                spec,
+                workdir=workdir,
+                prompt_file=prompt_file,
+                output_file=output_file,
+                timeout_seconds=ctx.timeout_seconds,
+                rates=ctx.rates,
+                tracker=tracker,
+            )
+    finally:
+        if budget is not None:
+            if call is not None:
+                usage: CallUsage | None = call.usage
+            elif tracker.started:
+                usage = CallUsage(None, None, estimated=True)  # result lost
+            else:
+                usage = None  # never started: nothing to charge
+            budget.settle(spec.role, spec.model, usage, hold)
+    return call
 
 
 def _launch_stop(ctx: ReviewContext, record: Record) -> ReviewLaunchError:

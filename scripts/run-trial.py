@@ -37,6 +37,8 @@ DEFAULT_EFFORT = "medium"
 USAGE_FILE_ENV = "POLYGLOT_USAGE_FILE"
 DOCKER_USAGE_PATH = "/tmp/usage.jsonl"  # noqa: S108
 USAGE_COUNT_KEYS: tuple[str, ...] = ("input_tokens", "output_tokens", "duration_ms")
+# Matches DEFAULT_UNKNOWN_TRIAL_USD in uplift-spend.py.
+DEFAULT_REPAIR_RESERVE_USD = 1.00
 # Optional per-call count (cache reads + writes); older agents leave it out.
 CACHED_INPUT_KEY = "cached_input_tokens"
 # Build output and tool caches left out of kept workspaces (not the submission).
@@ -978,6 +980,8 @@ class TrialCrashedError(RuntimeError):
     ``launch_error`` is True when the builder never reached a model (it could
     not start, or exited on attempt 0 without output; see
     ``is_launch_failure``): every later trial would fail the same way.
+    ``budget_stop`` is True when a repair attempt was not started because it
+    could take campaign spend past the cap.
     """
 
     def __init__(
@@ -986,11 +990,93 @@ class TrialCrashedError(RuntimeError):
         *,
         usage: dict[str, object] | None,
         launch_error: bool = False,
+        budget_stop: bool = False,
     ) -> None:
-        """Store ``message``, the crashed trial's ``usage``, and ``launch_error``."""
+        """Store ``message``, the trial's ``usage``, and why it stopped."""
         super().__init__(message)
         self.usage = usage
         self.launch_error = launch_error
+        self.budget_stop = budget_stop
+
+
+def trial_spend(usage_file: Path, unknown_call_usd: float) -> float:
+    """Return a trial's spend so far, charging each unknown-cost call a ceiling.
+
+    Args:
+        usage_file: Trial usage JSONL file.
+        unknown_call_usd: Charge for a call whose cost is unknown.
+
+    Returns:
+        Known costs plus ``unknown_call_usd`` per call of unknown cost; 0.0
+        when the file is missing.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(N) for file size N.
+
+    Space complexity:
+        O(N).
+    """
+    if not usage_file.is_file():
+        return 0.0
+    total = 0.0
+    text = usage_file.read_text(encoding="utf-8", errors="replace")
+    for raw in text.splitlines():
+        parsed = _usage_line(raw) if raw.strip() else None
+        if parsed is not None:
+            cost = parsed[0]
+            total += unknown_call_usd if cost is None else cost
+    return total
+
+
+def _check_repair_budget(
+    *,
+    attempt: int,
+    label: str,
+    usage_file: Path,
+    remaining_usd: float | None,
+    reserve_usd: float,
+) -> None:
+    """Refuse a repair attempt whose cost could pass the campaign cap.
+
+    Args:
+        attempt: Zero-based attempt about to start; attempt 0 is never
+            refused here (the suite checked it before the trial).
+        label: Trial label for the message.
+        usage_file: Trial usage JSONL file.
+        remaining_usd: Campaign budget left when the trial started, or None
+            for no cap.
+        reserve_usd: Worst-case cost of one more attempt.
+
+    Returns:
+        None.
+
+    Raises:
+        TrialCrashedError: With ``budget_stop=True`` when the trial's spend
+            plus ``reserve_usd`` would pass ``remaining_usd``.
+
+    Time complexity:
+        O(N) for usage file size N.
+
+    Space complexity:
+        O(N).
+    """
+    if attempt == 0 or remaining_usd is None:
+        return
+    spent = trial_spend(usage_file, reserve_usd)
+    # Written to fail closed: a NaN anywhere stops the repair.
+    if not spent + reserve_usd <= remaining_usd + 1e-9:
+        msg = (
+            f"budget reached: {label} has spent ${spent:.2f}; repair attempt "
+            f"{attempt} (up to ${reserve_usd:.2f}) could pass the "
+            f"${remaining_usd:.2f} left in the campaign, so it was not started "
+            "and the trial was not graded"
+        )
+        raise TrialCrashedError(
+            msg, usage=summarize_usage(usage_file), budget_stop=True
+        )
 
 
 def is_launch_failure(
@@ -1289,6 +1375,8 @@ def run_single_trial(
     isolation: str = "home",
     effort: str = DEFAULT_EFFORT,
     keep_workspace: Path | None = None,
+    budget_remaining_usd: float | None = None,
+    repair_reserve_usd: float = DEFAULT_REPAIR_RESERVE_USD,
     root: Path = ROOT,
 ) -> dict[str, object]:
     """Execute one isolated trial (1 initial attempt + up to ``max_repairs``).
@@ -1320,6 +1408,11 @@ def run_single_trial(
             ``{effort}`` template placeholder.
         keep_workspace: Optional directory that receives a copy of the final
             workspace; it must not exist yet.
+        budget_remaining_usd: Campaign budget left when the trial starts, or
+            None for no cap. Before each repair attempt the trial's spend so
+            far plus ``repair_reserve_usd`` must fit in it.
+        repair_reserve_usd: Worst-case cost of one repair attempt (also
+            charged for a call of unknown cost).
         root: Repository root directory.
 
     Returns:
@@ -1336,7 +1429,9 @@ def run_single_trial(
             that keeps the original message and carries the trial's ``usage``.
             It has ``launch_error=True``, with no record and no repair
             attempt, when the agent cannot start or attempt 0 fails before
-            reaching a model (``is_launch_failure``). A failed
+            reaching a model (``is_launch_failure``). It has
+            ``budget_stop=True``, with no record, when a repair attempt could
+            pass ``budget_remaining_usd`` and was not started. A failed
             ``keep_workspace`` copy only prints a warning.
 
     Time complexity:
@@ -1406,6 +1501,13 @@ def run_single_trial(
         repairs_used = 0
 
         for attempt in range(max_repairs + 1):
+            _check_repair_budget(
+                attempt=attempt,
+                label=f"{task_id} {arm}",
+                usage_file=usage_file,
+                remaining_usd=budget_remaining_usd,
+                reserve_usd=repair_reserve_usd,
+            )
             env["EVAL_ATTEMPT"] = str(attempt)
             ws_arg = Path("/workspace") if docker_image else workspace
             prompt_arg = ws_arg / "PROMPT.md"
