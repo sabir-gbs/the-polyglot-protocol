@@ -1,5 +1,7 @@
 # Protocol Uplift Report: uplift-pilot
 
+> WARNING: UNCONTAINED builds. 30 trial(s) ran with `--isolation home` or `cli-native`, where the builder could read every task's `reference/` and `hidden-tests/`. Treat their pass rates and reviews as possibly contaminated (see Method and limits).
+
 ## Headline
 
 15 paired trials counted; 0 excluded from the uplift (see Method and limits).
@@ -281,6 +283,8 @@ Builder usage per arm (from trial records). Uncached input leaves out prompt-cac
 - Protocol git SHA (information only; `-dirty` also counts untracked run data): 00600d8c830900d9ee23016bcc749fa413db0221-dirty, be0943e77493d483e00c90f00924e5bf3e0e7c2b-dirty.
 - Seeds are repeat indices (0, 1, 2), not sampling seeds: they label repeated runs of the same task.
 - Builder effort: medium. Timeout per trial: 900.
+- Builder containment: cli-native (30 trials).
+- WARNING: 30 trial(s) ran without filesystem containment (`home` or `cli-native`, `host_repo_access`): their builders could read every task's `reference/` and `hidden-tests/`, so their results may be contaminated.
 - Blinding: reviewers saw code and tests as sides A and B; the sealed mapping was applied only when building this report.
 - Delivered instructions (`instructions_sha256`): one hash per task and arm, so every trial of a task and arm got the same text.
 

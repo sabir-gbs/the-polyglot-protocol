@@ -578,6 +578,9 @@ def test_run_ab_suite_counterbalanced_schedule_and_execution(tmp_path: Path) -> 
         model_id="mock-inkling-v1",
         provider="local",
         out_path=out_jsonl,
+        # The stub copies grader files, so it needs the uncontained mode.
+        isolation="home",
+        allow_host_repo_access=True,
         root=REPO_ROOT,
     )
     assert summary["total_records"] == 2
@@ -606,6 +609,9 @@ def test_run_ab_suite_max_repairs_zero_records_first_attempt(tmp_path: Path) -> 
         provider="local",
         out_path=out_jsonl,
         max_repairs=0,
+        # The stub copies grader files, so it needs the uncontained mode.
+        isolation="home",
+        allow_host_repo_access=True,
         root=REPO_ROOT,
     )
     rec = json.loads(out_jsonl.read_text(encoding="utf-8").splitlines()[0])

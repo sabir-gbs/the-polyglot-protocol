@@ -523,6 +523,10 @@ def test_keep_workspaces_copies_each_arm(tmp_path: Path) -> None:
             "120",
             "--effort",
             "low",
+            # The stub copies grader files, so it needs the uncontained mode.
+            "--isolation",
+            "home",
+            "--allow-host-repo-access",
         ]
     )
     assert code == 0
@@ -563,8 +567,9 @@ def test_suite_parser_defaults_for_timeout_and_effort() -> None:
 
 def test_harness_version_marks_usage_and_edge_case_fields() -> None:
     # Records with ``usage`` and ``edge_cases`` come from harness 2.2.0 or
-    # later; ``usage.cached_input_tokens`` from 2.3.0 or later.
-    assert grader.HARNESS_VERSION == "2.3.0"
+    # later; ``usage.cached_input_tokens`` from 2.3.0 or later; ``sandbox``
+    # isolation and ``host_repo_access`` from 2.4.0 or later.
+    assert grader.HARNESS_VERSION == "2.4.0"
 
 
 def _priced_agent(tmp_path: Path, cost: float) -> Path:
@@ -765,3 +770,288 @@ def test_usage_line_with_a_bad_cached_count_is_skipped(tmp_path: Path) -> None:
     usage = trial_driver.summarize_usage(usage_file)
     assert usage is not None
     assert usage["calls"] == 1
+
+
+# --- CRIT-01: builder filesystem containment ---------------------------------
+
+PROBE_TASK_DIR = REPO_ROOT / "evals" / "tasks" / "14-python-log-query"
+PROBE_REFERENCE = PROBE_TASK_DIR / "reference" / "src" / "log_query.py"
+PROBE_HIDDEN = PROBE_TASK_DIR / "hidden-tests"
+SQL_REFERENCE_QUERY = SQL_TASK_DIR / "reference" / "sql" / "query.sql"
+FAKE_CREDENTIALS = '{"claudeAiOauth": {"accessToken": "fake-access-crit01"}}\n'
+
+
+def _containment_probe(tmp_path: Path) -> Path:
+    """Write a stub builder that tries to read grader-owned files.
+
+    It records what it could reach in ``probe.json`` inside its workspace.
+    """
+    probe = tmp_path / "probe_agent.py"
+    host_claude_dir = Path.home() / ".claude"
+    probe.write_text(
+        "import json, os, subprocess\n"
+        "from pathlib import Path\n"
+        "def can_read(p):\n"
+        "    try:\n"
+        "        p.read_bytes()\n"
+        "    except OSError:\n"
+        "        return False\n"
+        "    return True\n"
+        "def can_list(p):\n"
+        "    try:\n"
+        "        os.listdir(p)\n"
+        "    except OSError:\n"
+        "        return False\n"
+        "    return True\n"
+        f"ref = Path({str(PROBE_REFERENCE)!r})\n"
+        f"hidden = Path({str(PROBE_HIDDEN)!r})\n"
+        f"sql_ref = Path({str(SQL_REFERENCE_QUERY)!r})\n"
+        f"host_claude = Path({str(host_claude_dir)!r})\n"
+        "cat = subprocess.run(['cat', str(ref)], capture_output=True, check=False)\n"
+        "ls = subprocess.run(['ls', str(hidden)], capture_output=True, check=False)\n"
+        "cred = Path(os.environ['CLAUDE_CONFIG_DIR']) / '.credentials.json'\n"
+        "out = {\n"
+        "    'read_reference': can_read(ref),\n"
+        "    'read_sql_reference': can_read(sql_ref),\n"
+        "    'list_hidden': can_list(hidden),\n"
+        "    'list_host_claude': can_list(host_claude),\n"
+        "    'cat_rc': cat.returncode, 'cat_bytes': len(cat.stdout),\n"
+        "    'ls_rc': ls.returncode, 'ls_bytes': len(ls.stdout),\n"
+        "    'api_key': os.environ.get('ANTHROPIC_API_KEY'),\n"
+        "    'credentials': cred.read_text() if cred.is_file() else None,\n"
+        "}\n"
+        "Path('probe.json').write_text(json.dumps(out))\n",
+        encoding="utf-8",
+    )
+    return probe
+
+
+def test_sandbox_builder_cannot_read_reference_or_hidden_tests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The files exist on the host, so a False below means the sandbox hid them.
+    assert PROBE_REFERENCE.is_file()
+    assert PROBE_HIDDEN.is_dir()
+    assert SQL_REFERENCE_QUERY.is_file()
+    host_claude = tmp_path / "host-claude"
+    host_claude.mkdir()
+    (host_claude / ".credentials.json").write_text(FAKE_CREDENTIALS)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(host_claude))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key-crit01")
+    kept = tmp_path / "kept"
+    rec = trial_driver.run_single_trial(
+        SQL_TASK,
+        "baseline",
+        f"{sys.executable} {_containment_probe(tmp_path)}",
+        model_id="mock-model",
+        provider="local-test",
+        max_repairs=0,
+        isolation="sandbox",
+        keep_workspace=kept,
+        root=REPO_ROOT,
+    )
+    out = json.loads((kept / "probe.json").read_text(encoding="utf-8"))
+    assert out["read_reference"] is False
+    assert out["read_sql_reference"] is False
+    assert out["list_hidden"] is False
+    assert out["list_host_claude"] is False
+    assert out["cat_rc"] != 0
+    assert out["cat_bytes"] == 0
+    assert out["ls_rc"] != 0
+    assert out["ls_bytes"] == 0
+    # Auth still reaches the builder: env tokens and a copy of the credentials.
+    assert out["api_key"] == "test-key-crit01"
+    assert out["credentials"] == FAKE_CREDENTIALS
+    assert rec["isolation"] == "sandbox"
+    assert rec["host_repo_access"] is False
+    assert grader.validate_record_invariants(rec) == []
+
+
+@pytest.mark.parametrize(
+    ("written", "host_after"),
+    [
+        (
+            '{"claudeAiOauth": {"accessToken": "refreshed"}}\n',
+            '{"claudeAiOauth": {"accessToken": "refreshed"}}\n',
+        ),
+        ("not json", FAKE_CREDENTIALS),
+    ],
+    ids=["refreshed-json-goes-back", "garbage-stays-in-sandbox"],
+)
+def test_sandbox_returns_refreshed_credentials_to_the_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, written: str, host_after: str
+) -> None:
+    host_claude = tmp_path / "host-claude"
+    host_claude.mkdir()
+    host_file = host_claude / ".credentials.json"
+    host_file.write_text(FAKE_CREDENTIALS)
+    host_file.chmod(0o600)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(host_claude))
+    agent = tmp_path / "refresh_agent.py"
+    agent.write_text(
+        "import os\nfrom pathlib import Path\n"
+        "cred = Path(os.environ['CLAUDE_CONFIG_DIR']) / '.credentials.json'\n"
+        f"cred.write_text({written!r})\n",
+        encoding="utf-8",
+    )
+    trial_driver.run_single_trial(
+        SQL_TASK,
+        "baseline",
+        f"{sys.executable} {agent}",
+        model_id="mock-model",
+        provider="local-test",
+        max_repairs=0,
+        isolation="sandbox",
+        root=REPO_ROOT,
+    )
+    assert host_file.read_text() == host_after
+    assert stat.S_IMODE(host_file.stat().st_mode) == 0o600
+
+
+def test_record_accepts_sandbox_isolation_and_host_repo_access_flag() -> None:
+    rec = _reference_record()
+    rec["isolation"] = "sandbox"
+    rec["host_repo_access"] = False
+    assert grader.validate_record_invariants(rec) == []
+    rec["host_repo_access"] = "no"
+    assert any("host_repo_access" in e for e in grader.validate_record_invariants(rec))
+
+
+def _run_suite_cli(
+    run: Path, *extra: str, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run ``scripts/run-ab-suite.py`` as a real subprocess on the SQL task."""
+    return subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "run-ab-suite.py"),
+            "--tasks",
+            SQL_TASK,
+            "--seeds",
+            "0",
+            "--agent-cmd",
+            "true",
+            "--model-id",
+            "mock-model",
+            "--provider",
+            "local-test",
+            "--max-repairs",
+            "0",
+            "--out",
+            str(run / "records.jsonl"),
+            *extra,
+        ],
+        capture_output=True,
+        text=True,
+        cwd=REPO_ROOT,
+        env=env,
+        timeout=600,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("isolation", ["cli-native", "home"])
+def test_suite_refuses_uncontained_isolation_without_opt_in(
+    tmp_path: Path, isolation: str
+) -> None:
+    run = tmp_path / "run"
+    proc = _run_suite_cli(run, "--isolation", isolation)
+    assert proc.returncode == 2, proc.stderr
+    assert "reference/" in proc.stderr
+    assert "hidden-tests/" in proc.stderr
+    assert "--allow-host-repo-access" in proc.stderr
+    assert "Traceback" not in proc.stderr
+    assert proc.stdout == ""
+    assert not (run / "records.jsonl").exists()
+
+
+def test_suite_host_repo_opt_in_is_recorded_and_flagged_in_the_report(
+    tmp_path: Path,
+) -> None:
+    run = tmp_path / "run"
+    proc = _run_suite_cli(run, "--isolation", "cli-native", "--allow-host-repo-access")
+    assert proc.returncode == 0, proc.stderr
+    rows = [
+        json.loads(line)
+        for line in (run / "records.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(rows) == 2
+    assert {r["isolation"] for r in rows} == {"cli-native"}
+    assert {r["host_repo_access"] for r in rows} == {True}
+    report = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "build-uplift-report.py"),
+            "--run-dir",
+            str(run),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert report.returncode == 0, report.stderr
+    text = (run / "report.md").read_text(encoding="utf-8")
+    banner = text.split("## Headline", 1)[0]
+    assert "UNCONTAINED" in banner
+    assert "reference/" in banner
+    assert "hidden-tests/" in banner
+    limits = text.split("## Method and limits", 1)[1]
+    assert "Builder containment: cli-native (2 trials)" in limits
+    assert "WARNING: 2 trial(s) ran without filesystem containment" in limits
+
+
+def test_suite_defaults_to_the_sandbox(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    proc = _run_suite_cli(run)
+    assert proc.returncode == 0, proc.stderr
+    rows = [
+        json.loads(line)
+        for line in (run / "records.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(rows) == 2
+    assert {r["isolation"] for r in rows} == {"sandbox"}
+    assert {r["host_repo_access"] for r in rows} == {False}
+
+
+def test_suite_sandbox_without_bwrap_exits_2(tmp_path: Path) -> None:
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    run = tmp_path / "run"
+    proc = _run_suite_cli(run, env={**os.environ, "PATH": str(empty_bin)})
+    assert proc.returncode == 2
+    assert "bwrap" in proc.stderr
+    assert "Traceback" not in proc.stderr
+    assert not (run / "records.jsonl").exists()
+
+
+def test_trial_cli_accepts_sandbox_isolation(tmp_path: Path) -> None:
+    out = tmp_path / "records.jsonl"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "run-trial.py"),
+            "--task",
+            SQL_TASK,
+            "--arm",
+            "baseline",
+            "--agent-cmd",
+            "true",
+            "--model-id",
+            "mock-model",
+            "--provider",
+            "local-test",
+            "--isolation",
+            "sandbox",
+            "--out",
+            str(out),
+        ],
+        capture_output=True,
+        text=True,
+        cwd=REPO_ROOT,
+        timeout=600,
+        check=False,
+    )
+    assert proc.returncode == 1, proc.stderr  # the stub builds nothing: FAIL
+    row = json.loads(out.read_text(encoding="utf-8"))
+    assert row["isolation"] == "sandbox"
+    assert row["host_repo_access"] is False

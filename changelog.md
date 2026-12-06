@@ -3,6 +3,21 @@
 All notable changes to The Polyglot Protocol are recorded here. The newest
 entry is first. Dates use `YYYY-MM-DD`.
 
+## Unreleased: gap remediation
+
+Branch `feat/gap-remediation`, 2026-12-06. Item IDs come from the gap
+remediation PRD.
+
+### Changes
+
+- `CRIT-01`: builders can no longer read the grader's files. A new
+  `--isolation sandbox` mode (bubblewrap) hides the repository, the user's
+  home, and temporary dirs from the builder while keeping its login, and is
+  the `run-ab-suite.py` default. The suite refuses `home` and `cli-native`
+  unless `--allow-host-repo-access` is passed; records carry
+  `host_repo_access` (harness `2.4.0`) and the report flags uncontained
+  trials.
+
 ## Unreleased: protocol uplift benchmark
 
 Branch `feat/protocol-uplift-benchmark`, 2026-12-05.

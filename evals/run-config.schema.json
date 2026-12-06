@@ -43,8 +43,9 @@
     "pair_id": { "type": ["string", "null"] },
     "isolation": {
       "type": ["string", "null"],
-      "enum": ["home", "cli-native", "docker", null]
+      "enum": ["sandbox", "home", "cli-native", "docker", null]
     },
+    "host_repo_access": { "type": "boolean" },
     "arm": {
       "type": "string",
       "enum": ["baseline", "baseline-retry", "treatment", "reference", "faulty"]

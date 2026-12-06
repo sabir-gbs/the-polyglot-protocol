@@ -840,3 +840,37 @@ def test_builder_cached_input_recorded_for_some_trials_says_so(tmp_path: Path) -
     rows[0]["usage"] = usage  # t1-s1 baseline only
     text = _build(_make_run(tmp_path, rows))
     assert "| baseline | 4 | 400 | 70 (1 of 4 trials) | 200 | 8 | $2.00 |" in text
+
+
+def test_uncontained_builds_are_flagged_in_banner_and_limits(tmp_path: Path) -> None:
+    rows = _base_records()
+    for row in rows:
+        row["isolation"] = "sandbox"
+        row["host_repo_access"] = False
+    rows[0]["isolation"] = "cli-native"
+    rows[0]["host_repo_access"] = True
+    text = _build(_make_run(tmp_path, rows))
+    banner = text.split("## Headline", 1)[0]
+    assert "UNCONTAINED" in banner
+    assert "reference/" in banner
+    assert "hidden-tests/" in banner
+    limits = text.split("## Method and limits", 1)[1]
+    assert "Builder containment: cli-native (1 trial), sandbox (7 trials)." in limits
+    assert "WARNING: 1 trial(s) ran without filesystem containment" in limits
+
+
+def test_contained_builds_are_not_flagged(tmp_path: Path) -> None:
+    rows = _base_records()
+    for row in rows:
+        row["isolation"] = "sandbox"
+        row["host_repo_access"] = False
+    text = _build(_make_run(tmp_path, rows))
+    assert "UNCONTAINED" not in text
+    assert "without filesystem containment" not in text
+    assert "Builder containment: sandbox (8 trials)." in text
+
+
+def test_containment_not_recorded_is_stated_without_a_banner(tmp_path: Path) -> None:
+    text = _build(_make_run(tmp_path))
+    assert "UNCONTAINED" not in text
+    assert "Builder containment: not recorded (8 trials)." in text

@@ -190,6 +190,33 @@ def _keep_dirs(
     return list(dirs)
 
 
+def _require_containment(
+    trial_mod: ModuleType,
+    isolation: str,
+    docker_image: str | None,
+    allow_host_repo_access: bool,
+) -> None:
+    """Refuse a suite whose builders could read the grader's files.
+
+    Raises:
+        ValueError: If ``isolation`` is uncontained without the opt-in, or
+            the ``sandbox`` cannot run on this host.
+    """
+    if docker_image:
+        return
+    if isolation in trial_mod.UNCONTAINED_ISOLATION and not allow_host_repo_access:
+        msg = (
+            f"error: --isolation {isolation} leaves the repository readable by "
+            "the builder, so it can read every task's reference/ and "
+            "hidden-tests/. Use --isolation sandbox (the default) or "
+            "--docker-image, or pass --allow-host-repo-access to run "
+            "uncontained anyway (records and the report flag it)."
+        )
+        raise ValueError(msg)
+    if isolation == trial_mod.SANDBOX_ISOLATION:
+        trial_mod.require_sandbox()
+
+
 def run_ab_suite(
     tasks: list[str],
     arms: list[str],
@@ -204,7 +231,8 @@ def run_ab_suite(
     out_path: Path | None = None,
     docker_image: str | None = None,
     docker_network: str = "none",
-    isolation: str = "home",
+    isolation: str = "sandbox",
+    allow_host_repo_access: bool = False,
     shuffle_seed: int = 42,
     append: bool = False,
     max_repairs: int = 3,
@@ -231,6 +259,12 @@ def run_ab_suite(
         out_path: Optional JSONL output file path.
         docker_image: Optional Docker image for workspace-only filesystem sandbox.
         docker_network: Docker network mode when ``docker_image`` is set.
+        isolation: Builder isolation (``sandbox`` by default). ``home`` and
+            ``cli-native`` leave every task's ``reference/`` and
+            ``hidden-tests/`` readable, so they need ``allow_host_repo_access``
+            unless ``docker_image`` is set.
+        allow_host_repo_access: Run an uncontained isolation mode anyway; each
+            record then has ``host_repo_access: true`` and the report flags it.
         shuffle_seed: Deterministic seed controlling arm order randomization.
         append: Allow adding records to a non-empty ``out_path`` (for example
             to add seeds to an earlier run). Off by default so a rerun never
@@ -261,7 +295,9 @@ def run_ab_suite(
             is first appended to ``crashed_trials_path(out_path)``.
         ValueError: If ``max_repairs`` is outside 0-3; a budget is set
             without ``out_path`` named ``records.jsonl``; ``budget_usd`` or
-            ``unknown_trial_usd`` is not a finite number >= 0;
+            ``unknown_trial_usd`` is not a finite number >= 0; the isolation
+            leaves the repo readable without ``allow_host_repo_access``; the
+            ``sandbox`` cannot run on this host (``SandboxUnavailableError``);
             ``budget_run_dirs`` is given without a budget; or a listed run dir
             is missing or not a directory.
         BudgetReachedError: Before a trial that could pass ``budget_usd``;
@@ -288,6 +324,7 @@ def run_ab_suite(
         )
         raise FileExistsError(msg)
     trial_mod = _load_sibling("run-trial.py", root)
+    _require_containment(trial_mod, isolation, docker_image, allow_host_repo_access)
     analyzer_mod = _load_sibling("analyze-results.py", root)
     spend_mod = _load_sibling("uplift-spend.py", root)
     trial_ceiling = (
@@ -400,8 +437,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--docker-network", default="none")
     parser.add_argument(
         "--isolation",
-        choices=("home", "cli-native"),
-        default="home",
+        choices=("sandbox", "home", "cli-native"),
+        default="sandbox",
+        help="sandbox (default) hides the repo from the builder with bubblewrap; "
+        "home and cli-native leave reference/ and hidden-tests/ readable and "
+        "need --allow-host-repo-access",
+    )
+    parser.add_argument(
+        "--allow-host-repo-access",
+        action="store_true",
+        help="run an uncontained --isolation anyway; records and the report flag it",
     )
     parser.add_argument(
         "--max-repairs",
@@ -494,6 +539,7 @@ def _run_from_args(args: argparse.Namespace) -> dict[str, object]:
         docker_image=args.docker_image,
         docker_network=args.docker_network,
         isolation=args.isolation,
+        allow_host_repo_access=args.allow_host_repo_access,
         append=args.append,
         max_repairs=args.max_repairs,
         agent_timeout_seconds=args.agent_timeout_seconds,

@@ -35,7 +35,7 @@ import json
 import shlex
 import statistics
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -62,6 +62,9 @@ DISAGREEMENT_GAP = 2
 BLIND_DIR = "blind"
 MAPPINGS_NAME = "mappings.jsonl"
 NOT_RECORDED = "not recorded"
+# Builder isolation modes that leave the repo (reference/, hidden-tests/)
+# readable; matches ``UNCONTAINED_ISOLATION`` in ``scripts/run-trial.py``.
+UNCONTAINED_ISOLATION: frozenset[str] = frozenset({"home", "cli-native"})
 
 Record = dict[str, object]
 PairKey = tuple[str, str, str]
@@ -1198,6 +1201,35 @@ def _mixed_instructions(records: list[Record]) -> list[tuple[str, str, int]]:
     ]
 
 
+def _uncontained(records: list[Record]) -> list[Record]:
+    """Return trials whose builder could read the repository's task files."""
+    return [
+        r
+        for r in records
+        if r.get("host_repo_access") is True
+        or _str(r.get("isolation")) in UNCONTAINED_ISOLATION
+    ]
+
+
+def _containment_lines(records: list[Record]) -> list[str]:
+    """State each builder isolation mode used, and warn on uncontained ones."""
+    counts = Counter(_str(r.get("isolation")) or NOT_RECORDED for r in records)
+    parts = [
+        f"{name} ({count} trial{'' if count == 1 else 's'})"
+        for name, count in sorted(counts.items())
+    ]
+    lines = [f"- Builder containment: {', '.join(parts) or 'none'}."]
+    uncontained = _uncontained(records)
+    if uncontained:
+        lines.append(
+            f"- WARNING: {len(uncontained)} trial(s) ran without filesystem "
+            "containment (`home` or `cli-native`, `host_repo_access`): their "
+            "builders could read every task's `reference/` and `hidden-tests/`, "
+            "so their results may be contaminated."
+        )
+    return lines
+
+
 def _limits(
     sealed: list[Record],
     records: list[Record],
@@ -1220,6 +1252,7 @@ def _limits(
         f"- Seeds are repeat indices ({', '.join(map(str, seeds)) or 'none'}), "
         "not sampling seeds: they label repeated runs of the same task.",
         f"- Builder effort: {builder_effort}. Timeout per trial: {timeout_seconds}.",
+        *_containment_lines(records),
         "- Blinding: reviewers saw code and tests as sides A and B; the sealed "
         "mapping was applied only when building this report.",
     ]
@@ -1419,6 +1452,15 @@ def build_report(
             "> WARNING: trials of the same task and arm got different protocol "
             "text (`instructions_sha256` differs; see Method and limits). Treat "
             "the uplift as invalid until the run is redone with one protocol.",
+            "",
+        ]
+    uncontained = _uncontained(records)
+    if uncontained:
+        lines += [
+            f"> WARNING: UNCONTAINED builds. {len(uncontained)} trial(s) ran with "
+            "`--isolation home` or `cli-native`, where the builder could read "
+            "every task's `reference/` and `hidden-tests/`. Treat their pass "
+            "rates and reviews as possibly contaminated (see Method and limits).",
             "",
         ]
     totals = _edge_totals(records)

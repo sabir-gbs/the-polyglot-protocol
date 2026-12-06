@@ -513,6 +513,270 @@ def build_docker_sandbox_cmd(
     ]
 
 
+SANDBOX_ISOLATION = "sandbox"
+# Modes that leave the repository, and so every task's ``reference/`` and
+# ``hidden-tests/``, readable by the builder.
+UNCONTAINED_ISOLATION: frozenset[str] = frozenset({"home", "cli-native"})
+ISOLATION_CHOICES: tuple[str, ...] = ("sandbox", "home", "cli-native")
+SANDBOX_PROBE_TIMEOUT_S = 30
+# Agent login files copied into the sandbox home:
+# (config-dir environment variable, default dir under HOME, file name).
+AGENT_CREDENTIAL_FILES: tuple[tuple[str, str, str], ...] = (
+    ("CLAUDE_CONFIG_DIR", ".claude", ".credentials.json"),
+    ("CODEX_HOME", ".codex", "auth.json"),
+)
+
+
+class SandboxUnavailableError(ValueError):
+    """The ``sandbox`` isolation mode cannot run on this host."""
+
+
+def require_sandbox() -> str:
+    """Return the ``bwrap`` path after proving it can build a sandbox here.
+
+    Returns:
+        Absolute path of the bubblewrap executable.
+
+    Raises:
+        SandboxUnavailableError: If ``bwrap`` is not on ``PATH`` or cannot
+            create a user namespace on this host.
+    """
+    bwrap = shutil.which("bwrap")
+    if bwrap is None:
+        msg = (
+            "error: --isolation sandbox needs bubblewrap (bwrap) on PATH to hide "
+            "the repository from the builder; install it (for example "
+            "`apt-get install bubblewrap`)"
+        )
+        raise SandboxUnavailableError(msg)
+    probe_cmd = [
+        bwrap,
+        "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+        "--unshare-pid", "--die-with-parent", "true",
+    ]  # fmt: skip
+    try:
+        # S603: fixed argv; ``bwrap`` comes from ``shutil.which``.
+        probe = subprocess.run(  # noqa: S603
+            probe_cmd,
+            capture_output=True,
+            text=True,
+            timeout=SANDBOX_PROBE_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        msg = f"error: bwrap could not start a sandbox: {exc}"
+        raise SandboxUnavailableError(msg) from exc
+    if probe.returncode != 0:
+        msg = (
+            f"error: bwrap cannot create a sandbox on this host (exit "
+            f"{probe.returncode}): {probe.stderr.strip()}; unprivileged user "
+            "namespaces may be turned off"
+        )
+        raise SandboxUnavailableError(msg)
+    return bwrap
+
+
+def sandbox_masked_paths(root: Path) -> list[Path]:
+    """Return host paths the sandbox hides behind empty tmpfs mounts.
+
+    The repository, the user's home (agent logins, transcripts, other
+    clones), temporary dirs (other trials), and per-user runtime sockets are
+    hidden. A path inside another hidden path is dropped, because it is
+    already hidden.
+
+    Args:
+        root: Repository root.
+
+    Returns:
+        Resolved paths, outermost first.
+    """
+    # S108: these temp paths are hidden behind tmpfs here, never written to.
+    candidates = {
+        Path("/tmp"),  # noqa: S108
+        Path("/var/tmp"),  # noqa: S108
+        Path("/run/user"),
+        Path(tempfile.gettempdir()),
+        Path.home(),
+        root,
+    }
+    resolved = sorted(
+        {p.resolve() for p in candidates if p.exists() and len(p.resolve().parts) > 1},
+        key=lambda p: (len(p.parts), str(p)),
+    )
+    masked: list[Path] = []
+    for path in resolved:
+        if not any(path.is_relative_to(parent) for parent in masked):
+            masked.append(path)
+    return masked
+
+
+def build_bwrap_sandbox_cmd(
+    bwrap: str,
+    inner_cmd: list[str],
+    *,
+    root: Path,
+    workspace: Path,
+    sandbox_home: Path,
+    writable_files: list[Path],
+    read_only_files: list[Path],
+    read_only_mounts: list[Path],
+) -> list[str]:
+    """Wrap ``inner_cmd`` so the builder cannot see the repository.
+
+    The host root is mounted read-only, then the paths from
+    ``sandbox_masked_paths`` are replaced by empty tmpfs mounts, so
+    ``evals/tasks/*/reference`` and ``hidden-tests`` do not exist inside.
+    Only these come back: the repo ``.venv`` and ``read_only_mounts`` (shared
+    dependencies) read-only, ``read_only_files`` and files named on the agent
+    command line read-only (never anything under ``evals/``), and the
+    workspace, ``sandbox_home``, and ``writable_files`` writable. The network
+    is shared so API-backed agents still work.
+
+    Args:
+        bwrap: Path of the ``bwrap`` executable.
+        inner_cmd: Agent command to run inside the sandbox.
+        root: Repository root (hidden).
+        workspace: Trial workspace, writable and the working directory.
+        sandbox_home: Fresh ``HOME`` for the agent, writable.
+        writable_files: Extra files the agent may write (the usage log).
+        read_only_files: Extra files the agent may read (the feedback file).
+        read_only_mounts: Directories the agent may read, such as
+            ``node_modules`` targets of workspace symlinks.
+
+    Returns:
+        The full ``bwrap`` argument list.
+    """
+    masked = sandbox_masked_paths(root)
+    evals_dir = (root / "evals").resolve()
+
+    def hidden(path: Path) -> bool:
+        return any(path.is_relative_to(m) for m in masked)
+
+    cmd = [
+        bwrap,
+        "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+        "--unshare-pid", "--unshare-ipc", "--die-with-parent", "--new-session",
+    ]  # fmt: skip
+    for path in masked:
+        cmd += ["--tmpfs", str(path)]
+    ro_dirs = [d.resolve() for d in [root / ".venv", *read_only_mounts] if d.is_dir()]
+    ro_dirs = [d for d in ro_dirs if hidden(d)]
+    for directory in sorted(set(ro_dirs)):
+        cmd += ["--ro-bind", str(directory), str(directory)]
+    named = [Path(t) for t in inner_cmd if Path(t).is_absolute() and Path(t).is_file()]
+    ro_files: set[Path] = set()
+    for item in [*read_only_files, *named]:
+        path = Path(os.path.abspath(item))
+        if (
+            hidden(path)
+            and not path.resolve().is_relative_to(evals_dir)
+            and not any(path.is_relative_to(d) for d in ro_dirs)
+        ):
+            ro_files.add(path)
+    for path in sorted(ro_files):
+        cmd += ["--ro-bind", str(path), str(path)]
+    for path in [workspace, sandbox_home, *writable_files]:
+        resolved = str(path.resolve())
+        cmd += ["--bind", resolved, resolved]
+    return [*cmd, "--chdir", str(workspace.resolve()), "--", *inner_cmd]
+
+
+class StagedCredential:
+    """An agent login file copied into the sandbox home."""
+
+    def __init__(self, host: Path, sandbox: Path, original: bytes) -> None:
+        """Remember where the file came from and the bytes copied in."""
+        self.host = host
+        self.sandbox = sandbox
+        self.original = original
+
+
+def stage_agent_credentials(
+    sandbox_home: Path, host_env: dict[str, str]
+) -> list[StagedCredential]:
+    """Copy the host's agent login files into ``sandbox_home``.
+
+    The sandbox hides the real home, so the builder gets copies of only the
+    login files (never transcripts, skills, or settings).
+
+    Args:
+        sandbox_home: Fresh ``HOME`` given to the agent.
+        host_env: Host environment (reads ``HOME`` and config-dir variables).
+
+    Returns:
+        One entry per login file that exists on the host.
+    """
+    home = Path(host_env.get("HOME") or Path.home())
+    staged: list[StagedCredential] = []
+    for env_name, default_dir, file_name in AGENT_CREDENTIAL_FILES:
+        configured = host_env.get(env_name)
+        host = (Path(configured) if configured else home / default_dir) / file_name
+        if not host.is_file():
+            continue
+        data = host.read_bytes()
+        target = sandbox_home / default_dir / file_name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.parent.chmod(0o700)
+        target.write_bytes(data)
+        target.chmod(0o600)
+        staged.append(StagedCredential(host, target, data))
+    return staged
+
+
+def return_refreshed_credentials(staged: list[StagedCredential]) -> None:
+    """Copy login files the agent refreshed back to the host.
+
+    A refresh rotates the token, so the host copy goes stale unless the new
+    file comes back. A file comes back only when it changed, is a non-empty
+    JSON object, and the host file still holds the bytes copied in (so a
+    refresh on the host during the trial is never overwritten). The host
+    file is replaced atomically with mode ``0600``.
+
+    Args:
+        staged: Files from ``stage_agent_credentials``; their ``original``
+            is updated after a copy back.
+    """
+    for item in staged:
+        try:
+            data = item.sandbox.read_bytes()
+        except OSError:
+            continue
+        if data == item.original:
+            continue
+        try:
+            parsed = json.loads(data.decode("utf-8"))
+        except UnicodeDecodeError, ValueError:
+            parsed = None
+        if not isinstance(parsed, dict) or not parsed:
+            print(
+                f"warning: agent left an unreadable {item.sandbox.name} in the "
+                "sandbox; the host copy is unchanged",
+                file=sys.stderr,
+            )
+            continue
+        try:
+            current: bytes | None = item.host.read_bytes()
+        except OSError:
+            current = None
+        if current != item.original:
+            print(
+                f"warning: {item.host} changed on the host during the trial; "
+                "keeping the host copy",
+                file=sys.stderr,
+            )
+            continue
+        fd, tmp_name = tempfile.mkstemp(dir=item.host.parent, prefix=".refresh-")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            Path(tmp_name).chmod(0o600)
+            Path(tmp_name).replace(item.host)
+        except OSError:
+            Path(tmp_name).unlink(missing_ok=True)
+            raise
+        item.original = data
+
+
 def _build_agent_env(
     *,
     root: Path,
@@ -786,6 +1050,40 @@ def keep_workspace_copy(workspace: Path, dest: Path) -> None:
     shutil.copytree(workspace, dest, symlinks=True, ignore=_ignore_build_dirs)
 
 
+def _sandbox_for(isolation: str, docker_image: str | None) -> str | None:
+    """Validate ``isolation``; return the ``bwrap`` path when it is used.
+
+    Raises:
+        ValueError: If ``isolation`` is not a known mode.
+        SandboxUnavailableError: If ``sandbox`` cannot run on this host.
+    """
+    if isolation not in ISOLATION_CHOICES:
+        msg = f"isolation must be one of {', '.join(ISOLATION_CHOICES)}: {isolation}"
+        raise ValueError(msg)
+    if isolation == SANDBOX_ISOLATION and not docker_image:
+        return require_sandbox()
+    return None
+
+
+def _prepare_sandbox_home(
+    env: dict[str, str], sandbox_home: Path, *, enabled: bool
+) -> list[StagedCredential]:
+    """Point the agent at its sandbox home and copy its login files in.
+
+    Returns:
+        The staged login files (empty when ``enabled`` is False).
+    """
+    if not enabled:
+        return []
+    staged = stage_agent_credentials(sandbox_home, dict(os.environ))
+    claude_dir = sandbox_home / ".claude"
+    claude_dir.mkdir(mode=0o700, exist_ok=True)
+    env["CLAUDE_CONFIG_DIR"] = str(claude_dir)
+    # S108: /tmp inside the sandbox is a fresh, private tmpfs.
+    env["TMPDIR"] = "/tmp"  # noqa: S108
+    return staged
+
+
 def run_single_trial(
     task_id: str,
     arm: str,
@@ -827,7 +1125,10 @@ def run_single_trial(
         agent_timeout_seconds: Wall-clock limit for each agent attempt.
         docker_image: Optional sandbox image.
         docker_network: Sandbox network mode.
-        isolation: ``home`` or ``cli-native`` (``docker`` when sandboxed).
+        isolation: ``sandbox`` (bubblewrap hides the repo, home, and temp
+            dirs), ``home``, or ``cli-native``; recorded as ``docker`` when
+            ``docker_image`` is set. The record's ``host_repo_access`` is
+            True for ``home`` and ``cli-native``.
         effort: Builder reasoning effort, exported as ``EVAL_EFFORT`` and the
             ``{effort}`` template placeholder.
         keep_workspace: Optional directory that receives a copy of the final
@@ -840,7 +1141,8 @@ def run_single_trial(
         (null when the agent wrote no usage line).
 
     Raises:
-        ValueError: If ``max_repairs`` exceeds 3.
+        ValueError: If ``max_repairs`` exceeds 3 or ``isolation`` is unknown.
+        SandboxUnavailableError: If ``sandbox`` isolation cannot run here.
         TrialCrashedError: If anything fails after the trial directory exists,
             for example grader-owned files changing during an agent attempt, a
             grader error, or a schema-invalid record. It is a ``RuntimeError``
@@ -856,6 +1158,7 @@ def run_single_trial(
     if not (0 <= max_repairs <= MAX_REPAIRS):
         msg = f"max_repairs must be between 0 and {MAX_REPAIRS}, got {max_repairs}"
         raise ValueError(msg)
+    bwrap = _sandbox_for(isolation, docker_image)
 
     runner = _load_sibling("run-eval.py", root)
     grader = _load_sibling("grade-eval.py", root)
@@ -892,7 +1195,9 @@ def run_single_trial(
             root=root,
             workspace=workspace,
             feedback_file=feedback_file,
-            isolated_home=isolated_home if isolation == "home" else None,
+            isolated_home=(
+                isolated_home if isolation in {"home", SANDBOX_ISOLATION} else None
+            ),
             eval_values={
                 "EVAL_MODEL_ID": model_id,
                 "EVAL_PROVIDER": provider,
@@ -904,6 +1209,7 @@ def run_single_trial(
             docker_network=docker_network if docker_image else None,
         )
         env[USAGE_FILE_ENV] = str(usage_file)
+        staged = _prepare_sandbox_home(env, isolated_home, enabled=bwrap is not None)
 
         initial_passed: int | None = None
         last_record: dict[str, object] = {}
@@ -937,6 +1243,17 @@ def run_single_trial(
                     forward_env=docker_forward,
                     usage_file=usage_file,
                 )
+            elif bwrap is not None:
+                cmd = build_bwrap_sandbox_cmd(
+                    bwrap,
+                    cmd,
+                    root=root,
+                    workspace=workspace,
+                    sandbox_home=isolated_home,
+                    writable_files=[usage_file],
+                    read_only_files=[feedback_file],
+                    read_only_mounts=external_symlink_targets(workspace),
+                )
             _exit_code, timed_out = _invoke_agent(
                 cmd,
                 workspace=workspace,
@@ -944,6 +1261,7 @@ def run_single_trial(
                 timeout_seconds=agent_timeout_seconds,
                 container_name=container_name,
             )
+            return_refreshed_credentials(staged)
             if timed_out:
                 record_timed_out_call(usage_file, agent_timeout_seconds)
             _assert_grader_files_unchanged(
@@ -983,6 +1301,7 @@ def run_single_trial(
 
         last_record["repair_iterations"] = repairs_used
         last_record["usage"] = summarize_usage(usage_file)
+        last_record["host_repo_access"] = recorded_isolation in UNCONTAINED_ISOLATION
         inv_errors = grader.validate_record_invariants(last_record)
         if inv_errors:
             msg = f"error: trial emitted schema-invalid record: {inv_errors}"
@@ -1027,9 +1346,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--isolation",
-        choices=("home", "cli-native"),
+        choices=ISOLATION_CHOICES,
         default="home",
-        help="home=temp HOME isolation; cli-native=rely on CLI --setting-sources flags",
+        help="sandbox=bubblewrap hides the repo and home, keeps agent login; "
+        "home=temp HOME only; cli-native=rely on CLI --setting-sources flags "
+        "(home and cli-native leave reference/ and hidden-tests/ readable)",
     )
     parser.add_argument(
         "--agent-timeout-seconds",

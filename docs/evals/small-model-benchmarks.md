@@ -150,15 +150,29 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   directory (including `node_modules` and symlink targets), `scripts/`, and
   `evals/task-inventory.json` before the agent runs and after every attempt;
   any change aborts the trial without writing a record.
-- **Isolation provenance**: trial records carry `isolation` (`home`,
-  `cli-native`, or `docker`). Records from harness `2.0.0` lack this field and
-  cannot show they were sandboxed.
+- **Isolation provenance**: trial records carry `isolation` (`sandbox`,
+  `home`, `cli-native`, or `docker`). Records from harness `2.0.0` lack this
+  field and cannot show they were sandboxed. From harness `2.4.0` they also
+  carry `host_repo_access`, which is `true` for `home` and `cli-native`.
+- **Builder containment**: `--isolation sandbox` (the `run-ab-suite.py`
+  default) runs the builder under bubblewrap (`bwrap`). The host root is
+  read-only, and the repository, the user's home, temporary dirs, and
+  `/run/user` are replaced by empty mounts, so no task's `reference/` or
+  `hidden-tests/` exists inside. Only the workspace, a fresh `HOME`, the
+  usage log, the repo `.venv`, shared `node_modules`, and files named on the
+  agent command line come back. Agent logins work: API keys pass through the
+  environment, and copies of `~/.claude/.credentials.json` and
+  `~/.codex/auth.json` go into the fresh `HOME`; a token the agent refreshes is
+  copied back. `run-ab-suite.py` refuses `home` and `cli-native` (exit `2`)
+  unless `--allow-host-repo-access` is passed, and the report then flags those
+  trials as uncontained. The sandbox needs `bwrap` and unprivileged user
+  namespaces; without them the suite exits `2` before any trial.
 - **Residual risk**: submission code still runs in the same process as the
   hidden tests, so a deliberately obfuscated submission can still read the
   nonce at runtime; host-mode trials can also modify files outside the guarded
-  paths (for example toolchains), so treat host-mode results as evidence
-  against non-adversarial agents only and use the `--docker-image` sandbox for
-  adversarial or published runs. The sandbox path is covered by unit tests
+  paths (for example toolchains), so treat `home` and `cli-native` results as
+  evidence against non-adversarial agents only and use `--isolation sandbox` or
+  the `--docker-image` sandbox for adversarial or published runs. The sandbox path is covered by unit tests
   with a stub `docker` binary; it has not yet been exercised end to end with a
   real agent image.
 
@@ -223,7 +237,7 @@ workflow doc (a lean install leaves it out); the model stack is in [`uplift-benc
 python3 scripts/run-ab-suite.py --tasks <ids> --arms baseline treatment --seeds 0 1 2 \
   --agent-cmd "python3 $PWD/scripts/claude-trial-agent.py --model claude-haiku-5-5 --effort medium" \
   --model-id claude-haiku-5-5 --provider anthropic --cohort small-fast --effort medium \
-  --isolation cli-native --agent-timeout-seconds 900 \
+  --isolation sandbox --agent-timeout-seconds 900 \
   --out evals/results/<run>/records.jsonl --keep-workspaces evals/results/<run>/workspaces \
   --budget-usd 50 --budget-run-dirs <earlier run dirs>
 python3 scripts/measure-submission.py --run-dir evals/results/<run>
@@ -291,9 +305,11 @@ blinded `blind/` copies, and the raw `reviews/` answers stay local: git and
 - Abort on agent launch or login failures instead of grading them as `FAIL`.
   In `review-pairs`, a failed launch is charged the $3 unknown-cost ceiling
   and saved as `ERROR`, so a resume never retries that pair.
-- Keep the builder out of the repo in `cli-native` mode: it can read every
-  task's `reference/` and `hidden-tests/`. The pilot submissions show no
-  copying (similarity to the reference 0.03 to 0.43), but nothing prevents it.
+- Done: the pilot ran in `cli-native` mode, where the builder could read every
+  task's `reference/` and `hidden-tests/` (the pilot submissions show no
+  copying: similarity to the reference 0.03 to 0.43). The suite now defaults
+  to `--isolation sandbox`, which hides them, and its report flags the pilot's
+  trials as uncontained.
 
 ## Benchmark Status
 
@@ -306,8 +322,8 @@ blinded `blind/` copies, and the raw `reviews/` answers stay local: git and
   are installed. The `docker-eval-matrix` CI job verified all `18` tasks of
   `main` (`01`–`13`, `19`–`21`) in strict mode (zero `BLOCKED`) at commit
   `41c31c5`, harness `2.1.0`. Tasks `14`–`18` and harnesses `2.2.0` (records
-  with `usage` and `edge_cases`) and `2.3.0` (`usage.cached_input_tokens`)
-  have not run in CI yet.
+  with `usage` and `edge_cases`), `2.3.0` (`usage.cached_input_tokens`), and
+  `2.4.0` (`sandbox` isolation, `host_repo_access`) have not run in CI yet.
 - **Live LLM A/B Pilot Results ([evals/results/haiku-5-5-pilot.jsonl](../../evals/results/haiku-5-5-pilot.jsonl))**
   (exploratory only: one seed per task, below the `>= 5` paired-trial bar for
   publishing uplift; recorded before harness `2.1.0`, so the records do not

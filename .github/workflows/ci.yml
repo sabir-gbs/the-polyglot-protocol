@@ -48,6 +48,17 @@ jobs:
       - name: Type-check with mypy --strict
         run: python -m mypy --strict scripts tests
 
+      # The builder sandbox (--isolation sandbox) needs bubblewrap and
+      # unprivileged user namespaces, which Ubuntu's AppArmor blocks by default.
+      - name: Install bubblewrap for the builder sandbox
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid true
+
       - name: Run pytest suite
         run: python -m pytest tests/ -v
 

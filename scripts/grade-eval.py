@@ -31,7 +31,7 @@ from typing import NotRequired, TypedDict, TypeGuard
 
 ROOT = Path(__file__).resolve().parents[1]
 EVALS_DIR = ROOT / "evals" / "tasks"
-HARNESS_VERSION = "2.3.0"
+HARNESS_VERSION = "2.4.0"
 
 
 def load_expected_eval_tasks(root: Path = ROOT) -> frozenset[str]:
@@ -125,6 +125,7 @@ class EvalRecord(TypedDict):
     gates: dict[str, GateResult]
     edge_cases: EdgeCases | None
     usage: NotRequired[Usage | None]
+    host_repo_access: NotRequired[bool]
 
 
 IGNORED_TREE_DIRS: frozenset[str] = frozenset(
@@ -1085,6 +1086,7 @@ REQUIRED_RECORD_KEYS: frozenset[str] = frozenset(
 ALLOWED_RECORD_KEYS: frozenset[str] = REQUIRED_RECORD_KEYS | {
     "pair_id",
     "isolation",
+    "host_repo_access",
     "usage",
     "edge_cases",
 }
@@ -1093,7 +1095,7 @@ USAGE_KEYS: frozenset[str] = frozenset(
 )
 OPTIONAL_USAGE_KEYS: frozenset[str] = frozenset({"cached_input_tokens"})
 VALID_ISOLATION: frozenset[str | None] = frozenset(
-    {None, "home", "cli-native", "docker"}
+    {None, "sandbox", "home", "cli-native", "docker"}
 )
 REQUIRED_GATE_KEYS: frozenset[str] = frozenset(
     {"status", "command", "exit_code", "evidence"}
@@ -1145,6 +1147,10 @@ def _validate_record_hashes_and_enums(record: dict[str, object]) -> list[str]:
         errors.append(f"invalid overall_status: {record.get('overall_status')!r}")
     if record.get("isolation") not in VALID_ISOLATION:
         errors.append(f"invalid isolation: {record.get('isolation')!r}")
+    if "host_repo_access" in record and not isinstance(
+        record["host_repo_access"], bool
+    ):
+        errors.append("host_repo_access must be a boolean")
     return errors
 
 
@@ -1323,8 +1329,8 @@ def grade_submission(
         initial_attempt_passed: Gate count passed on attempt 0 (defaults to final).
         repair_iterations: Number of repair iterations taken (0-3).
         pair_id: Optional ``<task>:seed-<n>`` key pairing arms of one trial.
-        isolation: Agent isolation mode (``home``, ``cli-native``, ``docker``)
-            or None when grading outside a trial.
+        isolation: Agent isolation mode (``sandbox``, ``home``,
+            ``cli-native``, ``docker``) or None when grading outside a trial.
         root: Repository root containing ``.venv`` and Git metadata.
 
     Returns:
