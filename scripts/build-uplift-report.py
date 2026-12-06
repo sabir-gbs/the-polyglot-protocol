@@ -4,8 +4,11 @@
 Reads ``records.jsonl``, ``measurements.jsonl``, ``reviews.jsonl``,
 ``spend.jsonl``, and ``blind/<pair_id>/sealed-mapping.json`` under a run
 directory (all but the records are optional) and writes ``report.md`` next to
-them. The report is a pure function of those files: rebuilding it from the
-same raw data gives the same bytes.
+them. The command line also copies the sealed mappings to ``mappings.jsonl``,
+which is committed; without ``blind/`` (a clean checkout) the report reads
+that copy instead. The report is a pure function of those files: rebuilding
+it from the same raw data gives the same bytes, and its Rerun kit prints the
+full command that does so.
 
 Pairs are joined by ``pair_id``. A pair with a ``BLOCKED`` arm or a missing
 arm is excluded from the uplift but always listed under "Method and limits"
@@ -29,6 +32,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import shlex
 import statistics
 import sys
 from collections import defaultdict
@@ -55,6 +59,9 @@ SEVERITIES: tuple[str, ...] = ("CRITICAL", "HIGH", "MEDIUM", "LOW")
 AUDITOR_ROLES: tuple[str, str] = ("auditor_a", "auditor_b")
 TOP_FINDINGS = 10
 DISAGREEMENT_GAP = 2
+BLIND_DIR = "blind"
+MAPPINGS_NAME = "mappings.jsonl"
+NOT_RECORDED = "not recorded"
 
 Record = dict[str, object]
 PairKey = tuple[str, str, str]
@@ -543,35 +550,92 @@ def _metric_series(
     }
 
 
-def _load_mappings(run_dir: Path) -> dict[str, dict[str, str]]:
-    """Load ``{pair_id: {"A": arm, "B": arm}}`` from the sealed mappings."""
-    mappings: dict[str, dict[str, str]] = {}
-    blind = run_dir / "blind"
-    if not blind.is_dir():
-        return mappings
-    for path in sorted(blind.glob("*/sealed-mapping.json")):
+def _load_sealed(run_dir: Path) -> list[Record]:
+    """Load every pair's sealed mapping, sorted by ``pair_id``.
+
+    The source is ``blind/<pair_id>/sealed-mapping.json`` when ``blind/``
+    holds any; otherwise it is ``mappings.jsonl``, the committed copy that
+    ``main`` writes once the reviews are done (``blind/`` stays local). Both
+    give the same rows, so the report is the same either way.
+
+    Args:
+        run_dir: Run directory.
+
+    Returns:
+        One mapping object per pair (``pair_id``, ``A``, ``B``, ``leaks``...).
+
+    Raises:
+        ValueError: If a mapping file or line is not a JSON object.
+
+    Time complexity:
+        O(P log P + F) for P pairs and F bytes read.
+
+    Space complexity:
+        O(F).
+    """
+    rows: list[Record] = []
+    for path in sorted((run_dir / BLIND_DIR).glob("*/sealed-mapping.json")):
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
-            continue
-        pair = _str(data.get("pair_id"), path.parent.name)
-        mappings[pair] = {"A": _str(data.get("A")), "B": _str(data.get("B"))}
-    return mappings
+            msg = f"{path}: expected a JSON object"
+            raise ValueError(msg)
+        rows.append({**data, "pair_id": _str(data.get("pair_id"), path.parent.name)})
+    if not rows:
+        rows = _read_jsonl(run_dir / MAPPINGS_NAME)
+    return sorted(rows, key=lambda row: _str(row.get("pair_id")))
 
 
-def _leaks(run_dir: Path) -> list[str]:
+def export_mappings(run_dir: Path) -> bool:
+    """Copy the sealed mappings in ``blind/`` to ``<run_dir>/mappings.jsonl``.
+
+    ``blind/`` is not committed (it holds the blinded code copies), so this
+    copy is what lets a clean checkout rebuild the report. Run it only after
+    the reviews finish: the mapping is secret until then.
+
+    Args:
+        run_dir: Run directory.
+
+    Returns:
+        True when the file was written; False when ``blind/`` has no mapping
+        (an existing ``mappings.jsonl`` is then left as it is).
+
+    Raises:
+        ValueError: If a mapping file is not a JSON object.
+        OSError: If the file cannot be written.
+
+    Time complexity:
+        O(P log P + F) for P pairs and F bytes.
+
+    Space complexity:
+        O(F).
+    """
+    if not any((run_dir / BLIND_DIR).glob("*/sealed-mapping.json")):
+        return False
+    text = "".join(
+        json.dumps(row, sort_keys=True) + "\n" for row in _load_sealed(run_dir)
+    )
+    (run_dir / MAPPINGS_NAME).write_text(text, encoding="utf-8")
+    return True
+
+
+def _mappings(sealed: list[Record]) -> dict[str, dict[str, str]]:
+    """Return ``{pair_id: {"A": arm, "B": arm}}`` from the sealed mappings."""
+    return {
+        _str(row.get("pair_id")): {"A": _str(row.get("A")), "B": _str(row.get("B"))}
+        for row in sealed
+    }
+
+
+def _leaks(sealed: list[Record]) -> list[str]:
     """List protocol-text leaks the blinding step found, per pair and side."""
     found: list[str] = []
-    blind = run_dir / "blind"
-    if not blind.is_dir():
-        return found
-    for path in sorted(blind.glob("*/sealed-mapping.json")):
-        data = json.loads(path.read_text(encoding="utf-8"))
-        leaks = _dict(_dict(data).get("leaks"))
+    for row in sealed:
+        leaks = _dict(row.get("leaks"))
         for side in ("A", "B"):
             items = leaks.get(side)
             if isinstance(items, list) and items:
                 names = ", ".join(sorted(str(i) for i in items))
-                found.append(f"{path.parent.name} side {side}: {names}")
+                found.append(f"{_str(row.get('pair_id'))} side {side}: {names}")
     return found
 
 
@@ -776,24 +840,72 @@ def _severity_key(severity: str) -> tuple[int, str]:
     return rank, upper
 
 
-def _findings(reviews: list[Record], mappings: dict[str, dict[str, str]]) -> list[str]:
-    """Render finding counts by severity per arm and the judge's top findings."""
-    lines = ["## Findings", ""]
+def _severity_counts(
+    reviews: list[Record], key: str, mappings: dict[str, dict[str, str]]
+) -> list[str]:
+    """Render a severity-by-arm table counting the ``key`` items of ``reviews``.
+
+    Args:
+        reviews: OK review records to count.
+        key: ``"judged"`` for judge findings or ``"findings"`` for auditor ones.
+        mappings: ``{pair_id: {"A": arm, "B": arm}}`` from the sealed mappings.
+
+    Returns:
+        Markdown table lines; items on an unmapped side are not counted.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(F + S log S) for F findings and S severities.
+
+    Space complexity:
+        O(S).
+    """
     counts: dict[tuple[str, str], int] = defaultdict(int)
-    for review in _ok_reviews(reviews, AUDITOR_ROLES):
+    for review in reviews:
         mapping = mappings.get(_str(review.get("pair_id")), {})
-        items = review.get("findings")
+        items = review.get(key)
         for item in items if isinstance(items, list) else []:
             arm = mapping.get(_str(_dict(item).get("side")))
             if arm in ARMS:
                 counts[(_str(_dict(item).get("severity")).upper(), str(arm))] += 1
     severities = sorted({s for s, _ in counts} | set(SEVERITIES), key=_severity_key)
-    lines += ["| Severity | baseline | treatment |", "| --- | --- | --- |"]
+    lines = ["| Severity | baseline | treatment |", "| --- | --- | --- |"]
     for severity in severities:
         lines.append(
             f"| {severity} | {counts[(severity, 'baseline')]} "
             f"| {counts[(severity, 'treatment')]} |"
         )
+    return lines
+
+
+def _findings(reviews: list[Record], mappings: dict[str, dict[str, str]]) -> list[str]:
+    """Render finding counts by severity per arm and the judge's top findings.
+
+    The judge's merged findings come first; the raw auditor counts follow,
+    labelled as such, because a defect both auditors found counts twice there.
+    """
+    lines = ["## Findings", ""]
+    judges = _ok_reviews(reviews, ("judge",))
+    judged_pairs = len({_str(r.get("pair_id")) for r in judges})
+    lines += [
+        "Judge findings (merged by the judge across both auditors, so a defect "
+        f"both found counts once), over {judged_pairs} pair(s) with an OK judge "
+        "review:",
+        "",
+    ]
+    if judges:
+        lines += _severity_counts(judges, "judged", mappings)
+    else:
+        lines.append("No OK judge review recorded.")
+    lines += [
+        "",
+        "Raw auditor findings (each auditor's own list, summed over both "
+        "auditors and not deduplicated):",
+        "",
+        *_severity_counts(_ok_reviews(reviews, AUDITOR_ROLES), "findings", mappings),
+    ]
     lines += [
         "",
         f"Top {TOP_FINDINGS} findings (judge; auditor findings if no judge ran):",
@@ -803,7 +915,6 @@ def _findings(reviews: list[Record], mappings: dict[str, dict[str, str]]) -> lis
     if not top:
         lines.append("No findings recorded.")
     lines += [f"- {entry}" for entry in top]
-    judges = _ok_reviews(reviews, ("judge",))
     none_pairs = sorted({_str(r.get("pair_id")) for r in judges if not r.get("judged")})
     if none_pairs:
         lines += [
@@ -1036,8 +1147,42 @@ def _cost(
     return [*lines, ""]
 
 
+def _mixed_instructions(records: list[Record]) -> list[tuple[str, str, int]]:
+    """Return ``(task, arm, hash count)`` where ``instructions_sha256`` varies.
+
+    ``instructions_sha256`` hashes the files a trial was given (the protocol
+    bundle for ``treatment``), so it is the protocol identity that matters.
+    The git SHA is not: a harness-only commit or untracked run data changes
+    it while the delivered text stays the same.
+
+    Args:
+        records: Trial records.
+
+    Returns:
+        Sorted entries for each task and arm with more than one hash.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(N + K log K) for N records and K task-arm groups.
+
+    Space complexity:
+        O(N).
+    """
+    hashes: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for record in records:
+        key = (_str(record.get("task_id")), _str(record.get("arm")))
+        hashes[key].add(_str(record.get("instructions_sha256")))
+    return [
+        (task, arm, len(found))
+        for (task, arm), found in sorted(hashes.items())
+        if len(found) > 1
+    ]
+
+
 def _limits(
-    run_dir: Path,
+    sealed: list[Record],
     records: list[Record],
     reviews: list[Record],
     excluded: list[tuple[str, str]],
@@ -1053,17 +1198,25 @@ def _limits(
     lines = ["## Method and limits", ""]
     lines += [
         f"- Models: {', '.join(models) or 'none'}.",
-        f"- Protocol git SHA: {', '.join(shas) or 'none'}.",
+        f"- Protocol git SHA (information only; `-dirty` also counts untracked "
+        f"run data): {', '.join(shas) or 'none'}.",
         f"- Seeds are repeat indices ({', '.join(map(str, seeds)) or 'none'}), "
         "not sampling seeds: they label repeated runs of the same task.",
         f"- Builder effort: {builder_effort}. Timeout per trial: {timeout_seconds}.",
         "- Blinding: reviewers saw code and tests as sides A and B; the sealed "
         "mapping was applied only when building this report.",
     ]
-    if len(shas) > 1:
+    mixed = _mixed_instructions(records)
+    if mixed:
+        lines += [
+            f"- WARNING: task {task} arm {arm} has {count} instructions hashes; "
+            "its trials got different protocol text and are not comparable."
+            for task, arm, count in mixed
+        ]
+    else:
         lines.append(
-            "- WARNING: mixed protocol SHAs in one run; treatment results mix "
-            "protocol versions and are not comparable."
+            "- Delivered instructions (`instructions_sha256`): one hash per task "
+            "and arm, so every trial of a task and arm got the same text."
         )
     manifests: dict[str, set[str]] = defaultdict(set)
     for record in records:
@@ -1098,7 +1251,7 @@ def _limits(
         if _str(r.get("status")) not in {"OK", "LEAK"}
     )
     lines += [f"- {entry}" for entry in bad] if bad else ["None."]
-    lines += _leak_section(_leak_pairs(reviews), _load_mappings(run_dir))
+    lines += _leak_section(_leak_pairs(reviews), _mappings(sealed))
     lines += ["", "### Edge-case count unknown", ""]
     lines += (
         [f"- {entry}: edge-case count unknown" for entry in unknown_edge]
@@ -1112,32 +1265,85 @@ def _limits(
         else ["None."]
     )
     lines += ["", "### Protocol text leaks found after blinding", ""]
-    leaks = _leaks(run_dir)
+    leaks = _leaks(sealed)
     lines += [f"- {entry}" for entry in leaks] if leaks else ["None."]
     return [*lines, ""]
 
 
-def _rerun_kit(run_dir: Path) -> list[str]:
-    """Render the rerun kit: which raw files exist and the rebuild command."""
+def _shown_path(path: Path) -> str:
+    """Return ``path`` relative to the repo root when inside it, else as given."""
+    try:
+        return path.resolve().relative_to(ROOT).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def _rerun_kit(
+    run_dir: Path,
+    *,
+    builder_effort: str,
+    timeout_seconds: str,
+    unknown_trial_usd: float,
+    budget_run_dirs: list[Path],
+) -> list[str]:
+    """Render the rerun kit: the committed inputs and the full rebuild command.
+
+    Only files a clean checkout has are checked for, so the kit (and the whole
+    report) reads the same when rebuilt from the committed files alone.
+
+    Args:
+        run_dir: Run directory.
+        builder_effort: ``--builder-effort`` value used for this report.
+        timeout_seconds: ``--timeout-seconds`` value used for this report.
+        unknown_trial_usd: ``--unknown-trial-usd`` value used for this report.
+        budget_run_dirs: ``--budget-run-dirs`` values used for this report.
+
+    Returns:
+        Report lines for the Rerun kit section.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(D) for D budget run dirs.
+
+    Space complexity:
+        O(D).
+    """
     names = (
         "records.jsonl",
+        "records.crashed.jsonl",
         "measurements.jsonl",
         "reviews.jsonl",
         "spend.jsonl",
-        "blind/",
-        "reviews/",
+        MAPPINGS_NAME,
     )
     lines = ["## Rerun kit", ""]
     for name in names:
-        state = "present" if (run_dir / name).exists() else "absent"
+        state = "present" if (run_dir / name).is_file() else "absent"
         lines.append(f"- `{name}`: {state}")
+    args = [f"--run-dir {shlex.quote(_shown_path(run_dir))}"]
+    if builder_effort != NOT_RECORDED:
+        args.append(f"--builder-effort {shlex.quote(builder_effort)}")
+    if timeout_seconds != NOT_RECORDED:
+        args.append(f"--timeout-seconds {shlex.quote(timeout_seconds)}")
+    args.append(f"--unknown-trial-usd {unknown_trial_usd:.2f}")
+    if budget_run_dirs:
+        args.append(
+            "--budget-run-dirs "
+            + " ".join(shlex.quote(_shown_path(d)) for d in budget_run_dirs)
+        )
     lines += [
+        "",
+        f"`{MAPPINGS_NAME}` is the side mapping copied from the sealed mappings "
+        "after the reviews. The builder `workspaces/`, the blinded `blind/` "
+        "copies, and the raw `reviews/` answers stay local; the report does not "
+        "need them.",
         "",
         "Rebuild this report from the raw data with:",
         "",
         "```sh",
-        "python3 scripts/build-uplift-report.py "
-        f"--run-dir evals/results/{run_dir.name}",
+        " \\\n  ".join(["python3 scripts/build-uplift-report.py", *args]),
         "```",
         "",
     ]
@@ -1147,8 +1353,8 @@ def _rerun_kit(run_dir: Path) -> list[str]:
 def build_report(
     run_dir: Path,
     *,
-    builder_effort: str = "not recorded",
-    timeout_seconds: str = "not recorded",
+    builder_effort: str = NOT_RECORDED,
+    timeout_seconds: str = NOT_RECORDED,
     unknown_trial_usd: float = DEFAULT_UNKNOWN_TRIAL_USD,
     budget_run_dirs: list[Path] | None = None,
 ) -> str:
@@ -1187,14 +1393,15 @@ def build_report(
     records = _read_jsonl(run_dir / "records.jsonl")
     measurements = _read_jsonl(run_dir / "measurements.jsonl")
     reviews = _read_jsonl(run_dir / "reviews.jsonl")
-    mappings = _load_mappings(run_dir)
+    sealed = _load_sealed(run_dir)
+    mappings = _mappings(sealed)
     eligible, excluded = _split_pairs(records)
-    shas = sorted({_str(r.get("protocol_git_sha")) for r in records})
     lines = [f"# Protocol Uplift Report: {run_dir.name}", ""]
-    if len(shas) > 1:
+    if _mixed_instructions(records):
         lines += [
-            "> WARNING: mixed protocol SHAs in this run. Treat the uplift as "
-            "invalid until the run is redone at one frozen commit.",
+            "> WARNING: trials of the same task and arm got different protocol "
+            "text (`instructions_sha256` differs; see Method and limits). Treat "
+            "the uplift as invalid until the run is redone with one protocol.",
             "",
         ]
     totals = _edge_totals(records)
@@ -1220,7 +1427,7 @@ def build_report(
     lines += _findings(reviewed, mappings)
     lines += _cost(run_dir, records, unknown_trial_usd, earlier_dirs)
     lines += _limits(
-        run_dir,
+        sealed,
         records,
         reviews,
         excluded,
@@ -1229,7 +1436,13 @@ def build_report(
         builder_effort,
         timeout_seconds,
     )
-    lines += _rerun_kit(run_dir)
+    lines += _rerun_kit(
+        run_dir,
+        builder_effort=builder_effort,
+        timeout_seconds=timeout_seconds,
+        unknown_trial_usd=unknown_trial_usd,
+        budget_run_dirs=earlier_dirs,
+    )
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
@@ -1239,8 +1452,8 @@ def build_parser() -> argparse.ArgumentParser:
         description=__doc__.splitlines()[0] if __doc__ else ""
     )
     parser.add_argument("--run-dir", type=Path, required=True)
-    parser.add_argument("--builder-effort", default="not recorded")
-    parser.add_argument("--timeout-seconds", default="not recorded")
+    parser.add_argument("--builder-effort", default=NOT_RECORDED)
+    parser.add_argument("--timeout-seconds", default=NOT_RECORDED)
     parser.add_argument(
         "--unknown-trial-usd",
         type=float,
@@ -1262,6 +1475,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     """Write ``report.md`` into the run directory and print its path.
 
+    First copies the sealed mappings from ``blind/`` to ``mappings.jsonl``
+    (when ``blind/`` has any), so the committed files alone rebuild the report.
+
     Args:
         argv: Optional argument list (defaults to ``sys.argv[1:]``).
 
@@ -1282,6 +1498,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     run_dir: Path = args.run_dir
     try:
+        export_mappings(run_dir)
         text = build_report(
             run_dir,
             builder_effort=args.builder_effort,

@@ -261,8 +261,16 @@ def test_findings_counted_by_severity_and_top_findings_listed(tmp_path: Path) ->
         ],
     )
     text = _build(run)
-    assert "| CRITICAL | 0 | 1 |" in text
-    assert "| HIGH | 2 | 0 |" in text
+    section = text.split("## Findings")[1].split("## Cost")[0]
+    judge_part, auditor_part = section.split("Raw auditor findings")
+    # The judge merged two findings; the auditor listed the HIGH one twice.
+    assert "Judge findings (merged by the judge" in judge_part
+    assert "1 pair(s) with an OK judge review" in judge_part
+    assert "| CRITICAL | 0 | 1 |" in judge_part
+    assert "| HIGH | 1 | 0 |" in judge_part
+    assert "not deduplicated" in auditor_part
+    assert "| CRITICAL | 0 | 1 |" in auditor_part
+    assert "| HIGH | 2 | 0 |" in auditor_part
     assert text.index("critical thing") < text.index("high thing")
     assert "src/crit.rs:3" in text
     line = next(ln for ln in text.splitlines() if "critical thing" in ln)
@@ -308,17 +316,44 @@ def test_blocked_and_unbuilt_pairs_are_reported(tmp_path: Path) -> None:
     assert "2 paired" in text
 
 
-def test_mixed_protocol_sha_is_flagged(tmp_path: Path) -> None:
-    rows = _base_records()
-    rows[0]["protocol_git_sha"] = "c" * 40
+def _with_instructions(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Give each record the delivered-instructions hash of its task and arm."""
+    for row in rows:
+        row["instructions_sha256"] = f"{row['task_id']}-{row['arm']}".ljust(64, "0")
+    return rows
+
+
+def test_mixed_git_sha_with_same_instructions_is_not_flagged(tmp_path: Path) -> None:
+    rows = _with_instructions(_base_records())
+    rows[0]["protocol_git_sha"] = "c" * 40 + "-dirty"
     text = _build(_make_run(tmp_path, rows))
-    assert "WARNING" in text
-    assert "mixed protocol" in text.lower()
+    assert "WARNING" not in text
+    # Both SHAs stay visible as information.
+    assert SHA in text
+    assert "c" * 40 + "-dirty" in text
+    assert "one hash per task and arm" in text
+
+
+def test_different_instructions_within_task_and_arm_are_flagged(
+    tmp_path: Path,
+) -> None:
+    rows = _with_instructions(_base_records())
+    # t1 treatment seed 2 got a different protocol bundle than seed 1.
+    changed = next(
+        r for r in rows if r["pair_id"] == "t1-s2" and r["arm"] == "treatment"
+    )
+    changed["instructions_sha256"] = "f" * 64
+    text = _build(_make_run(tmp_path, rows))
+    banner = text.split("## Headline")[0]
+    assert "WARNING" in banner
+    assert "instructions_sha256" in banner
+    limits = text.split("## Method and limits")[1]
+    assert "WARNING: task t1 arm treatment has 2 instructions hashes" in limits
 
 
 def test_single_protocol_sha_is_not_flagged(tmp_path: Path) -> None:
     text = _build(_make_run(tmp_path))
-    assert "mixed protocol" not in text.lower()
+    assert "WARNING" not in text
     assert SHA in text
 
 
@@ -618,6 +653,26 @@ def test_judged_none_counts_zero_findings_not_auditor_fallback(
     top = text.split("Top 10 findings")[1].split("##")[0]
     assert "auditor-only nit" not in top
     assert "No findings recorded." in top
+    judge_part = text.split("## Findings")[1].split("Raw auditor findings")[0]
+    assert "| LOW | 0 | 0 |" in judge_part
+
+
+def test_judge_table_says_so_when_no_judge_ran(tmp_path: Path) -> None:
+    run = _make_run(tmp_path)
+    base = {"evidence": "code", "description": "auditor nit"}
+    auditor = _review(
+        "t1-s1",
+        "auditor_a",
+        None,
+        findings=[{"severity": "LOW", "side": "B", "location": "x:1", **base}],
+    )
+    _write_jsonl(run / "reviews.jsonl", [auditor])
+    text = _build(run)
+    judge_part = text.split("## Findings")[1].split("Raw auditor findings")[0]
+    assert "No OK judge review" in judge_part
+    assert "| LOW |" not in judge_part
+    auditor_part = text.split("Raw auditor findings")[1].split("## Cost")[0]
+    assert "| LOW | 1 | 0 |" in auditor_part
 
 
 def test_first_attempt_uses_the_gate_count_like_the_analyzer(tmp_path: Path) -> None:
@@ -671,3 +726,92 @@ def test_report_rejects_an_unknown_trial_ceiling_that_is_not_finite(
     code = report_mod.main(["--run-dir", str(run), "--unknown-trial-usd", value])
     assert code == 2
     assert not (run / "report.md").exists()
+
+
+def _scored_run(tmp_path: Path) -> Path:
+    """Return a run with auditor scores, guesses, and a protocol-text leak."""
+    run = _make_run(tmp_path)  # A is treatment in every pair
+    scores = {"A": dict.fromkeys(CRITERIA, 4), "B": dict.fromkeys(CRITERIA, 2)}
+    _write_jsonl(
+        run / "reviews.jsonl",
+        [
+            _review("t1-s1", "auditor_a", scores, guess={"side": "A"}),
+            _review("t1-s1", "auditor_b", scores, guess={"side": "B"}),
+        ],
+    )
+    mapping = json.loads((run / "blind" / "t2-s1" / "sealed-mapping.json").read_text())
+    mapping["leaks"] = {"A": ["CLAUDE.md"], "B": []}
+    (run / "blind" / "t2-s1" / "sealed-mapping.json").write_text(json.dumps(mapping))
+    return run
+
+
+def test_cli_copies_sealed_mappings_to_a_committed_file(tmp_path: Path) -> None:
+    run = _scored_run(tmp_path)
+    assert report_mod.main(["--run-dir", str(run)]) == 0
+    rows = [
+        json.loads(line)
+        for line in (run / "mappings.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [row["pair_id"] for row in rows] == ["t1-s1", "t1-s2", "t2-s1", "t2-s2"]
+    assert rows[0]["A"] == "treatment"
+    assert rows[0]["B"] == "baseline"
+    assert rows[2]["leaks"] == {"A": ["CLAUDE.md"], "B": []}
+
+
+def test_report_rebuilds_identically_without_the_blind_dir(tmp_path: Path) -> None:
+    run = _scored_run(tmp_path)
+    assert report_mod.main(["--run-dir", str(run)]) == 0
+    first = (run / "report.md").read_text(encoding="utf-8")
+    for path in sorted(run.glob("blind/*/sealed-mapping.json")):
+        path.unlink()
+        path.parent.rmdir()
+    (run / "blind").rmdir()
+    assert report_mod.main(["--run-dir", str(run)]) == 0
+    second = (run / "report.md").read_text(encoding="utf-8")
+    assert second == first
+    assert "| auditor_a | correctness | 2.00 | 4.00 |" in second
+    assert "50.0% (1/2)" in second
+    assert "t2-s1 side A: CLAUDE.md" in second
+    assert "review without sealed mapping" not in second
+
+
+def test_report_without_any_mapping_lists_unmapped_reviews(tmp_path: Path) -> None:
+    run = _scored_run(tmp_path)
+    for path in sorted(run.glob("blind/*/sealed-mapping.json")):
+        path.unlink()
+    assert report_mod.main(["--run-dir", str(run)]) == 0
+    assert not (run / "mappings.jsonl").exists()
+    text = (run / "report.md").read_text(encoding="utf-8")
+    assert "t1-s1 auditor_a: review without sealed mapping" in text
+
+
+def test_rerun_kit_prints_the_full_rebuild_command(tmp_path: Path) -> None:
+    run = _make_run(tmp_path)
+    tuning = tmp_path / "tune-1"
+    tuning.mkdir()
+    argv = [
+        "--run-dir",
+        str(run),
+        "--builder-effort",
+        "medium",
+        "--timeout-seconds",
+        "900",
+        "--unknown-trial-usd",
+        "1.5",
+        "--budget-run-dirs",
+        str(tuning),
+    ]
+    assert report_mod.main(argv) == 0
+    text = (run / "report.md").read_text(encoding="utf-8")
+    kit = text.split("## Rerun kit")[1]
+    command = kit.split("```sh\n")[1].split("```")[0]
+    flat = " ".join(command.replace("\\\n", " ").split())
+    assert flat == (
+        f"python3 scripts/build-uplift-report.py --run-dir {run} "
+        f"--builder-effort medium --timeout-seconds 900 --unknown-trial-usd 1.50 "
+        f"--budget-run-dirs {tuning}"
+    )
+    # Local-only folders are named but never checked, so a clean checkout
+    # rebuilds the same bytes.
+    assert "`mappings.jsonl`" in kit
+    assert "blind/` present" not in kit
