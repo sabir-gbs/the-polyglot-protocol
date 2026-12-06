@@ -761,8 +761,8 @@ def find_token_usage(stdout: str) -> dict[str, int] | None:
     The last event object holding ``input_tokens`` and ``output_tokens`` wins.
     Reasoning tokens are added to output tokens when ``total_tokens`` shows
     they were counted separately, or when no total is given (so a budget
-    estimate errs high, not low). Cached input is billed as plain input, for
-    the same reason.
+    estimate errs high, not low). Cached input is counted in the input total;
+    ``parse_call_usage`` prices it separately only when given a cached rate.
 
     Args:
         stdout: The CLI's standard output.
@@ -798,6 +798,36 @@ def find_token_usage(stdout: str) -> dict[str, int] | None:
     return {"input": input_tokens, "output": output_tokens}
 
 
+def find_cached_input_tokens(stdout: str) -> int:
+    """Return the cached input tokens of the last Codex usage event, or 0.
+
+    Args:
+        stdout: The CLI's standard output (JSON Lines).
+
+    Returns:
+        ``cached_input_tokens`` from the same event ``find_token_usage``
+        reads, or 0 when absent.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(B), where B is the output size.
+
+    Space complexity:
+        O(E) for the largest event E.
+    """
+    cached = 0
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        for found in _usage_dicts(event):
+            cached = _int(found.get("cached_input_tokens"))
+    return cached
+
+
 def _claude_json(stdout: str) -> dict[str, object] | None:
     """Return Claude Code's ``--output-format json`` object, or None.
 
@@ -818,7 +848,7 @@ def _claude_json(stdout: str) -> dict[str, object] | None:
 
 
 def parse_call_usage(
-    stdout: str, rates: tuple[float, float] | None
+    stdout: str, rates: tuple[float, ...] | None
 ) -> tuple[str | None, CallUsage]:
     """Read answer text and usage from a reviewer CLI's standard output.
 
@@ -830,7 +860,8 @@ def parse_call_usage(
 
     Args:
         stdout: The CLI's standard output.
-        rates: ``(usd_per_mtok_in, usd_per_mtok_out)`` or None.
+        rates: ``(usd_per_mtok_in, usd_per_mtok_out)``, optionally followed
+            by ``usd_per_mtok_cached_in`` for cached input, or None.
 
     Returns:
         ``(answer_text_or_None, usage)``; the text is None when the answer is
@@ -861,7 +892,15 @@ def parse_call_usage(
         return str(claude.get("result") or ""), CallUsage(known, tokens, known is None)
     tokens = find_token_usage(stdout)
     if tokens is not None and rates is not None:
-        cost_usd = (tokens["input"] * rates[0] + tokens["output"] * rates[1]) / 1e6
+        cached = 0
+        if len(rates) > 2:
+            cached = min(find_cached_input_tokens(stdout), tokens["input"])
+        cached_rate = rates[2] if len(rates) > 2 else rates[0]
+        cost_usd = (
+            (tokens["input"] - cached) * rates[0]
+            + cached * cached_rate
+            + tokens["output"] * rates[1]
+        ) / 1e6
         return None, CallUsage(cost_usd, tokens, estimated=True)
     return None, CallUsage(None, tokens, estimated=True)
 
@@ -898,7 +937,7 @@ def run_harness(
     prompt_file: Path,
     output_file: Path,
     timeout_seconds: int,
-    rates: tuple[float, float] | None,
+    rates: tuple[float, ...] | None,
 ) -> CallResult:
     """Run one reviewer command and collect its answer and usage.
 
@@ -1139,7 +1178,7 @@ class ReviewContext:
     measurements: list[Record]
     existing: dict[tuple[str, str], Record]
     budget: Budget | None = None
-    rates: tuple[float, float] | None = None
+    rates: tuple[float, ...] | None = None
     timeout_seconds: int = 1800
     lock: Lock = field(default_factory=Lock)
 
@@ -1583,6 +1622,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--codex-usd-per-mtok-in", type=float, default=None)
     parser.add_argument("--codex-usd-per-mtok-out", type=float, default=None)
+    parser.add_argument(
+        "--codex-usd-per-mtok-cached",
+        type=float,
+        default=None,
+        help="price of cached Codex input (default: billed as plain input)",
+    )
     parser.add_argument("--only-pair", default=None)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--tasks-dir", type=Path, default=DEFAULT_TASKS_DIR)
@@ -1647,15 +1692,24 @@ def _campaign_spent(args: argparse.Namespace) -> float:
     return float(spend_mod.campaign_total(run_dirs, ceiling))
 
 
-def _rates(args: argparse.Namespace) -> tuple[float, float] | None:
-    """Return the per-Mtok price pair, or None when neither flag is given."""
+def _rates(args: argparse.Namespace) -> tuple[float, ...] | None:
+    """Return the per-Mtok prices (in, out[, cached in]), or None if not given."""
     rate_in, rate_out = args.codex_usd_per_mtok_in, args.codex_usd_per_mtok_out
     if (rate_in is None) != (rate_out is None):
         msg = "give both --codex-usd-per-mtok-in and --codex-usd-per-mtok-out"
         raise ValueError(msg)
+    rate_cached = args.codex_usd_per_mtok_cached
     if rate_in is None or rate_out is None:
+        if rate_cached is not None:
+            msg = "--codex-usd-per-mtok-cached needs the input and output prices"
+            raise ValueError(msg)
         return None
-    return float(rate_in), float(rate_out)
+    if rate_cached is None:
+        return float(rate_in), float(rate_out)
+    if not math.isfinite(rate_cached) or rate_cached < 0:
+        msg = "--codex-usd-per-mtok-cached must be a finite number >= 0"
+        raise ValueError(msg)
+    return float(rate_in), float(rate_out), float(rate_cached)
 
 
 def _select_pairs(args: argparse.Namespace) -> list[Pair]:

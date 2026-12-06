@@ -7,6 +7,7 @@ prompt, start and end time) so tests can check what each reviewer was sent.
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import shutil
@@ -1004,3 +1005,32 @@ def test_run_harness_resolves_relative_paths_outside_workdir(
     )
     assert call.error is None, (pair_dir / "auditor_b-attempt-1.stderr").read_text()
     assert call.text == "hello\n"
+
+
+def test_codex_cost_uses_cached_rate_when_given() -> None:
+    mod = _mod()
+    event = {
+        "type": "turn.completed",
+        "usage": {
+            "input_tokens": 1_000_000,
+            "cached_input_tokens": 800_000,
+            "output_tokens": 100_000,
+        },
+    }
+    stdout = json.dumps(event) + "\n"
+    _, plain = mod.parse_call_usage(stdout, (2.0, 10.0))
+    _, cached = mod.parse_call_usage(stdout, (2.0, 10.0, 0.1))
+    assert plain.cost_usd == pytest.approx(2.0 + 1.0)
+    assert cached.cost_usd == pytest.approx(0.2 * 2.0 + 0.8 * 0.1 + 1.0)
+    assert cached.estimated is True
+
+
+def test_cached_rate_needs_input_and_output_rates() -> None:
+    mod = _mod()
+    args = argparse.Namespace(
+        codex_usd_per_mtok_in=None,
+        codex_usd_per_mtok_out=None,
+        codex_usd_per_mtok_cached=0.1,
+    )
+    with pytest.raises(ValueError, match="cached"):
+        mod._rates(args)

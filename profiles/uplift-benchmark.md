@@ -75,5 +75,7 @@ The review script (`review-pairs.py`) runs every review command with
 
 Claude Code reports `total_cost_usd` per call. Codex reports token counts only,
 so the review script requires its per-Mtok prices on the command line,
-estimates its cost from them, and marks that cost as estimated. A call whose
+estimates its cost from them, and marks that cost as estimated. Cached
+input is billed at the input price unless `--codex-usd-per-mtok-cached` gives
+its own price. A call whose
 cost cannot be determined is charged a fixed ceiling (`--unknown-call-usd`).
