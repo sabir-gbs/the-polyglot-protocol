@@ -82,8 +82,9 @@ python3 scripts/analyze-results.py results.jsonl
    only the provisioned workspace (writable), the feedback file, and shared
    `node_modules` targets (read-only). The container runs as the host user
    with all capabilities dropped and memory, CPU, and PID limits; a timeout
-   kills and removes the container, not just the `docker run` client. Agent
-   credentials (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and similar) are
+   kills and removes the container, not just the `docker run` client. The
+   `--provider`'s own credential variables (for `anthropic`,
+   `ANTHROPIC_API_KEY` and similar; for `openai` or `google`, theirs) are
    forwarded by name only when `--docker-network` is not `none`, because an
    API-backed agent needs a network (for example `--docker-network bridge`).
    The image must contain the agent CLI.
@@ -159,14 +160,19 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   carry `host_repo_access`, which is `true` for `home` and `cli-native`.
 - **Builder containment**: `--isolation sandbox` (the `run-ab-suite.py`
   default) runs the builder under bubblewrap (`bwrap`). The host root is
-  read-only, and the repository, the user's home, temporary dirs, and
-  `/run/user` are replaced by empty mounts, so no task's `reference/` or
-  `hidden-tests/` exists inside. Only the workspace, a fresh `HOME`, the
-  usage log, the repo `.venv`, shared `node_modules`, and files named on the
-  agent command line come back. Agent logins work: API keys pass through the
-  environment, and copies of `~/.claude/.credentials.json` and
-  `~/.codex/auth.json` go into the fresh `HOME`; a token the agent refreshes is
-  copied back. `run-ab-suite.py` refuses `home` and `cli-native` (exit `2`)
+  read-only, and the repository, the user's home, temporary dirs, and `/run`
+  (Docker and other service sockets) are replaced by empty mounts, so no
+  task's `reference/` or `hidden-tests/` exists inside. Only the workspace, a
+  fresh `HOME`, the usage log, the repo `.venv`, the shared `node_modules`
+  that the provisioned workspace links to (fixed before the first attempt),
+  the DNS resolver file, and files named on the agent command line come back.
+  The environment is a short list: shell, locale, certificate, and proxy
+  variables, `EVAL_*`, and the `--provider`'s own credential variables. For
+  the login file, `anthropic` gets a copy of `~/.claude/.credentials.json`,
+  `openai` a copy of `~/.codex/auth.json`, and any other provider none. A
+  refreshed login is copied back only if it is still a plain file laid out
+  like the original, so a builder can spoil its own tokens but cannot make the
+  harness copy another file. `run-ab-suite.py` refuses `home` and `cli-native` (exit `2`)
   unless `--allow-host-repo-access` is passed, and the report then flags those
   trials as uncontained. The sandbox needs `bwrap` and unprivileged user
   namespaces; without them the suite exits `2` before any trial.

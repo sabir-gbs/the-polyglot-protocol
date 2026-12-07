@@ -17,6 +17,11 @@ remediation PRD.
   unless `--allow-host-repo-access` is passed; records carry
   `host_repo_access` (harness `2.4.0`) and the report flags uncontained
   trials.
+- `CRIT-01` follow-up (deep scan, 2026-12-07): closed four sandbox holes. A
+  link made on one attempt could mount `evals/` on the next; `/run`, with the
+  Docker socket, was visible; the builder could choose what replaced the host
+  login file; and it got every login and host variable. A builder now gets
+  only its `--provider`'s login and credential variables.
 - `CRIT-02`: launch and login failures stop the run instead of corrupting
   it. A builder that never reaches a model on attempt 0 raises a
   `launch_error` crash (no repairs, no `FAIL` record); `run-ab-suite.py`

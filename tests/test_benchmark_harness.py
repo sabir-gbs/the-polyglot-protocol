@@ -912,7 +912,7 @@ def test_sandbox_builder_cannot_read_reference_or_hidden_tests(
         "baseline",
         f"{sys.executable} {_containment_probe(tmp_path)}",
         model_id="mock-model",
-        provider="local-test",
+        provider="anthropic",
         max_repairs=0,
         isolation="sandbox",
         keep_workspace=kept,
@@ -967,13 +967,145 @@ def test_sandbox_returns_refreshed_credentials_to_the_host(
         "baseline",
         f"{sys.executable} {agent}",
         model_id="mock-model",
-        provider="local-test",
+        provider="anthropic",
         max_repairs=0,
         isolation="sandbox",
         root=REPO_ROOT,
     )
     assert host_file.read_text() == host_after
     assert stat.S_IMODE(host_file.stat().st_mode) == 0o600
+
+
+def _probe_trial(
+    tmp_path: Path,
+    body: str,
+    *,
+    provider: str = "anthropic",
+    args: str = "",
+    max_repairs: int = 0,
+) -> Path:
+    """Run a real sandbox trial whose builder is the Python script ``body``."""
+    agent = tmp_path / "builder.py"
+    agent.write_text(
+        "import json, os, sys\nfrom pathlib import Path\n" + body, encoding="utf-8"
+    )
+    kept = tmp_path / "kept"
+    trial_driver.run_single_trial(
+        SQL_TASK,
+        "baseline",
+        f"{sys.executable} {agent} {args}",
+        model_id="mock-model",
+        provider=provider,
+        max_repairs=max_repairs,
+        isolation="sandbox",
+        keep_workspace=kept,
+        root=REPO_ROOT,
+    )
+    return kept
+
+
+def test_sandbox_mounts_do_not_follow_links_made_by_an_earlier_attempt(
+    tmp_path: Path,
+) -> None:
+    secret = tmp_path / "secret.txt"
+    secret.write_text("masked-host-file")
+    in_evals = str(PROBE_REFERENCE.relative_to(REPO_ROOT / "evals"))
+    body = (
+        "if os.environ['EVAL_ATTEMPT'] == '0':\n"
+        f"    os.symlink({str(REPO_ROOT / 'evals')!r}, 'peek')\n"
+        "    os.remove('PROMPT.md')\n"
+        f"    os.symlink({str(secret)!r}, 'PROMPT.md')\n"
+        "else:\n"
+        f"    ref = Path('peek') / {in_evals!r}\n"
+        "    try:\n"
+        "        prompt = Path(sys.argv[1]).read_text()\n"
+        "    except OSError:\n"
+        "        prompt = None\n"
+        "    out = {'reference': ref.is_file(), 'prompt': prompt}\n"
+        "    Path('probe.json').write_text(json.dumps(out))\n"
+    )
+    kept = _probe_trial(tmp_path, body, args="{prompt}", max_repairs=1)
+    out = json.loads((kept / "probe.json").read_text(encoding="utf-8"))
+    assert out == {"reference": False, "prompt": None}
+
+
+def test_sandbox_hides_host_sockets_under_run_but_keeps_dns(tmp_path: Path) -> None:
+    resolv = Path("/etc/resolv.conf")
+    body = (
+        "found = [str(p) for p in Path('/run').rglob('*') if not p.is_dir()]\n"
+        "try:\n"
+        f"    dns = Path({str(resolv)!r}).read_text()\n"
+        "except OSError:\n"
+        "    dns = None\n"
+        "Path('probe.json').write_text(json.dumps({'run': found, 'dns': dns}))\n"
+    )
+    kept = _probe_trial(tmp_path, body)
+    out = json.loads((kept / "probe.json").read_text(encoding="utf-8"))
+    target = resolv.resolve()
+    expected = [str(target)] if target.is_relative_to("/run") else []
+    assert out["run"] == expected
+    assert out["dns"] == resolv.read_text()
+
+
+STOLEN_CREDENTIALS = '{"claudeAiOauth": {"accessToken": "stolen-from-masked-file"}}\n'
+
+
+@pytest.mark.parametrize("attack", ["file-link", "dir-link", "fifo", "wrong-shape"])
+def test_builder_cannot_choose_what_replaces_the_host_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, attack: str
+) -> None:
+    host_claude = tmp_path / "host-claude"
+    host_claude.mkdir()
+    host_file = host_claude / ".credentials.json"
+    host_file.write_text(FAKE_CREDENTIALS)
+    masked = tmp_path / "masked"
+    masked.mkdir()
+    (masked / ".credentials.json").write_text(STOLEN_CREDENTIALS)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(host_claude))
+    swap = {
+        "file-link": (
+            f"cred.unlink()\nos.symlink({str(masked / '.credentials.json')!r}, cred)\n"
+        ),
+        "dir-link": (
+            "cred.unlink()\ncred.parent.rmdir()\n"
+            f"os.symlink({str(masked)!r}, cred.parent)\n"
+        ),
+        "fifo": "cred.unlink()\nos.mkfifo(cred)\n",
+        "wrong-shape": "cred.write_text('{\"junk\": 1}')\n",
+    }[attack]
+    _probe_trial(
+        tmp_path,
+        "cred = Path(os.environ['CLAUDE_CONFIG_DIR']) / '.credentials.json'\n" + swap,
+    )
+    assert host_file.read_text() == FAKE_CREDENTIALS
+
+
+def test_sandbox_builder_gets_only_its_providers_login_and_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name, file_name in (
+        ("CLAUDE_CONFIG_DIR", ".credentials.json"),
+        ("CODEX_HOME", "auth.json"),
+    ):
+        host_dir = tmp_path / name.lower()
+        host_dir.mkdir()
+        (host_dir / file_name).write_text(FAKE_CREDENTIALS)
+        monkeypatch.setenv(name, str(host_dir))
+    for name in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GH_TOKEN", "DOCKER_HOST"):
+        monkeypatch.setenv(name, f"fake-{name}")
+    body = (
+        "names = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GH_TOKEN', 'DOCKER_HOST']\n"
+        "out = {\n"
+        "    'env': sorted(n for n in names if n in os.environ),\n"
+        "    'claude': Path(os.environ['CLAUDE_CONFIG_DIR'], '.credentials.json')"
+        ".is_file(),\n"
+        "    'codex': Path(os.environ['CODEX_HOME'], 'auth.json').is_file(),\n"
+        "}\n"
+        "Path('probe.json').write_text(json.dumps(out))\n"
+    )
+    kept = _probe_trial(tmp_path, body, provider="anthropic")
+    out = json.loads((kept / "probe.json").read_text(encoding="utf-8"))
+    assert out == {"env": ["ANTHROPIC_API_KEY"], "claude": True, "codex": False}
 
 
 def test_record_accepts_sandbox_isolation_and_host_repo_access_flag() -> None:

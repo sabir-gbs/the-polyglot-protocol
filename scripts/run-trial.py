@@ -21,6 +21,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -59,16 +60,29 @@ DOCKER_CPUS = "2"
 DOCKER_KILL_TIMEOUT_S = 30
 # Agent credentials and endpoints forwarded into the sandbox by name only
 # (``-e NAME``), so values never appear in the docker command line.
-DOCKER_AGENT_ENV: tuple[str, ...] = (
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_BASE_URL",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "OPENAI_API_KEY",
-    "OPENAI_BASE_URL",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-)
+# The credential variables each provider's builder gets. A builder never gets
+# another provider's key, and an unknown provider gets none.
+PROVIDER_ENV: dict[str, tuple[str, ...]] = {
+    "anthropic": (
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    ),
+    "openai": ("OPENAI_API_KEY", "OPENAI_BASE_URL"),
+    "google": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+}
+# Other host variables a sandboxed builder keeps (plus ``LC_*``). Everything
+# else, such as other tokens or ``DOCKER_HOST``, stays outside.
+SANDBOX_ENV_NAMES: frozenset[str] = frozenset(
+    {
+        "PATH", "LANG", "LANGUAGE", "TERM", "COLORTERM", "NO_COLOR", "TZ",
+        "USER", "LOGNAME", "SHELL",
+        "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+        "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "no_proxy",
+    }
+)  # fmt: skip
 DOCKER_EVAL_ENV: tuple[str, ...] = (
     "EVAL_MODEL_ID",
     "EVAL_PROVIDER",
@@ -535,11 +549,12 @@ UNCONTAINED_ISOLATION: frozenset[str] = frozenset({"home", "cli-native"})
 ISOLATION_CHOICES: tuple[str, ...] = ("sandbox", "home", "cli-native")
 SANDBOX_PROBE_TIMEOUT_S = 30
 # Agent login files copied into the sandbox home:
-# (config-dir environment variable, default dir under HOME, file name).
-AGENT_CREDENTIAL_FILES: tuple[tuple[str, str, str], ...] = (
-    ("CLAUDE_CONFIG_DIR", ".claude", ".credentials.json"),
-    ("CODEX_HOME", ".codex", "auth.json"),
+# (provider, config-dir environment variable, default dir under HOME, file name).
+AGENT_CREDENTIAL_FILES: tuple[tuple[str, str, str, str], ...] = (
+    ("anthropic", "CLAUDE_CONFIG_DIR", ".claude", ".credentials.json"),
+    ("openai", "CODEX_HOME", ".codex", "auth.json"),
 )
+MAX_CREDENTIAL_BYTES = 1 << 20
 
 
 class SandboxUnavailableError(ValueError):
@@ -595,9 +610,9 @@ def sandbox_masked_paths(root: Path) -> list[Path]:
     """Return host paths the sandbox hides behind empty tmpfs mounts.
 
     The repository, the user's home (agent logins, transcripts, other
-    clones), temporary dirs (other trials), and per-user runtime sockets are
-    hidden. A path inside another hidden path is dropped, because it is
-    already hidden.
+    clones), temporary dirs (other trials), and ``/run`` (the Docker socket,
+    D-Bus, and other service sockets) are hidden. A path inside another hidden
+    path is dropped, because it is already hidden.
 
     Args:
         root: Repository root.
@@ -609,7 +624,7 @@ def sandbox_masked_paths(root: Path) -> list[Path]:
     candidates = {
         Path("/tmp"),  # noqa: S108
         Path("/var/tmp"),  # noqa: S108
-        Path("/run/user"),
+        Path("/run"),
         Path(tempfile.gettempdir()),
         Path.home(),
         root,
@@ -680,10 +695,12 @@ def build_bwrap_sandbox_cmd(
         cmd += ["--ro-bind", str(directory), str(directory)]
     named = [Path(t) for t in inner_cmd if Path(t).is_absolute() and Path(t).is_file()]
     ro_files: set[Path] = set()
-    for item in [*read_only_files, *named]:
+    # DNS: /etc/resolv.conf often links into /run, which is hidden.
+    for item in [Path("/etc/resolv.conf").resolve(), *read_only_files, *named]:
         path = Path(os.path.abspath(item))
         if (
-            hidden(path)
+            path.is_file()
+            and hidden(path)
             and not path.resolve().is_relative_to(evals_dir)
             and not any(path.is_relative_to(d) for d in ro_dirs)
         ):
@@ -707,29 +724,32 @@ class StagedCredential:
 
 
 def stage_agent_credentials(
-    sandbox_home: Path, host_env: dict[str, str]
+    sandbox_home: Path, host_env: dict[str, str], provider: str
 ) -> list[StagedCredential]:
-    """Copy the host's agent login files into ``sandbox_home``.
+    """Copy the host's login file for ``provider`` into ``sandbox_home``.
 
-    The sandbox hides the real home, so the builder gets copies of only the
-    login files (never transcripts, skills, or settings).
+    The sandbox hides the real home, so the builder gets a copy of only its own
+    provider's login file (never transcripts, skills, or settings).
 
     Args:
         sandbox_home: Fresh ``HOME`` given to the agent.
         host_env: Host environment (reads ``HOME`` and config-dir variables).
+        provider: Model provider of the builder.
 
     Returns:
-        One entry per login file that exists on the host.
+        One entry per login file copied.
     """
     home = Path(host_env.get("HOME") or Path.home())
     staged: list[StagedCredential] = []
-    for env_name, default_dir, file_name in AGENT_CREDENTIAL_FILES:
+    for owner, env_name, default_dir, file_name in AGENT_CREDENTIAL_FILES:
+        if owner != provider.lower():
+            continue
         configured = host_env.get(env_name)
         host = (Path(configured) if configured else home / default_dir) / file_name
         if not host.is_file():
             continue
         data = host.read_bytes()
-        target = sandbox_home / default_dir / file_name
+        target = sandbox_home.resolve() / default_dir / file_name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.parent.chmod(0o700)
         target.write_bytes(data)
@@ -738,34 +758,68 @@ def stage_agent_credentials(
     return staged
 
 
+def _read_plain_file(path: Path) -> bytes | None:
+    """Read ``path`` only if the builder left a small plain file there.
+
+    ``path`` holds no links when it is staged, so any link now in it changes
+    what it resolves to. The builder's processes are gone by this point, so
+    the check cannot be raced.
+    """
+    try:
+        info = path.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_size > MAX_CREDENTIAL_BYTES
+            or path.resolve() != path
+        ):
+            return None
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _keeps_shape(original: object, new: object) -> bool:
+    """Whether ``new`` keeps every key of ``original`` with the same JSON type."""
+    if isinstance(original, dict):
+        return isinstance(new, dict) and all(
+            key in new and _keeps_shape(value, new[key])
+            for key, value in original.items()
+        )
+    return type(original) is type(new)
+
+
+def _is_refreshed_login(original: bytes, data: bytes) -> bool:
+    """Whether ``data`` is JSON laid out like the login that was copied in."""
+    try:
+        before = json.loads(original.decode("utf-8"))
+        after = json.loads(data.decode("utf-8"))
+    except UnicodeDecodeError, ValueError, RecursionError:
+        return False
+    return isinstance(before, dict) and bool(before) and _keeps_shape(before, after)
+
+
 def return_refreshed_credentials(staged: list[StagedCredential]) -> None:
     """Copy login files the agent refreshed back to the host.
 
     A refresh rotates the token, so the host copy goes stale unless the new
-    file comes back. A file comes back only when it changed, is a non-empty
-    JSON object, and the host file still holds the bytes copied in (so a
-    refresh on the host during the trial is never overwritten). The host
-    file is replaced atomically with mode ``0600``.
+    file comes back. The builder controls the sandbox copy, so it comes back
+    only when it is still a plain file (no link or pipe), changed, is laid out
+    like the login copied in, and the host file still holds the bytes copied
+    in (so a refresh on the host during the trial is never overwritten). The
+    host file is replaced atomically with mode ``0600``.
 
     Args:
         staged: Files from ``stage_agent_credentials``; their ``original``
             is updated after a copy back.
     """
     for item in staged:
-        try:
-            data = item.sandbox.read_bytes()
-        except OSError:
-            continue
+        data = _read_plain_file(item.sandbox)
         if data == item.original:
             continue
-        try:
-            parsed = json.loads(data.decode("utf-8"))
-        except UnicodeDecodeError, ValueError:
-            parsed = None
-        if not isinstance(parsed, dict) or not parsed:
+        if data is None or not _is_refreshed_login(item.original, data):
             print(
-                f"warning: agent left an unreadable {item.sandbox.name} in the "
-                "sandbox; the host copy is unchanged",
+                f"warning: the agent's {item.sandbox.name} is not a refreshed "
+                "login; the host copy is unchanged",
                 file=sys.stderr,
             )
             continue
@@ -800,6 +854,8 @@ def _build_agent_env(
     isolated_home: Path | None,
     eval_values: dict[str, str],
     docker_network: str | None,
+    provider: str,
+    sandboxed: bool = False,
 ) -> tuple[dict[str, str], list[str]]:
     """Build the agent environment and the names to forward into a sandbox.
 
@@ -809,14 +865,24 @@ def _build_agent_env(
         feedback_file: Repair feedback file.
         isolated_home: Temporary ``HOME`` for ``home`` isolation, else None.
         eval_values: ``EVAL_*`` provenance values for the agent.
-        docker_network: Sandbox network mode, or None when not sandboxed.
+        docker_network: Container network mode, or None without Docker.
+        provider: Model provider; only its credential variables are passed on.
+        sandboxed: True for bubblewrap, which gets a short list of host
+            variables instead of the whole environment.
 
     Returns:
         ``(env, forward_names)``. Agent credentials are forwarded only when the
-        sandbox has a network; with ``none`` they would be useless, so they stay
-        out and a warning explains why API-backed agents will fail.
+        container has a network; with ``none`` they would be useless, so they
+        stay out and a warning explains why API-backed agents will fail.
     """
+    agent_env = PROVIDER_ENV.get(provider.lower(), ())
     env = dict(os.environ)
+    if sandboxed:
+        env = {
+            name: value
+            for name, value in env.items()
+            if name in SANDBOX_ENV_NAMES or name.startswith("LC_") or name in agent_env
+        }
     venv_bin = root / ".venv" / "bin"
     if venv_bin.is_dir():
         env["PATH"] = f"{venv_bin}{os.pathsep}{env.get('PATH', '')}"
@@ -837,7 +903,7 @@ def _build_agent_env(
             file=sys.stderr,
         )
     elif docker_network is not None:
-        forward += [name for name in DOCKER_AGENT_ENV if name in env]
+        forward += [name for name in agent_env if name in env]
     return env, forward
 
 
@@ -1338,16 +1404,16 @@ def _sandbox_for(isolation: str, docker_image: str | None) -> str | None:
 
 
 def _prepare_sandbox_home(
-    env: dict[str, str], sandbox_home: Path, *, enabled: bool
+    env: dict[str, str], sandbox_home: Path, *, provider: str, enabled: bool
 ) -> list[StagedCredential]:
-    """Point the agent at its sandbox home and copy its login files in.
+    """Point the agent at its sandbox home and copy its login file in.
 
     Returns:
         The staged login files (empty when ``enabled`` is False).
     """
     if not enabled:
         return []
-    staged = stage_agent_credentials(sandbox_home, dict(os.environ))
+    staged = stage_agent_credentials(sandbox_home, dict(os.environ), provider)
     claude_dir = sandbox_home / ".claude"
     claude_dir.mkdir(mode=0o700, exist_ok=True)
     env["CLAUDE_CONFIG_DIR"] = str(claude_dir)
@@ -1474,6 +1540,8 @@ def run_single_trial(
         guarded_paths = _grader_owned_paths(root, task_dir)
         expected_digest = compute_integrity_digest(guarded_paths)
         recorded_isolation = "docker" if docker_image else isolation
+        # Fixed before the builder runs: a link it makes later is never mounted.
+        shared_mounts = external_symlink_targets(workspace)
         hidden_tokens = hidden_test_tokens(task_dir)
 
         env, docker_forward = _build_agent_env(
@@ -1492,9 +1560,13 @@ def run_single_trial(
                 "EVAL_EFFORT": effort,
             },
             docker_network=docker_network if docker_image else None,
+            provider=provider,
+            sandboxed=bwrap is not None,
         )
         env[USAGE_FILE_ENV] = str(usage_file)
-        staged = _prepare_sandbox_home(env, isolated_home, enabled=bwrap is not None)
+        staged = _prepare_sandbox_home(
+            env, isolated_home, provider=provider, enabled=bwrap is not None
+        )
 
         initial_passed: int | None = None
         last_record: dict[str, object] = {}
@@ -1534,7 +1606,7 @@ def run_single_trial(
                     attempt=attempt,
                     network=docker_network,
                     container_name=container_name,
-                    read_only_mounts=external_symlink_targets(workspace),
+                    read_only_mounts=shared_mounts,
                     forward_env=docker_forward,
                     usage_file=usage_file,
                 )
@@ -1547,7 +1619,7 @@ def run_single_trial(
                     sandbox_home=isolated_home,
                     writable_files=[usage_file],
                     read_only_files=[feedback_file],
-                    read_only_mounts=external_symlink_targets(workspace),
+                    read_only_mounts=shared_mounts,
                 )
             _run_agent_attempt(
                 cmd,

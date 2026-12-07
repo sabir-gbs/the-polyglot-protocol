@@ -341,6 +341,7 @@ def test_agent_credentials_forwarded_only_with_network(
         "feedback_file": tmp_path / "fb",
         "isolated_home": None,
         "eval_values": {"EVAL_MODEL_ID": "m"},
+        "provider": "anthropic",
     }
     _, forward = trial_driver._build_agent_env(**kwargs, docker_network="bridge")
     assert "ANTHROPIC_API_KEY" in forward
