@@ -25,7 +25,7 @@ and fill it in. Every key is required.
     "auditor_b": {"harness": "my-harness", "model": "second-auditor-model-id"},
     "worker": {"harness": "my-harness", "model": "worker-model-id"}
   },
-  "verified_on": "2026-10-11",
+  "verified_on": "2026-12-07",
   "sources": ["https://example.org/where-you-confirmed-these-models"]
 }
 ```

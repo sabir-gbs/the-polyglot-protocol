@@ -250,6 +250,64 @@ def test_trial_agent_writes_usage_line_and_prints_result(
     assert argv[argv.index("--permission-mode") + 1] == "bypassPermissions"
 
 
+def test_trial_agent_isolates_the_builder_from_mcp_and_harness_state(
+    tmp_path: Path,
+) -> None:
+    """The child claude gets no MCP servers and none of the harness's own state."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    for name in ("AGENTS.md", "PROMPT.md", "GATES.md"):
+        (ws / name).write_text(f"# {name}\n", encoding="utf-8")
+    seen = tmp_path / "seen.json"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    _make_executable(
+        fake_bin / "claude",
+        "import json, os, sys\n"
+        "sys.stdin.read()\n"
+        f"open({str(seen)!r}, 'w').write(json.dumps({{\n"
+        "    'argv': sys.argv[1:],\n"
+        "    'usage_env': 'POLYGLOT_USAGE_FILE' in os.environ,\n"
+        "    'eval_env': sorted(k for k in os.environ if k.startswith('EVAL_')),\n"
+        "    'keep': os.environ.get('KEEP_ME'),\n"
+        "}))\n"
+        "print(json.dumps({'result': 'ok', 'usage': {}}))\n",
+    )
+    feedback = tmp_path / "feedback.txt"
+    feedback.write_text("fix it\n", encoding="utf-8")
+    usage_file = tmp_path / "usage.jsonl"
+    env = dict(os.environ)
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env['PATH']}"
+    env["POLYGLOT_USAGE_FILE"] = str(usage_file)
+    env["EVAL_FEEDBACK_FILE"] = str(feedback)
+    env["EVAL_PROMPT_FILE"] = str(ws / "PROMPT.md")
+    env["EVAL_GATES_FILE"] = str(ws / "GATES.md")
+    env["EVAL_ATTEMPT"] = "1"
+    env["EVAL_EFFORT"] = "low"
+    env["KEEP_ME"] = "yes"
+
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "claude-trial-agent.py")],
+        cwd=ws,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    record = json.loads(seen.read_text(encoding="utf-8"))
+    argv = record["argv"]
+    assert "--strict-mcp-config" in argv
+    assert "--mcp-config" not in argv
+    assert argv[argv.index("--setting-sources") + 1] == "project"
+    assert argv[argv.index("--effort") + 1] == "low"
+    # The adapter still reads its inputs, but the builder never sees them.
+    assert record["usage_env"] is False
+    assert record["eval_env"] == []
+    assert record["keep"] == "yes"
+    assert len(usage_file.read_text(encoding="utf-8").splitlines()) == 1
+
+
 def test_trial_agent_survives_unparsable_cli_output(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     ws.mkdir()

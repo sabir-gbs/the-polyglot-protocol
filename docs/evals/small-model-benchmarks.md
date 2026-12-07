@@ -325,6 +325,11 @@ python3 scripts/build-uplift-report.py --run-dir evals/results/<run> \
 
 The builder runs inside its trial workspace, so `--agent-cmd` names repository
 scripts as `{repo_root}/scripts/...`; `{model}` is the `--model-id` value.
+`claude-trial-agent.py` starts the builder with `--strict-mcp-config` (no MCP
+server loads, the user's included) and project settings only, and hands it none
+of the harness's own variables: `POLYGLOT_USAGE_FILE` and `EVAL_*` stay with the
+adapter, so the builder cannot find or rewrite its spend record or the feedback
+file through them.
 A builder that fails before reaching a model on its first attempt (it cannot
 start, or exits non-zero with no edit, no output tokens and no spend, as when
 it is not logged in) stops the suite with exit 4 instead of being graded

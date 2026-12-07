@@ -180,6 +180,57 @@ class ValidateProfileTest(unittest.TestCase):
         data["fallback"]["auditor_b"]["model"] = "two"
         self.assertEqual(VW.validate_profile(data, TODAY), ([], []))
 
+    def test_claude_print_command_must_use_the_isolation_allowlist(self) -> None:
+        strict = (
+            "claude -p --model {model} --tools Read,Glob,Grep --strict-mcp-config "
+            "--setting-sources project --disable-slash-commands "
+            "--no-session-persistence < {prompt_file}"
+        )
+        cases = {
+            strict: [],
+            strict.replace(" -p ", " --print "): [],
+            "claude --print --model {model} < {prompt_file}": list(
+                VW.CLAUDE_REQUIRED_FLAGS
+            ),
+            strict.replace("--tools Read,Glob,Grep", "--tools=Read,Glob,Grep"): [],
+            # Non-claude commands and claude without -p are out of scope.
+            "codex exec -m {model} - < {prompt_file}": [],
+            "python3 x/claude-trial-agent.py --model {model}": [],
+            strict.replace("--tools Read,Glob,Grep ", ""): ["--tools"],
+            strict.replace("--strict-mcp-config ", ""): ["--strict-mcp-config"],
+            strict.replace("--setting-sources project ", ""): ["--setting-sources"],
+            strict.replace("--setting-sources project", "--setting-sources user"): [
+                "--setting-sources"
+            ],
+            strict.replace("--disable-slash-commands ", ""): [
+                "--disable-slash-commands"
+            ],
+            strict.replace("--no-session-persistence ", ""): [
+                "--no-session-persistence"
+            ],
+            strict + " --disallowedTools Bash": ["--disallowedTools"],
+            strict + " --dangerously-skip-permissions": [
+                "--dangerously-skip-permissions"
+            ],
+            strict + " --mcp-config m.json": ["--mcp-config"],
+        }
+        for command, flags in cases.items():
+            with self.subTest(command=command):
+                data = good_profile()
+                data["harnesses"]["h1"]["command"] = command
+                errors, _ = VW.validate_profile(data, TODAY)
+                self.assertEqual(len(errors), len(flags), errors)
+                for flag, error in zip(flags, errors, strict=True):
+                    self.assertIn("harnesses.h1", error)
+                    self.assertIn(flag, error)
+
+    def test_shipped_default_profile_uses_the_claude_allowlist(self) -> None:
+        text = (ROOT / "profiles" / "default.md").read_text(encoding="utf-8")
+        command = VW.extract_profile_json(text)["harnesses"]["claude-code"]["command"]
+        self.assertIn("--tools Read,Glob,Grep", command)
+        self.assertIn("--strict-mcp-config", command)
+        self.assertNotIn("--disallowedTools", command)
+
     def test_shipped_profiles_have_no_errors(self) -> None:
         paths = sorted((ROOT / "profiles").glob("*.md"))
         self.assertTrue(paths)

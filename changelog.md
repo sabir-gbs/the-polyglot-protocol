@@ -82,6 +82,18 @@ remediation PRD.
   pair once (sealed-mapping leaks included), states the strip mode, drops
   code-only `tests` scores, and warns when the guess rate is above 70% with
   binomial p < 0.05.
+- `HIGH-02`: the builder and the default roles run isolated.
+  `claude-trial-agent.py` passes `--strict-mcp-config` and drops
+  `POLYGLOT_USAGE_FILE` and every `EVAL_*` variable from the builder's
+  environment. `profiles/default.md` runs Claude Code roles with the read-only
+  allowlist `--tools Read,Glob,Grep --strict-mcp-config --setting-sources
+  project --disable-slash-commands --no-session-persistence` instead of a
+  denylist, and Codex with `--ignore-user-config --ephemeral`; Auditor A moves
+  to `gpt-6.2-sol`. `validate-workspace.py` now rejects a `claude -p` profile
+  command missing any of those flags or using `--disallowedTools`,
+  `--mcp-config`, or `--dangerously-skip-permissions`. The three stale
+  profiles were re-verified against the CLIs and model catalogs on
+  2026-12-07.
 
 ## Unreleased: protocol uplift benchmark
 

@@ -770,6 +770,43 @@ def _is_name(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+# A ``claude -p`` role runs read-only and isolated: an allowlist of tools, no
+# MCP servers, project settings only, no skills or slash commands, no saved
+# session. ``--flag=value`` counts the same as ``--flag value``.
+CLAUDE_REQUIRED_FLAGS: tuple[str, ...] = (
+    "--tools",
+    "--strict-mcp-config",
+    "--setting-sources project",
+    "--disable-slash-commands",
+    "--no-session-persistence",
+)
+CLAUDE_FORBIDDEN_FLAGS: tuple[str, ...] = (
+    "--disallowedTools",
+    "--disallowed-tools",
+    "--dangerously-skip-permissions",
+    "--mcp-config",
+)
+
+
+def _check_claude_command(name: str, command: str) -> list[str]:
+    """Return errors for a ``claude -p`` command that is not fully isolated."""
+    words = command.replace("=", " ").split()
+    if not words or words[0] != "claude" or not {"-p", "--print"} & set(words):
+        return []
+    padded = f" {' '.join(words)} "
+    missing = [
+        f"harnesses.{name}: claude -p needs {flag}"
+        for flag in CLAUDE_REQUIRED_FLAGS
+        if f" {flag} " not in padded
+    ]
+    forbidden = [
+        f"harnesses.{name}: claude -p must not use {flag}"
+        for flag in CLAUDE_FORBIDDEN_FLAGS
+        if flag in words
+    ]
+    return missing + forbidden
+
+
 def _check_harnesses(harnesses: dict[str, object]) -> list[str]:
     """Check each harness has a command and a list of known roles."""
     errors: list[str] = []
@@ -777,8 +814,11 @@ def _check_harnesses(harnesses: dict[str, object]) -> list[str]:
         if not isinstance(entry, dict):
             errors.append(f"harnesses.{name} must be a JSON object")
             continue
-        if not _is_name(entry.get("command")):
+        command = entry.get("command")
+        if not _is_name(command):
             errors.append(f"harnesses.{name} needs a non-empty string command")
+        elif isinstance(command, str):
+            errors.extend(_check_claude_command(name, command))
         roles = entry.get("roles")
         if not isinstance(roles, list) or not all(
             isinstance(role, str) and role in ROLES for role in roles

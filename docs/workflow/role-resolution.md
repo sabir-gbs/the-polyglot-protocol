@@ -21,7 +21,12 @@ selected profile's `fallback` block.
 A profile is Markdown with one ` ```json ` block. Required keys: `name`,
 `harnesses`, `constraints`, `pins`, `fallback`, `verified_on`, `sources`.
 `scripts/validate-workspace.py` validates the shipped files in `profiles/` and
-warns when `verified_on` is older than 30 days. A project profile at
+warns when `verified_on` is older than 30 days. A `claude -p` harness command
+must run isolated: `--tools` (an allowlist), `--strict-mcp-config`,
+`--setting-sources project`, `--disable-slash-commands`, and
+`--no-session-persistence`, and never `--disallowedTools`, `--mcp-config`, or
+`--dangerously-skip-permissions`; the validator reports any gap as an error.
+A project profile at
 `.polyglot/profile.md` is not validated yet.
 
 ## Harness Classes
@@ -87,7 +92,7 @@ Re-probe before relying on a row.
 | Harness | Headless | Model per run | Read-only mechanism observed | Notes |
 |---|---|---|---|---|
 | Codex | `exec` | `-m` | `--sandbox read-only` (OS level) | |
-| Claude Code | `-p` | `--model` | `--allowedTools`, `--disallowedTools` | |
+| Claude Code | `-p` | `--model` | `--tools` allowlist (re-checked 2026-12-07); `--allowedTools`, `--disallowedTools` | Profiles use `--tools` with `--strict-mcp-config` so no MCP server loads |
 | OpenCode | `run` | `-m provider/model` | per-agent `permission` config | Scripted auditors need `mode: "all"`: with `mode: "subagent"`, `opencode run --agent` silently falls back to the default agent and loses its read-only permissions. Subagent depth defaults to 1 |
 | Grok | `-p/--single`, `--prompt-file` | `-m` | `--allowedTools`, `--disallowed-tools` | Single family |
 | Gemini CLI | `-p` | `-m` | `--approval-mode`, `--sandbox` | |

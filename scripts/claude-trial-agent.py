@@ -1,8 +1,11 @@
 """Claude CLI adapter for ``scripts/run-trial.py`` and ``scripts/run-ab-suite.py``.
 
 Invokes ``claude -p`` in strict project-only mode (``--setting-sources project
---disable-slash-commands --no-session-persistence``) so user-global skills and
-settings never contaminate Baseline or Treatment arms.
+--strict-mcp-config --disable-slash-commands --no-session-persistence``) so
+user-global skills, settings, and MCP servers never contaminate Baseline or
+Treatment arms. The builder process gets none of the harness's own variables
+(``POLYGLOT_USAGE_FILE`` and ``EVAL_*``): it cannot find or edit the spend
+record, the feedback file, or other paths outside its workspace through them.
 
 The CLI runs with ``--output-format json``. The adapter prints the model's
 final ``result`` text and, when ``POLYGLOT_USAGE_FILE`` is set, appends one
@@ -26,6 +29,32 @@ from pathlib import Path
 USAGE_FILE_ENV = "POLYGLOT_USAGE_FILE"
 EFFORT_ENV = "EVAL_EFFORT"
 DEFAULT_EFFORT = "medium"
+HARNESS_ENV_PREFIX = "EVAL_"
+
+
+def builder_env(environ: dict[str, str]) -> dict[str, str]:
+    """Return ``environ`` without the variables meant only for this adapter.
+
+    Args:
+        environ: The adapter's environment.
+
+    Returns:
+        A copy without ``POLYGLOT_USAGE_FILE`` and every ``EVAL_*`` name.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(V), where V is the number of variables.
+
+    Space complexity:
+        O(V).
+    """
+    return {
+        name: value
+        for name, value in environ.items()
+        if name != USAGE_FILE_ENV and not name.startswith(HARNESS_ENV_PREFIX)
+    }
 
 
 def build_prompt_text(workspace: Path, feedback_file: Path | None, attempt: int) -> str:
@@ -189,6 +218,7 @@ def main(argv: list[str] | None = None) -> int:
         "json",
         "--setting-sources",
         "project",
+        "--strict-mcp-config",
         "--disable-slash-commands",
         "--no-session-persistence",
         "--allowedTools",
@@ -203,6 +233,7 @@ def main(argv: list[str] | None = None) -> int:
             cmd,
             input=prompt_text,
             cwd=workspace,
+            env=builder_env(dict(os.environ)),
             text=True,
             stdout=subprocess.PIPE,
             check=False,
