@@ -19,6 +19,8 @@ results are the strongest evidence available.
 
 {{evidence}}
 
+{{blinding_note}}
+
 ## Review From Auditor sol
 
 {{auditor_a_output}}

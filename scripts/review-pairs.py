@@ -4,10 +4,17 @@ For each pair in a run directory (one ``baseline`` and one ``treatment``
 submission of the same task and seed), this script:
 
 1. blinds the pair into folders ``A/`` and ``B/`` with ``blind_pair`` from
-   ``scripts/blind-pair.py`` (the arm mapping stays in a sealed file);
+   ``scripts/blind-pair.py`` (the arm mapping stays in a sealed file). The
+   default ``--strip-mode code-only`` also removes both sides' own test
+   files, notes, comments, and docstrings, which gave the arm away in the
+   pilot; ``--strip-mode standard`` keeps them;
 2. runs both auditors in parallel, each in its own private copy of the blinded
    folders, with a prompt that holds the task, both sides' gate results,
-   edge-case counts, and measurements, labelled ``A`` and ``B`` only;
+   edge-case counts, and measurements, labelled ``A`` and ``B`` only. The
+   prompt and answer files live in a fresh temp folder during the call and
+   are copied under the run directory afterwards, so the run directory's path
+   (next to the sealed mappings) never reaches a reviewer's arguments, working
+   directory, environment, or prompt;
 3. runs the judge on both auditor reviews;
 4. parses every answer against its line contract, retries a broken answer
    once, and records the result in ``reviews.jsonl`` (``OK``, ``INVALID``,
@@ -25,6 +32,9 @@ submission of the same task and seed), this script:
    cost cannot be determined (timeout, unparsed output) is charged
    ``--unknown-call-usd`` (estimated). Codex reports tokens only, so its
    per-Mtok prices are required outside ``--dry-run``.
+
+A pair is skipped (never blinded or reviewed) when either arm's record is
+``BLOCKED`` or the two records disagree on ``task_id`` or ``model_id``.
 
 A pair whose blinded copies still reveal their arm (protocol markers that
 ``blind_pair`` reported, or a ``CLAUDE.md`` or ``SKILL.md`` at any depth) is
@@ -138,6 +148,18 @@ REDACTED = "[redacted]"
 # Instruction files a reviewer CLI may load on its own (Claude Code reads a
 # nested CLAUDE.md); a blinded side holding one is refused as a leak.
 INSTRUCTION_FILE_NAMES: frozenset[str] = frozenset({"claude.md", "skill.md"})
+STRIP_MODES: tuple[str, ...] = ("standard", "code-only")
+DEFAULT_STRIP_MODE = "code-only"
+# Told to every reviewer of a code-only pair; the report drops ``tests`` scores.
+CODE_ONLY_NOTE = (
+    "Both versions were prepared the same way before you saw them: their own "
+    "test files, comments, and docstrings were removed, and Python files were "
+    "re-printed from their syntax tree. Judge the code that remains. Score "
+    "`tests` 0 for both versions: that criterion is not reported in this mode."
+)
+# Environment variables a reviewer never needs and that can hold a caller's
+# own working folder.
+DROPPED_ENV: frozenset[str] = frozenset({"OLDPWD"})
 # Words of a profile command, with shell quotes dropped (for uses_codex).
 COMMAND_WORD_RE = re.compile(r"[^\s'\"]+")
 SAFE_PAIR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
@@ -532,6 +554,13 @@ def _pair_problem(pair_id: str, records: dict[str, Record], run_dir: Path) -> st
     missing = [arm for arm in ARMS if arm not in records]
     if missing:
         return f"no record for arm(s) {', '.join(missing)}"
+    blocked = [arm for arm in ARMS if records[arm].get("overall_status") == "BLOCKED"]
+    if blocked:
+        return f"arm(s) {', '.join(blocked)} BLOCKED"
+    for key in ("task_id", "model_id"):
+        values = [records[arm].get(key) for arm in ARMS]
+        if values[0] != values[1]:
+            return f"{key} differs between arms ({values[0]!r} vs {values[1]!r})"
     task_id = str(records[ARMS[0]].get("task_id"))
     for arm in ARMS:
         if not (run_dir / "workspaces" / task_id / pair_id / arm).is_dir():
@@ -544,7 +573,8 @@ def find_pairs(run_dir: Path) -> tuple[list[Pair], list[str]]:
 
     A pair needs a record and a kept workspace
     (``workspaces/<task_id>/<pair_id>/<arm>/``) for both ``baseline`` and
-    ``treatment``. When an arm has several records, the last one wins.
+    ``treatment``, neither record ``BLOCKED``, and the same ``task_id`` and
+    ``model_id`` in both. When an arm has several records, the last one wins.
 
     Args:
         run_dir: Run directory holding ``records.jsonl`` and ``workspaces/``.
@@ -601,6 +631,39 @@ def find_pairs(run_dir: Path) -> tuple[list[Pair], list[str]]:
 def redact_arms(text: str) -> str:
     """Replace arm names and the protocol name so they cannot reach a reviewer."""
     return ARM_WORD_RE.sub(REDACTED, text)
+
+
+def redact_run_dir(text: str, run_dir: Path) -> str:
+    """Replace the run directory's path and name so a reviewer never sees them.
+
+    The run directory holds the sealed mappings and both arms' workspaces, so
+    its location must not reach a reviewer. Every spelling of its path is
+    replaced, then its name wherever it stands as a path component.
+
+    Args:
+        text: Prompt text.
+        run_dir: The run directory.
+
+    Returns:
+        ``text`` with the path and the name replaced by ``[run-dir]``.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(T) for text size T.
+
+    Space complexity:
+        O(T).
+    """
+    spellings = {str(run_dir), str(run_dir.absolute()), str(run_dir.resolve())}
+    for spelling in sorted(spellings - {"", "."}, key=len, reverse=True):
+        text = text.replace(spelling, "[run-dir]")
+    name = re.escape(run_dir.resolve().name)
+    if not name:
+        return text
+    component = rf"(?<=[/\\]){name}(?=[/\\]|\b)|\b{name}(?=[/\\])"
+    return re.sub(component, "[run-dir]", text)
 
 
 def _format_stats(name: str, stats: object) -> str:
@@ -752,7 +815,11 @@ def render_prompt(template: str, values: dict[str, str]) -> str:
     """
     rendered = template
     for name, value in values.items():
-        rendered = rendered.replace("{{" + name + "}}", value.strip())
+        placeholder = "{{" + name + "}}"
+        if not value.strip():
+            # An empty value takes its paragraph break with it.
+            rendered = rendered.replace(placeholder + "\n\n", "")
+        rendered = rendered.replace(placeholder, value.strip())
     return redact_arms(rendered)
 
 
@@ -1023,6 +1090,7 @@ def run_harness(
     timeout_seconds: int,
     rates: tuple[float, ...] | None,
     tracker: CallTracker | None = None,
+    env: dict[str, str] | None = None,
 ) -> CallResult:
     """Run one reviewer command and collect its answer and usage.
 
@@ -1039,6 +1107,7 @@ def run_harness(
         rates: Per-Mtok prices for token-only CLIs, or None.
         tracker: Marked ``started`` as soon as the process runs, so a caller
             can charge a call that raised afterwards.
+        env: Environment for the command; None inherits this process's.
 
     Returns:
         The call's answer, usage, and error (None on exit code 0). A call that
@@ -1068,6 +1137,7 @@ def run_harness(
             command,
             shell=True,
             cwd=workdir,
+            env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1378,6 +1448,7 @@ class ReviewContext:
     budget: Budget | None = None
     rates: tuple[float, ...] | None = None
     timeout_seconds: int = 1800
+    strip_mode: str = DEFAULT_STRIP_MODE
     lock: Lock = field(default_factory=Lock)
 
     def pair_dir(self, pair: Pair) -> Path:
@@ -1407,7 +1478,8 @@ def ensure_blinded(ctx: ReviewContext, pair: Pair) -> tuple[Path, dict[str, obje
 
     Raises:
         RuntimeError: If blinding did not leave ``A/``, ``B/``, and a valid
-            ``sealed-mapping.json``.
+            ``sealed-mapping.json``, or an earlier blinding used another
+            strip mode than ``ctx.strip_mode``.
 
     Time complexity:
         O(S), where S is the size of both submissions.
@@ -1425,6 +1497,7 @@ def ensure_blinded(ctx: ReviewContext, pair: Pair) -> tuple[Path, dict[str, obje
             pair_id=pair.pair_id,
             seed=pair.seed if pair.seed is not None else 0,
             out_dir=blind_dir,
+            strip_mode=ctx.strip_mode,
         )
     try:
         mapping = json.loads(sealed.read_text(encoding="utf-8"))
@@ -1438,6 +1511,14 @@ def ensure_blinded(ctx: ReviewContext, pair: Pair) -> tuple[Path, dict[str, obje
         raise RuntimeError(msg)
     if not all((blind_dir / side).is_dir() for side in SIDES):
         msg = f"{pair.pair_id}: blinding did not create A/ and B/"
+        raise RuntimeError(msg)
+    sealed_mode = mapping.get("strip_mode", "standard")
+    if sealed_mode != ctx.strip_mode:
+        msg = (
+            f"{pair.pair_id}: blinded with strip mode {sealed_mode!r}; rerun "
+            f"with --strip-mode {sealed_mode}, or delete {blind_dir} to blind "
+            f"it again with --strip-mode {ctx.strip_mode}"
+        )
         raise RuntimeError(msg)
     return blind_dir, mapping
 
@@ -1502,7 +1583,7 @@ def run_review(
     spec = ctx.roles[role]
     pair_dir = ctx.pair_dir(pair)
     prompt_file = pair_dir / f"{role}-prompt.md"
-    prompt_file.write_text(prompt, encoding="utf-8")
+    prompt_file.write_text(redact_run_dir(prompt, ctx.run_dir), encoding="utf-8")
     outcome = ReviewOutcome()
     for attempt in range(1, MAX_ATTEMPTS + 1):
         output_file = pair_dir / f"{role}-attempt-{attempt}.txt"
@@ -1568,16 +1649,29 @@ def _paid_call(
     tracker = CallTracker()
     call: CallResult | None = None
     try:
-        with review_copy(blind_dir) as workdir:
-            call = run_harness(
-                spec,
-                workdir=workdir,
-                prompt_file=prompt_file,
-                output_file=output_file,
-                timeout_seconds=ctx.timeout_seconds,
-                rates=ctx.rates,
-                tracker=tracker,
-            )
+        with (
+            review_copy(blind_dir) as workdir,
+            tempfile.TemporaryDirectory(prefix="review-io-") as io_tmp,
+        ):
+            # The reviewer only ever sees temp paths; its files are copied
+            # under the run directory once it has exited.
+            io_dir = Path(io_tmp)
+            temp_prompt = io_dir / "prompt.md"
+            temp_output = io_dir / "answer.txt"
+            shutil.copyfile(prompt_file, temp_prompt)
+            try:
+                call = run_harness(
+                    spec,
+                    workdir=workdir,
+                    prompt_file=temp_prompt,
+                    output_file=temp_output,
+                    timeout_seconds=ctx.timeout_seconds,
+                    rates=ctx.rates,
+                    tracker=tracker,
+                    env=reviewer_env(ctx.run_dir, workdir),
+                )
+            finally:
+                _keep_outputs(temp_output, output_file)
     finally:
         if budget is not None:
             if call is not None:
@@ -1588,6 +1682,47 @@ def _paid_call(
                 usage = None  # never started: nothing to charge
             budget.settle(spec.role, spec.model, usage, hold)
     return call
+
+
+def _keep_outputs(temp_output: Path, output_file: Path) -> None:
+    """Copy a call's answer, stdout, and stderr files to their kept names."""
+    for suffix in ("", ".stdout", ".stderr"):
+        source = temp_output.with_suffix(suffix) if suffix else temp_output
+        if source.is_file():
+            target = output_file.with_suffix(suffix) if suffix else output_file
+            shutil.copyfile(source, target)
+
+
+def reviewer_env(run_dir: Path, workdir: Path) -> dict[str, str]:
+    """Return the environment for a reviewer CLI, without the run directory.
+
+    ``PWD`` is set to the private copy, ``OLDPWD`` is dropped, and so is any
+    variable whose value names the run directory.
+
+    Args:
+        run_dir: The run directory, which must stay hidden.
+        workdir: The reviewer's private working folder.
+
+    Returns:
+        A copy of ``os.environ`` with those changes.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(E) for E environment variables.
+
+    Space complexity:
+        O(E).
+    """
+    hidden = {str(run_dir.absolute()), str(run_dir.resolve())}
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name not in DROPPED_ENV and not any(h in value for h in hidden)
+    }
+    env["PWD"] = str(workdir)
+    return env
 
 
 def _launch_stop(ctx: ReviewContext, record: Record) -> ReviewLaunchError:
@@ -1720,13 +1855,15 @@ def _run_judge(
 def _prompt_values(
     ctx: ReviewContext, pair: Pair, mapping: dict[str, object]
 ) -> dict[str, str]:
-    """Return the shared placeholder values: task prompt and evidence."""
+    """Return the shared placeholder values: task, evidence, blinding note."""
     task_prompt = (ctx.tasks_dir / pair.task_id / "prompt.md").read_text(
         encoding="utf-8"
     )
+    code_only = mapping.get("strip_mode") == "code-only"
     return {
         "task_prompt": task_prompt,
         "evidence": render_evidence(pair, mapping, ctx.measurements),
+        "blinding_note": CODE_ONLY_NOTE if code_only else "",
     }
 
 
@@ -1864,11 +2001,15 @@ def dry_run_pair(ctx: ReviewContext, pair: Pair) -> None:
         return
     values = _prompt_values(ctx, pair, mapping)
     pair_dir = ctx.pair_dir(pair)
-    auditor_prompt = render_prompt(ctx.templates["auditor"], values)
+    auditor_prompt = redact_run_dir(
+        render_prompt(ctx.templates["auditor"], values), ctx.run_dir
+    )
     for role in AUDITOR_ROLES:
         (pair_dir / f"{role}-prompt.md").write_text(auditor_prompt, encoding="utf-8")
         values[f"{role}_output"] = f"(dry run: the {role} answer goes here)"
-    judge_prompt = render_prompt(ctx.templates[JUDGE_ROLE], values)
+    judge_prompt = redact_run_dir(
+        render_prompt(ctx.templates[JUDGE_ROLE], values), ctx.run_dir
+    )
     (pair_dir / f"{JUDGE_ROLE}-prompt.md").write_text(judge_prompt, encoding="utf-8")
     for role in (*AUDITOR_ROLES, JUDGE_ROLE):
         command = render_command(
@@ -1918,6 +2059,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--only-pair", default=None)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--strip-mode",
+        choices=STRIP_MODES,
+        default=DEFAULT_STRIP_MODE,
+        help=(
+            "how blinding prepares each pair: code-only (default) also removes "
+            "both sides' own tests, notes, comments, and docstrings"
+        ),
+    )
     parser.add_argument("--tasks-dir", type=Path, default=DEFAULT_TASKS_DIR)
     parser.add_argument("--timeout-seconds", type=int, default=1800)
     parser.add_argument(
@@ -2045,6 +2195,7 @@ def _build_context(args: argparse.Namespace, blind_fn: BlindFn | None) -> Review
         existing=existing,
         rates=_rates(args),
         timeout_seconds=args.timeout_seconds,
+        strip_mode=args.strip_mode,
     )
 
 

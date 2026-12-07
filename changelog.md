@@ -67,6 +67,21 @@ remediation PRD.
   `global_asm` and C# module initializers. Adversarial forge tests cover
   tasks `07`, `08`, `15`–`21`; remaining in-process limits are listed in
   `docs/evals/small-model-benchmarks.md`.
+- `HIGH-01`: blind review no longer gives the arm away so easily.
+  `blind-pair.py --strip-mode code-only` (the `review-pairs.py` default)
+  removes both sides' own tests, Rust test items, and notes, and strips
+  comments and docstrings without changing the code (Go stays
+  `gofmt`-clean); files it cannot parse
+  safely are listed as `strip_errors`. Every mode now also removes
+  `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, and `.venv`, and flags four
+  more protocol terms. `review-pairs.py` skips pairs with a `BLOCKED` arm or
+  a `task_id`/`model_id` mismatch, and runs each reviewer with its prompt and
+  answer in a temp folder, so the run directory never appears in its
+  arguments, working directory, environment, or prompt. The report counts
+  reviews only for pairs in the uplift that did not leak, lists each leaking
+  pair once (sealed-mapping leaks included), states the strip mode, drops
+  code-only `tests` scores, and warns when the guess rate is above 70% with
+  binomial p < 0.05.
 
 ## Unreleased: protocol uplift benchmark
 

@@ -771,7 +771,7 @@ def test_report_rebuilds_identically_without_the_blind_dir(tmp_path: Path) -> No
     assert second == first
     assert "| auditor_a | correctness | 2.00 | 4.00 |" in second
     assert "50.0% (1/2)" in second
-    assert "t2-s1 side A: CLAUDE.md" in second
+    assert "t2-s1: treatment side: CLAUDE.md" in second
     assert "review without sealed mapping" not in second
 
 
@@ -894,3 +894,163 @@ def test_launch_error_retried_by_a_rerun_is_not_listed(tmp_path: Path) -> None:
     section = _errored_reviews_section(_build(run))
     assert "t1-s1" not in section
     assert "t1-s2 auditor_b: LAUNCH_ERROR" in section
+
+
+# --------------------------------------------------------------------------- #
+# HIGH-01: review exclusions, leak consolidation, blinding checks
+# --------------------------------------------------------------------------- #
+
+GOOD = {"A": dict.fromkeys(CRITERIA, 4), "B": dict.fromkeys(CRITERIA, 2)}
+STALE = {"A": dict.fromkeys(CRITERIA, 9), "B": dict.fromkeys(CRITERIA, 9)}
+
+
+def _review_rows(run: Path) -> str:
+    """Return the rubric table rows of the report."""
+    return "\n".join(
+        line for line in _build(run).splitlines() if line.startswith("| auditor_")
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"overall_status": "BLOCKED"},
+        {"task_id": "t9"},
+        {"model_id": "model-other"},
+    ],
+)
+def test_blocked_or_mismatched_pairs_are_left_out_of_review_aggregates(
+    tmp_path: Path, change: dict[str, object]
+) -> None:
+    rows = _base_records()
+    for row in rows:
+        if row["pair_id"] == "t1-s2" and row["arm"] == "baseline":
+            row.update(change)
+    run = _make_run(tmp_path, rows)
+    finding = {
+        "severity": "CRITICAL",
+        "side": "A",
+        "location": "src/stale.py:1",
+        "evidence": "code",
+        "description": "stale finding from an excluded pair",
+    }
+    _write_jsonl(
+        run / "reviews.jsonl",
+        [
+            _review("t1-s1", "auditor_a", GOOD, guess={"side": "B"}),
+            _review(
+                "t1-s2",
+                "auditor_a",
+                STALE,
+                guess={"side": "A"},
+                findings=[finding],
+                judged=[{**finding, "agreement": "agreed"}],
+            ),
+        ],
+    )
+    text = _build(run)
+    assert "| auditor_a | correctness | 2.00 | 4.00 |" in text
+    assert "9.00" not in _review_rows(run)
+    assert "stale finding" not in text
+    assert "- all: 0.0% (0/1)" in text
+    assert (
+        "1 pair(s) with a BLOCKED, missing, or mismatched arm are left out of "
+        "the review sections" in text
+    )
+
+
+def test_sealed_leak_without_a_leak_review_row_is_excluded_and_listed_once(
+    tmp_path: Path,
+) -> None:
+    run = _make_run(tmp_path)  # A is treatment in every pair
+    sealed = run / "blind" / "t1-s2" / "sealed-mapping.json"
+    mapping = json.loads(sealed.read_text())
+    mapping["leaks"] = {"A": ["three-mutant"], "B": []}
+    sealed.write_text(json.dumps(mapping))
+    # Another pair has both a sealed leak and a LEAK review row.
+    sealed2 = run / "blind" / "t2-s1" / "sealed-mapping.json"
+    mapping2 = json.loads(sealed2.read_text())
+    mapping2["leaks"] = {"A": [], "B": ["src/x.py: polyglot"]}
+    sealed2.write_text(json.dumps(mapping2))
+    leak = _leak("t2-s1", {"A": [], "B": ["src/x.py: polyglot"]})
+    _write_jsonl(
+        run / "reviews.jsonl",
+        [
+            _review("t1-s1", "auditor_a", GOOD, guess={"side": "A"}),
+            _review("t1-s2", "auditor_a", STALE, guess={"side": "A"}),
+            leak,
+        ],
+    )
+    text = _build(run)
+    assert "| auditor_a | correctness | 2.00 | 4.00 |" in text
+    assert "9.00" not in _review_rows(run)
+    assert "- all: 100.0% (1/1)" in text
+    assert "LEAK pairs excluded from review: 2" in text
+    assert "baseline 1, treatment 1" in text
+    assert text.count("t1-s2: treatment side: three-mutant") == 1
+    assert text.count("t2-s1: baseline side: src/x.py: polyglot") == 1
+    assert text.count("three-mutant") == 1
+    assert text.count("src/x.py: polyglot") == 1
+    assert "Protocol text leaks found after blinding" not in text
+
+
+def _guess_run(tmp_path: Path, right: int, total: int) -> str:
+    """Build a report where ``right`` of ``total`` guesses named the treatment."""
+    rows: list[dict[str, object]] = []
+    records: list[dict[str, object]] = []
+    for index in range(total):
+        task, seed = f"g{index}", 1
+        records += [_record(task, seed, arm) for arm in ("baseline", "treatment")]
+        pair = f"{task}-s{seed}"
+        side = "A" if index < right else "B"
+        rows.append(_review(pair, "auditor_a", None, guess={"side": side}))
+    run = _make_run(tmp_path, records)
+    for index in range(total):
+        pair = f"g{index}-s1"
+        blind = run / "blind" / pair
+        blind.mkdir(parents=True)
+        (blind / "sealed-mapping.json").write_text(
+            json.dumps({"pair_id": pair, "A": "treatment", "B": "baseline"})
+        )
+    _write_jsonl(run / "reviews.jsonl", rows)
+    return _build(run)
+
+
+def test_high_guess_accuracy_flags_blinding_as_confounded(tmp_path: Path) -> None:
+    text = _guess_run(tmp_path / "high", 9, 10)
+    assert "90.0% (9/10)" in text
+    assert "WARNING: BLINDING CONFOUNDED" in text
+    assert "binomial p = 0.0107" in text
+    # The warning is also in the banner at the top of the report.
+    head = text.split("## ", 1)[0]
+    assert "BLINDING CONFOUNDED" in head
+    text = _guess_run(tmp_path / "even", 5, 10)
+    assert "50.0% (5/10)" in text
+    assert "CONFOUNDED" not in text
+    # Above 70% but not significant: 4 of 5 gives p = 0.1875.
+    text = _guess_run(tmp_path / "small", 4, 5)
+    assert "80.0% (4/5)" in text
+    assert "CONFOUNDED" not in text
+
+
+def test_strip_mode_is_reported_and_code_only_drops_test_scores(
+    tmp_path: Path,
+) -> None:
+    run = _make_run(tmp_path)  # A is treatment in every pair
+    for pair in ("t1-s1", "t1-s2"):
+        sealed = run / "blind" / pair / "sealed-mapping.json"
+        mapping = json.loads(sealed.read_text())
+        mapping["strip_mode"] = "code-only"
+        sealed.write_text(json.dumps(mapping))
+    _write_jsonl(
+        run / "reviews.jsonl",
+        [
+            _review("t1-s1", "auditor_a", GOOD),
+            _review("t2-s1", "auditor_a", STALE),
+        ],
+    )
+    text = _build(run)
+    assert "- Blinding strip mode: code-only for 2 pair(s), standard for 2" in text
+    # Only the standard-mode pair has a tests score (9 for both arms).
+    assert "| auditor_a | tests | 9.00 | 9.00 |" in text
+    assert "| auditor_a | correctness | 5.50 | 6.50 |" in text

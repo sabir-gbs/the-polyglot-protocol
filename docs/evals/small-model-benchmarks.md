@@ -344,6 +344,33 @@ stops the suite with exit 3 and logs the trial (`budget_stop: true`) to
 cannot both pass the cap, and charges every call that started, even when
 saving its output fails or the run is interrupted.
 
+`review-pairs.py` blinds each pair with `--strip-mode code-only` by default:
+besides the protocol files, tool caches (`.pytest_cache`, `.mypy_cache`,
+`.ruff_cache`, `.venv`) and build outputs that every mode removes, it removes
+both sides' own test files and folders, inline Rust `#[cfg(test)]` and
+`#[test]` items, and prose notes (`*.md`), and strips comments and docstrings
+without changing what the code does. Literals stay byte for byte; comments a
+tool reads stay (JSDoc types in JavaScript, `@ts-` directives, `/// <reference>`,
+C fallthrough markers, Go `//go:` directives, SQL hints); Python is re-printed
+from its syntax tree, and in Go a dropped comment line between two code lines
+becomes a blank line so `gofmt` alignment, and so the formatting a reviewer
+sees, does not depend on how much an arm commented. A file that cannot be parsed safely is shown as written
+and listed in the sealed mapping's `strip_errors` and the report. Auditors are
+told the tests were removed and score `tests` 0, and the report leaves those
+scores out. `--strip-mode standard` keeps the source as written; a pair keeps
+the mode it was first blinded with, and a rerun with the other mode is refused.
+A pair whose arms disagree on `task_id` or `model_id`, or that has a `BLOCKED`
+arm, is never blinded or reviewed. Each reviewer runs in a private temp copy
+with its prompt and answer files in a separate temp folder, its `PWD` set to
+the copy, and the run directory's path and name redacted from the prompt, so
+no reviewer can learn where the sealed mappings and workspaces are.
+
+The report counts reviews only for pairs in the uplift that did not leak (a
+leak recorded by a `LEAK` row or only in a sealed mapping; each leaking pair is
+listed once), states the strip mode per pair, and warns at the top that the
+blinding is confounded when auditors name the protocol side in more than 70%
+of guesses with a one-sided binomial p below 0.05.
+
 `measure-submission.py` builds each submission in a fresh copy of the task's
 `scaffold/` and stages only regular files that the task's `required_files` or
 `source_globs` match, so symlinks, a `.polyglot-context/` folder, a stray
@@ -407,8 +434,10 @@ blinded `blind/` copies, and the raw `reviews/` answers stay local: git and
 
 - Make the baseline fail sometimes: harder tasks, or a weaker builder, since
   Haiku 5.5 on medium clears every task here.
-- Strengthen blinding, for example by also reviewing code with tests and
-  docstrings stripped, or by measuring the guess rate before trusting scores.
+- Done: blinding now defaults to `--strip-mode code-only` (builder tests,
+  notes, comments and docstrings removed from both sides), and the report
+  flags a guess rate above 70% with binomial p < 0.05 as confounded. Check
+  that warning before trusting the full run's rubric scores.
 - Record the protocol bundle's hash, not `HEAD` plus `-dirty`: untracked run
   data marked every trial dirty, and a harness-only commit mid-run split the
   records into two SHAs. The report now checks `instructions_sha256` per task

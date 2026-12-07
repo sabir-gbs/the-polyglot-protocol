@@ -268,6 +268,13 @@ def setting(kind, model, default):
     return path.read_text(encoding="utf-8") if path.is_file() else default
 
 
+def parent_cmdline():
+    path = Path(f"/proc/{os.getppid()}/cmdline")
+    if not path.is_file():
+        return ""
+    return path.read_bytes().replace(b"\\0", b" ").decode("utf-8", "replace")
+
+
 def log_call(cli, model, prompt, start):
     record = {
         "cli": cli,
@@ -277,6 +284,8 @@ def log_call(cli, model, prompt, start):
         "start": start,
         "end": time.time(),
         "args": sys.argv[1:],
+        "parent_cmdline": parent_cmdline(),
+        "env": dict(os.environ),
     }
     with (stub_dir / "calls.jsonl").open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record) + "\\n")
@@ -342,6 +351,7 @@ class Harness:
         self.stub_dir = tmp_path / "stub"
         self.stub_dir.mkdir()
         self.blind_calls: list[dict[str, object]] = []
+        self.strip_modes: list[str] = []
         self.leaks: dict[str, list[str]] = {"A": [], "B": []}
         self._write_stubs(tmp_path / "bin", monkeypatch)
         self._write_run()
@@ -473,10 +483,18 @@ class Harness:
         )
 
     def fake_blind_pair(
-        self, baseline: Path, treatment: Path, *, pair_id: str, seed: int, out_dir: Path
+        self,
+        baseline: Path,
+        treatment: Path,
+        *,
+        pair_id: str,
+        seed: int,
+        out_dir: Path,
+        strip_mode: str = "standard",
     ) -> dict[str, object]:
         """Stand-in for Task 3's ``blind_pair``: treatment always goes to ``A``."""
         self.blind_calls.append({"pair_id": pair_id, "seed": seed})
+        self.strip_modes.append(strip_mode)
         shutil.copytree(treatment, out_dir / "A")
         shutil.copytree(baseline, out_dir / "B")
         mapping: dict[str, object] = {
@@ -485,6 +503,7 @@ class Harness:
             "A": "treatment",
             "B": "baseline",
             "leaks": self.leaks,
+            "strip_mode": strip_mode,
         }
         (out_dir / "sealed-mapping.json").write_text(
             json.dumps(mapping), encoding="utf-8"
@@ -1410,3 +1429,149 @@ def test_interrupted_call_is_killed_and_charged(
     rows = [(r["role"], r["cost_usd"], r["estimated"]) for r in harness.spend()]
     assert rows == [("auditor_b", 0.75, True)]
     assert budget.reserved == 0.0
+
+
+# --------------------------------------------------------------------------- #
+# HIGH-01: pair filtering, reviewer path isolation, code-only blinding
+# --------------------------------------------------------------------------- #
+
+
+def _edit_records(harness: Harness, arm: str, **changes: object) -> None:
+    """Change fields of one arm's record in ``records.jsonl``."""
+    path = harness.run_dir / "records.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    for row in rows:
+        if row["arm"] == arm:
+            row.update(changes)
+    Harness._write_jsonl(path, rows)
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"overall_status": "BLOCKED"}, "BLOCKED"),
+        ({"task_id": "t2-other"}, "task_id differs"),
+        ({"model_id": "other-model"}, "model_id differs"),
+    ],
+)
+def test_blocked_or_mismatched_pair_is_skipped_with_no_reviewer_call(
+    harness: Harness,
+    capsys: pytest.CaptureFixture[str],
+    changes: dict[str, object],
+    reason: str,
+) -> None:
+    _edit_records(harness, "baseline", **changes)
+    assert harness.run() == 0
+    assert harness.calls() == []
+    assert harness.blind_calls == []
+    assert harness.reviews() == []
+    assert not (harness.run_dir / "spend.jsonl").exists()
+    err = capsys.readouterr().err
+    assert f"SKIP {PAIR_ID}:" in err
+    assert reason in err
+    pairs, skipped = harness.mod.find_pairs(harness.run_dir)
+    assert pairs == []
+    assert len(skipped) == 1
+    assert reason in skipped[0]
+
+
+def test_reviewers_never_see_the_run_dir_in_argv_cwd_env_or_prompt(
+    harness: Harness, tmp_path: Path
+) -> None:
+    # A distinctive run dir name, so a leak of it is never a coincidence.
+    run_dir = tmp_path / "zq7-uplift-run"
+    harness.run_dir.rename(run_dir)
+    harness.run_dir = run_dir
+    path = run_dir / "records.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    for row in rows:
+        workspace = run_dir / "workspaces" / TASK_ID / PAIR_ID / str(row["arm"])
+        row["gates"]["G4_tests"]["evidence"] += f"\nfailed in {workspace}/src/main.py"
+    Harness._write_jsonl(path, rows)
+    bin_dir = tmp_path / "bin"
+    done = _run_review_cli(harness, bin_dir)
+    assert done.returncode == 0, done.stderr
+    calls = harness.calls()
+    assert len(calls) == 3
+    secrets = (str(run_dir), str(run_dir.resolve()), run_dir.name)
+    for call in calls:
+        env, args = call["env"], call["args"]
+        assert isinstance(env, dict)
+        assert isinstance(args, list)
+        seen = {
+            "argv": " ".join(str(a) for a in args),
+            "cwd": str(call["cwd"]),
+            "prompt": str(call["prompt"]),
+            "shell": str(call["parent_cmdline"]),
+            "env": " ".join(f"{k}={v}" for k, v in env.items()),
+        }
+        for where, text in seen.items():
+            for secret in secrets:
+                assert secret not in text, (call["cli"], where, secret)
+        assert "failed in" in str(call["prompt"])
+    # The answers still land under the run dir after each call ends.
+    for record in harness.reviews():
+        assert record["status"] == "OK"
+        raw = run_dir / str(record["raw_path"])
+        assert raw.is_file()
+        assert raw.read_text(encoding="utf-8").strip()
+        assert raw.with_suffix(".stdout").is_file()
+    (codex_args,) = [call["args"] for call in calls if call["cli"] == "codex"]
+    assert isinstance(codex_args, list)
+    out_file = Path(str(codex_args[codex_args.index("-o") + 1]))
+    assert not out_file.exists(), "the reviewer's temp output dir is removed"
+
+
+def test_code_only_is_the_review_default_and_standard_is_selectable(
+    harness: Harness,
+) -> None:
+    assert harness.run() == 0
+    assert harness.strip_modes == ["code-only"]
+    mapping = json.loads(
+        (harness.run_dir / "blind" / PAIR_ID / "sealed-mapping.json").read_text()
+    )
+    assert mapping["strip_mode"] == "code-only"
+    for call in harness.calls():
+        prompt = str(call["prompt"])
+        assert "test files, comments, and docstrings were removed" in prompt
+        assert "Score `tests` 0 for both versions" in prompt
+
+
+def test_standard_strip_mode_flag_reaches_blinding_and_prompt(
+    harness: Harness,
+) -> None:
+    assert harness.run("--strip-mode", "standard") == 0
+    assert harness.strip_modes == ["standard"]
+    for call in harness.calls():
+        assert "were removed" not in str(call["prompt"])
+
+
+def test_strip_mode_that_differs_from_the_sealed_blinding_is_refused(
+    harness: Harness, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert harness.run("--strip-mode", "standard", "--dry-run") == 0
+    assert harness.run() == 1
+    assert harness.calls() == []
+    err = capsys.readouterr().err
+    assert "blinded with strip mode 'standard'" in err
+    assert "--strip-mode code-only" in err
+
+
+def test_bad_strip_mode_is_rejected_by_the_real_cli(harness: Harness) -> None:
+    done = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "review-pairs.py"),
+            "--run-dir",
+            str(harness.run_dir),
+            "--budget-usd",
+            "1",
+            "--strip-mode",
+            "tests-only",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 2
+    assert "invalid choice" in done.stderr
