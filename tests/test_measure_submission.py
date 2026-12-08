@@ -924,3 +924,71 @@ def test_each_command_records_its_elapsed_time(tmp_path: Path) -> None:
     task_dir, sub = make_task(tmp_path, [cmd(code)], repeats=3)
     (rec,) = run(task_dir, sub)
     assert rec["elapsed_s"] >= 0.15
+
+
+# --- portability ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("platform", "low", "high"),
+    [("linux", 1000.0, 1e9), ("darwin", 1.0, 1000.0)],
+)
+def test_peak_rss_is_kib_on_both_rusage_units(
+    tmp_path: Path, platform: str, low: float, high: float
+) -> None:
+    # macOS reports ru_maxrss in bytes. Run the real helper as if it were there:
+    # this host reports KiB, so the darwin branch must divide the number by 1024.
+    code = f"import sys; sys.platform = {platform!r}\n{ms.HELPER_CODE}"
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", code, "true", str(tmp_path)],
+        input="token",
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    rss = json.loads(done.stdout.splitlines()[-1])["rss"]
+    assert low <= rss < high, rss
+
+
+def test_process_tree_without_proc_is_the_root_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        assert child.pid in ms.process_tree(os.getpid())
+        monkeypatch.setattr(ms, "PROC", tmp_path / "no-proc")
+        assert ms.process_tree(os.getpid()) == {os.getpid()}
+    finally:
+        child.kill()
+        child.wait()
+
+
+def test_diff_bench_runs_without_gnu_date(tmp_path: Path) -> None:
+    bench = REPO_ROOT / "evals" / "tasks" / "15-rust-text-diff" / "bench"
+    shutil.copytree(bench, tmp_path / "bench")
+    binary = tmp_path / "target" / "release" / "textdiff"
+    binary.parent.mkdir(parents=True)
+    # A stand-in with the minimal diff's shape: two headers, 400 changed lines.
+    binary.write_text(
+        "#!/bin/sh\necho '--- a'\necho '+++ b'\n"
+        "i=0\nwhile [ $i -lt 400 ]; do echo '+x'; i=$((i+1)); done\nexit 1\n"
+    )
+    binary.chmod(0o755)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    # BSD date has no %N: it prints the letter.
+    (tools / "date").write_text("#!/bin/sh\necho 1700000000N\n")
+    (tools / "date").chmod(0o755)
+    done = subprocess.run(
+        ["/bin/sh", "bench/run-diff.sh"],
+        cwd=tmp_path,
+        env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    kpis = ms.parse_kpis(done.stdout)
+    assert kpis["diff_ms"][0] > 0
+    assert kpis["diff_output_lines"] == (402.0, "lines")
+    assert kpis["diff_changed_lines"] == (400.0, "lines")

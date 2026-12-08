@@ -97,6 +97,7 @@ ENV_ALLOWLIST = (
 )
 # Toolchain homes that default to the real ``HOME``, which commands do not get.
 HOME_TOOLCHAINS = (("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo"))
+PROC = Path("/proc")
 GPU_QUERY = [
     "nvidia-smi",
     "--query-compute-apps=pid,used_gpu_memory",
@@ -117,8 +118,10 @@ proc = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True,
                       errors="replace", stdin=subprocess.DEVNULL)
 wall = time.perf_counter() - start
 ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+# KiB: macOS reports ru_maxrss in bytes, Linux and the BSDs in KiB.
+rss = ru.ru_maxrss / 1024.0 if sys.platform == "darwin" else float(ru.ru_maxrss)
 print(json.dumps({"token": token, "exit": proc.returncode, "wall": wall,
-                  "cpu": ru.ru_utime + ru.ru_stime, "rss": ru.ru_maxrss,
+                  "cpu": ru.ru_utime + ru.ru_stime, "rss": rss,
                   "stdout": proc.stdout, "stderr": proc.stderr[-2000:]}))
 """
 
@@ -151,6 +154,8 @@ def summarize(values: list[float]) -> dict[str, float]:
 def process_tree(root_pid: int) -> set[int]:
     """List a process and all of its descendants using ``/proc``.
 
+    Without ``/proc`` (macOS) only ``root_pid`` can be named.
+
     Args:
         root_pid: Process id at the top of the tree.
 
@@ -166,8 +171,10 @@ def process_tree(root_pid: int) -> set[int]:
     Space complexity:
         O(P) for the parent map.
     """
+    if not PROC.is_dir():
+        return {root_pid}
     children: dict[int, list[int]] = {}
-    for entry in Path("/proc").iterdir():
+    for entry in PROC.iterdir():
         if not entry.name.isdigit():
             continue
         try:

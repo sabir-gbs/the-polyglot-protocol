@@ -199,6 +199,10 @@ remediation PRD.
   validator covers every schema field and checks the gate counts.
   `run-trial.py` gains `--max-repairs` and `--keep-workspace`,
   `run-ab-suite.py` gains `--shuffle-seed`.
+- `MED-06`: the text-diff bench times itself with Python instead of GNU
+  `date`, peak memory is KiB on macOS too, GPU sampling copes without
+  `/proc`, and the benchmark guide names Linux or the eval container as the
+  supported host.
 
 ## Unreleased: protocol uplift benchmark
 

@@ -14,17 +14,25 @@ want_changes=400
 bin=./target/release/textdiff
 out=bench/diff.out
 
-start=$(date +%s%N)
-"$bin" bench/a.txt bench/b.txt > "$out"
-rc=$?
-end=$(date +%s%N)
+# Python times the run: nanoseconds from `date` are a GNU extension.
+timing=$(python3 -I -S -c '
+import subprocess, sys, time
+with open(sys.argv[2], "wb") as out:
+    start = time.perf_counter_ns()
+    done = subprocess.run([sys.argv[1], "bench/a.txt", "bench/b.txt"], stdout=out)
+    elapsed = time.perf_counter_ns() - start
+print(done.returncode, f"{elapsed / 1e6:.3f}")
+' "$bin" "$out") || exit 1
+rc=${timing% *}
+diff_ms=${timing#* }
 
 if [ "$rc" -ne 1 ]; then
     echo "textdiff exited with $rc, expected 1 (files differ)" >&2
     exit 1
 fi
 
-lines=$(wc -l < "$out")
+# Arithmetic strips the padding BSD wc adds.
+lines=$(($(wc -l < "$out")))
 # Body lines start with a tag; skip the two ---/+++ header lines.
 changes=$(tail -n +3 "$out" | grep -c '^[-+]')
 if [ "$changes" -ne "$want_changes" ]; then
@@ -32,7 +40,6 @@ if [ "$changes" -ne "$want_changes" ]; then
     exit 1
 fi
 
-elapsed_ns=$((end - start))
-awk -v ns="$elapsed_ns" 'BEGIN { printf "KPI diff_ms %.3f ms\n", ns / 1000000 }'
+echo "KPI diff_ms $diff_ms ms"
 echo "KPI diff_output_lines $lines lines"
 echo "KPI diff_changed_lines $changes lines"

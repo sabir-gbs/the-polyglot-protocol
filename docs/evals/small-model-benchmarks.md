@@ -40,6 +40,12 @@ Pinned run metadata conforms to [evals/run-config.schema.json](../../evals/run-c
 and a multi-language container is provided in
 [evals/environment/Dockerfile](../../evals/environment/Dockerfile).
 
+### Supported host
+
+Run the harness on Linux, or in that container. The builder sandbox needs
+bubblewrap, GPU sampling reads `/proc`, and one hidden test limits memory with
+`RLIMIT_AS`, which macOS does not enforce. macOS and Windows are not tested.
+
 ### Commands
 
 ```sh
