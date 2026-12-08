@@ -13,9 +13,11 @@ import json
 import os
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 from conftest import REPO_ROOT, load_script
@@ -445,3 +447,59 @@ def test_every_gate_that_names_a_hidden_file_asks_for_the_hidden_tests() -> None
     # ``go test -race ./...`` runs 08's hidden tests without naming them.
     pool = json.loads((TASKS / "08-go-worker-pool" / "task.json").read_text("utf-8"))
     assert pool["gates"]["G3_types_sanitizers"]["needs_hidden_tests"] is True
+
+
+# Abstract sockets live in the network namespace, which builders share with the
+# host, so hiding /run does not hide them.
+SOCKET_PROBE = """\
+import socket, sys
+
+def reach(name):
+    try:
+        socket.socket(socket.AF_UNIX).connect(name)
+    except PermissionError:
+        return "refused"
+    return "reached"
+
+own = socket.socket(socket.AF_UNIX)
+own.bind("\\0{name}-own")
+own.listen(1)
+print("host", reach("\\0{name}"), "own", reach("\\0{name}-own"))
+"""
+
+
+def test_a_builder_cannot_connect_to_the_hosts_abstract_sockets(
+    tmp_path: Path,
+) -> None:
+    name = f"polyglot-test-{os.getpid()}"
+    with socket.socket(socket.AF_UNIX) as host:
+        host.bind(f"\0{name}")
+        host.listen(1)
+        done = _builder_run(
+            tmp_path, "probe.py", SOCKET_PROBE.format(name=name), "python3"
+        )
+
+    # Linux 6.12 (Landlock ABI 6) is the first that can scope these sockets.
+    expected = "refused" if jail.landlock_abi() >= 6 else "reached"
+    assert done.stdout.strip() == f"host {expected} own reached", done.stderr
+
+
+@pytest.mark.parametrize(("abi", "warned"), [(5, True), (6, False)])
+def test_a_kernel_that_cannot_scope_sockets_is_reported(
+    abi: int,
+    warned: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    load = trial_driver._load_sibling
+
+    def sibling(script: str) -> ModuleType:
+        module: ModuleType = load(script)
+        monkeypatch.setattr(module, "landlock_abi", lambda: abi)
+        return module
+
+    monkeypatch.setattr(trial_driver, "_load_sibling", sibling)
+
+    trial_driver.require_sandbox()
+
+    assert ("abstract sockets" in capsys.readouterr().err) is warned

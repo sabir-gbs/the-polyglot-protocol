@@ -194,7 +194,11 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   jail. The host root is
   read-only, and the repository, the user's home, temporary dirs, and `/run`
   (Docker and other service sockets) are replaced by empty mounts, so no
-  task's `reference/` or `hidden-tests/` exists inside. Only the workspace, a
+  task's `reference/` or `hidden-tests/` exists inside. The builder shares the
+  host's network so it can reach its model: it can use any TCP service on
+  localhost. Abstract Unix sockets (the X server, D-Bus) live in that network
+  too; Landlock keeps the builder off them on Linux 6.12 or newer, and the
+  harness warns where it cannot. Only the workspace, a
   fresh `HOME`, the usage log, the repo `.venv`, the shared `node_modules`
   that the provisioned workspace links to (fixed before the first attempt),
   the DNS resolver file, and files named on the agent command line come back.

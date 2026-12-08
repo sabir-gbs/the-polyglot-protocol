@@ -588,7 +588,8 @@ def require_sandbox() -> str:
             "`apt-get install bubblewrap`)"
         )
         raise SandboxUnavailableError(msg)
-    probe_cmd = _load_sibling("jail.py").sandbox_command(
+    jail = _load_sibling("jail.py")
+    probe_cmd = jail.sandbox_command(
         bwrap,
         [
             "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
@@ -614,6 +615,12 @@ def require_sandbox() -> str:
             "namespaces may be turned off"
         )
         raise SandboxUnavailableError(msg)
+    if jail.landlock_abi() < 6:
+        print(
+            "warning: this kernel cannot keep builders off the host's abstract "
+            "sockets (X server, D-Bus); that needs Linux 6.12 with Landlock",
+            file=sys.stderr,
+        )
     return bwrap
 
 

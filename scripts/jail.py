@@ -67,10 +67,22 @@ SECCOMP_ALLOW, SECCOMP_ERRNO = 0x7FFF0000, 0x00050000
 # Files that list the keys without a system call the filter would see.
 KEY_LISTINGS: tuple[str, ...] = ("/proc/keys", "/proc/key-users")
 # Hands the filter to bwrap through a pipe (it is far smaller than the buffer).
+# It first puts itself in a Landlock domain that cannot connect to abstract Unix
+# sockets made outside it (the X server, D-Bus): a builder shares the host's
+# network, where those live. Where the kernel is too old the call fails and
+# nothing changes. A setuid bwrap would lose its rights, so it is left alone.
 # Python ignores two signals and may set LC_CTYPE as it starts, so both are put
 # back: the command gets the signals and environment this process was given.
 SECCOMP_LAUNCHER = """
-import os, signal, sys
+import ctypes, os, signal, struct, sys
+libc = ctypes.CDLL(None)
+scope = struct.pack("QQQ", 0, 0, 1)
+ruleset = libc.syscall(444, scope, len(scope), 0)
+if ruleset >= 0:
+    if not os.stat(sys.argv[2]).st_mode & 0o4000:
+        libc.prctl(38, 1, 0, 0, 0)
+        libc.syscall(446, ruleset, 0)
+    os.close(ruleset)
 reader, writer = os.pipe()
 os.write(writer, bytes.fromhex(sys.argv[1]))
 os.close(writer)
@@ -151,6 +163,12 @@ def sandbox_command(bwrap: str, args: list[str]) -> list[str]:
     if program is None:
         return [bwrap, *args]
     return [sys.executable, "-I", "-c", SECCOMP_LAUNCHER, program.hex(), bwrap, *args]
+
+
+def landlock_abi() -> int:
+    """Return the kernel's Landlock ABI version, or 0 or less where it has none."""
+    # landlock_create_ruleset with LANDLOCK_CREATE_RULESET_VERSION.
+    return int(ctypes.CDLL(None).syscall(444, None, 0, 1))
 
 
 def blank_key_listings() -> list[str]:

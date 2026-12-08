@@ -24,6 +24,9 @@ task noted under known limits, and adds eight eval tasks.
   submitted code, and from there gate evidence, the builder and saved records.
 - Gate evidence now writes the repository and home paths as `<repo>` and `~`,
   and a committed pilot record that named a home folder was cleaned.
+- Builders can no longer connect to the host's abstract Unix sockets, such as
+  the X server's, on Linux 6.12 or newer (Landlock). TCP services on localhost
+  stay reachable.
 
 ### Known limits
 
