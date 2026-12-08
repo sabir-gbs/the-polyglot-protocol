@@ -173,6 +173,9 @@ remediation PRD.
   builder to read: failure traps, bad and good code, an edge-case checklist and
   a verification gate. The validator holds all 24 cards to that contract (at
   least four traps, no placeholder commands, at most 260 lines).
+- `MED-01`: the C and C++ tasks that require `CHECK` (16, 17, 21) now fail
+  `G4_tests` when the builder's test program calls none, instead of passing on
+  an empty `main`. The hidden phase still runs, so the edge-case tally is kept.
 
 ## Unreleased: protocol uplift benchmark
 

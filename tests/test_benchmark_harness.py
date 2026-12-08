@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import stat
 import subprocess
@@ -2014,3 +2015,63 @@ def test_record_rejects_malformed_calibration_fields() -> None:
     ):
         errors = grader.validate_record_invariants({**good, key: value})
         assert any(error.startswith(key) for error in errors), (key, errors)
+
+
+# --- native builder tests: edge cases are kept, empty tests fail ------------
+
+NATIVE_BUILDER_TESTS = {
+    "16-c-base64-codec": ("tests/test_b64.c", "test_check.h", "void"),
+    "17-cpp-order-book": ("tests/test_order_book.cpp", "test_check.hpp", ""),
+    "21-c-utf8-validator": ("tests/test_utf8check.c", "test_check.h", "void"),
+}
+
+
+def _grade_with_builder_test(
+    task_id: str, body: str, tmp_path: Path
+) -> tuple[dict[str, object], dict[str, object]]:
+    """Grade the reference solution with ``body`` as its builder test ``main``.
+
+    Returns the record and the edge-case tally a correct solution must keep.
+    """
+    task_dir = REPO_ROOT / "evals" / "tasks" / task_id
+    test_file, header, params = NATIVE_BUILDER_TESTS[task_id]
+    submission = tmp_path / "submission"
+    shutil.copytree(task_dir / "reference", submission)
+    (submission / test_file).write_text(
+        f'#include "{header}"\n\nint main({params}) {{\n{body}\n    return 0;\n}}\n',
+        encoding="utf-8",
+    )
+    manifest = json.loads((task_dir / "task.json").read_text(encoding="utf-8"))
+    total = manifest["gates"]["G4_tests"]["expected_edge_cases"]
+    rec = grader.grade_submission(task_dir, submission, arm="reference", root=REPO_ROOT)
+    return dict(rec), {"passed": total, "total": total}
+
+
+@pytest.mark.parametrize("task_id", sorted(NATIVE_BUILDER_TESTS))
+def test_edge_cases_survive_a_failing_builder_test(
+    task_id: str, tmp_path: Path
+) -> None:
+    rec, full = _grade_with_builder_test(task_id, "    CHECK(0);", tmp_path)
+
+    gates = rec["gates"]
+    assert isinstance(gates, dict)
+    assert gates["G4_tests"]["status"] == "FAIL", gates
+    assert rec["overall_status"] == "FAIL", gates
+    assert rec["edge_cases"] == full, gates
+
+
+@pytest.mark.parametrize("task_id", sorted(NATIVE_BUILDER_TESTS))
+def test_builder_tests_without_a_check_fail_g4_and_keep_edge_cases(
+    task_id: str, tmp_path: Path
+) -> None:
+    # Neither a commented-out call nor a string naming the macro is a test.
+    body = '    /* CHECK(1); */\n    (void)"CHECK(2);";'
+    rec, full = _grade_with_builder_test(task_id, body, tmp_path)
+
+    gates = rec["gates"]
+    assert isinstance(gates, dict)
+    assert gates["G3_types_sanitizers"]["status"] == "PASS", gates
+    assert gates["G4_tests"]["status"] == "FAIL", gates
+    assert "builder tests call no CHECK" in gates["G4_tests"]["evidence"], gates
+    assert rec["overall_status"] == "FAIL", gates
+    assert rec["edge_cases"] == full, gates

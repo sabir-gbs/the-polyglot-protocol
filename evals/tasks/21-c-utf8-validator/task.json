@@ -57,7 +57,7 @@
         "gcc>=14",
         "python3"
       ],
-      "builder_command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude src/utf8check.c tests/test_utf8check.c -o test_utf8_san && ./test_utf8_san",
+      "builder_command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude src/utf8check.c tests/test_utf8check.c -o test_utf8_san && ./test_utf8_san && { gcc -std=c23 -Iinclude -E tests/test_utf8check.c | grep -q 'CHECK FAILED at' || { echo 'builder tests call no CHECK' >&2; exit 1; }; }",
       "command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Iinclude -c src/utf8check.c -o hidden_symbols.o </dev/null && python3 hidden_tests/check_native.py symbols --api utf8_ hidden_symbols.o </dev/null && gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude hidden_tests/test_hidden_utf8check.c src/utf8check.c -o test_utf8_hidden </dev/null && exec ./test_utf8_hidden",
       "expected_edge_cases": 9
     }
