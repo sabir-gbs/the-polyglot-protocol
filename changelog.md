@@ -182,6 +182,11 @@ remediation PRD.
   timeout path. The report ignores non-finite numbers, lists superseded
   reviews, and charges unknown costs in the per-arm table as it does in the
   stage table. Codex usage stays last-event-wins because it is cumulative.
+- `MED-03`: a Claude result with `is_error` is an `ERROR` review, not a broken
+  or even accepted one. Arm names in a task prompt or review are redacted only
+  where they identify an arm (gate evidence stays fully redacted), and a
+  prefixed contract line (`Auditor A: FINDING HIGH ...`) is rejected instead
+  of being silently skipped.
 
 ## Unreleased: protocol uplift benchmark
 

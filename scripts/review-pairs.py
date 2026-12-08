@@ -123,12 +123,25 @@ LAUNCH_ERROR = "LAUNCH_ERROR"
 # Spend totals are float sums; this keeps 49.9 + 0.1 counting as 50.0.
 BUDGET_EPSILON = 1e-9
 
-# A line whose first word, after only marks or a list number, is a contract
-# keyword counts as a contract line and must parse exactly. This rejects
-# decorated lines such as "**SCORE A correctness: 7**" instead of skipping
-# them, so a broken contract is never read as a shorter valid one.
-AUDITOR_KEYWORD_RE = re.compile(r"^(?:[\W_]|\d+[.)])*(?:SCORE|FINDING|GUESS)\b")
-JUDGE_KEYWORD_RE = re.compile(r"^(?:[\W_]|\d+[.)])*(?:JUDGED|INSIGHT)\b")
+# A line that looks like a contract line must parse exactly, so a broken
+# contract is never read as a shorter valid one. As in ``score-audit-gate.py``
+# that means a keyword after only marks or a list number ("**SCORE A ...**"),
+# or, after any prefix ("Auditor A: FINDING HIGH ..."), a keyword followed by
+# its value in capitals. "My finding is high" is prose and stays ignored.
+_LEAD = r"^(?:[\W_]|\d+[.)])*"
+_GAP = r"(?:<[^<>\n]*>|[\W\d_])*"
+_SEVERITY = r"(?:CRITICAL|HIGH|MEDIUM|LOW)"
+AUDITOR_KEYWORD_RE = re.compile(
+    rf"{_LEAD}(?:SCORE|FINDING|GUESS)\b"
+    rf"|(?<![A-Za-z])(?i:finding)(?![A-Za-z]){_GAP}{_SEVERITY}\b"
+    r"|(?<![A-Za-z])SCORE[\W_]+[AB][\W_]+\w+[\W_]*:\s*\d"
+    r"|(?<![A-Za-z])GUESS[\W_]+[AB][\W_]+\d"
+)
+JUDGE_KEYWORD_RE = re.compile(
+    rf"{_LEAD}(?:JUDGED|INSIGHT)\b"
+    rf"|(?<![A-Za-z])(?i:judged)(?![A-Za-z]){_GAP}(?:{_SEVERITY}|NONE)\b"
+    r"|(?<![A-Za-z])INSIGHT[\W_]+\d+\s*::"
+)
 SCORE_RE = re.compile(r"^SCORE (?P<side>A|B) (?P<criterion>\S+): (?P<value>\d+)$")
 FINDING_RE = re.compile(
     r"^FINDING (?P<severity>CRITICAL|HIGH|MEDIUM|LOW) (?P<side>A|B) "
@@ -144,10 +157,21 @@ JUDGED_RE = re.compile(
 # The judge's explicit "no merged finding" line; it must be the only JUDGED line.
 JUDGED_NONE = "JUDGED NONE"
 INSIGHT_RE = re.compile(r"^INSIGHT (?P<rank>\d+) :: (?P<text>\S.*)$")
-# Arm names and the protocol's name must never reach a reviewer. Substring
-# match on purpose: it also catches "baseline-retry", workspace paths such as
-# ".../treatment/src", and ".polyglot-context" in gate evidence.
-ARM_WORD_RE = re.compile(r"baseline|treatment|polyglot", re.IGNORECASE)
+# Arm names and the protocol's name must never reach a reviewer. In machine
+# output (gate evidence, measurement errors) every occurrence goes. In prose
+# (the task prompt, an auditor's answer) the protocol name always goes, but an
+# arm name only where it identifies an arm: in a path or identifier
+# (".../treatment/a.py", "baseline-retry"), as an "arm" value, or as "the
+# treatment arm". "Inconsistent treatment of CRLF" stays as written.
+_ARM = r"(?:baseline|treatment)"
+ARM_WORD_RE = re.compile(rf"polyglot|{_ARM}", re.IGNORECASE)
+ARM_REFERENCE_RE = re.compile(
+    r"polyglot"
+    rf"|(?<=[/\\_-]){_ARM}"
+    rf"|{_ARM}(?=[/\\]|[_-]\w|[ \t]+(?:arm|workspace)\b)"
+    rf"""|(?:(?<=\barm=)|(?<=\barm )|(?<=\barm: )|(?<="arm": ")){_ARM}""",
+    re.IGNORECASE,
+)
 REDACTED = "[redacted]"
 # Instruction files a reviewer CLI may load on its own (Claude Code reads a
 # nested CLAUDE.md); a blinded side holding one is refused as a leak.
@@ -324,14 +348,14 @@ def is_guess_contract_line(line: str) -> bool:
     A FINDING whose description holds the word GUESS is not a GUESS line.
     """
     stripped = line.strip()
-    return bool(AUDITOR_KEYWORD_RE.match(stripped)) and stripped.startswith("GUESS ")
+    return bool(AUDITOR_KEYWORD_RE.search(stripped)) and stripped.startswith("GUESS ")
 
 
 def _contract_lines(text: str, keyword_re: re.Pattern[str]) -> Iterator[str]:
-    """Yield stripped lines that start with a contract keyword."""
+    """Yield stripped lines that look like contract lines."""
     for raw in text.splitlines():
         line = raw.strip()
-        if keyword_re.match(line):
+        if keyword_re.search(line):
             yield line
 
 
@@ -728,8 +752,8 @@ def find_pairs(run_dir: Path) -> tuple[list[Pair], list[str]]:
 
 
 def redact_arms(text: str) -> str:
-    """Replace arm names and the protocol name so they cannot reach a reviewer."""
-    return ARM_WORD_RE.sub(REDACTED, text)
+    """Replace arm references and the protocol name in text holding prose."""
+    return ARM_REFERENCE_RE.sub(REDACTED, text)
 
 
 def redact_run_dir(text: str, run_dir: Path) -> str:
@@ -899,7 +923,7 @@ def render_evidence(
             and _is_builder(pair, row.get("model_id"))
         ]
         sections.append(render_side(side, pair.records[arm], rows))
-    return redact_arms("\n\n".join(sections))
+    return ARM_WORD_RE.sub(REDACTED, "\n\n".join(sections))
 
 
 def render_prompt(template: str, values: dict[str, str]) -> str:
@@ -1058,6 +1082,18 @@ def _claude_json(stdout: str) -> dict[str, object] | None:
     ):
         return data
     return None
+
+
+def claude_error(stdout: str) -> str | None:
+    """Return why Claude Code's result says the run failed, or None.
+
+    The CLI can exit 0 and still report ``is_error`` (max turns, a failed
+    request); its text is then not a review.
+    """
+    data = _claude_json(stdout)
+    if data is None or data.get("is_error") is not True:
+        return None
+    return f"reviewer reported an error: {data.get('subtype') or 'no subtype'}"
 
 
 def parse_call_usage(
@@ -1337,6 +1373,8 @@ def run_harness(
             f"launch failed: exit {proc.returncode}: {detail[0][:300]}",
             launch_error=True,
         )
+    if error is None:
+        error = claude_error(stdout)
     if text is None:
         text = (
             output_file.read_text(encoding="utf-8", errors="replace")

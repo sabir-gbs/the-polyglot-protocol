@@ -885,9 +885,94 @@ def test_claude_error_result_is_charged_its_cost(harness: Harness) -> None:
     assert [e["cost_usd"] for e in charges] == [1.5, 1.5]
     assert all(e["estimated"] is False for e in charges)
     record = harness.review("auditor_b")
-    assert record["status"] == "INVALID"
+    assert record["status"] == "ERROR"
     assert record["cost_usd"] == pytest.approx(3.0)
     assert record["tokens"] == {"input": 18000, "output": 200}
+
+
+def test_claude_is_error_beats_a_parsable_answer(harness: Harness) -> None:
+    # The CLI exits 0 but says the run failed: the text is not a review.
+    harness.set_raw(
+        "auditor_b",
+        json.dumps(
+            {
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": True,
+                "result": _auditor_text(),
+                "total_cost_usd": 0.5,
+            }
+        ),
+    )
+    assert harness.run() == 1
+    record = harness.review("auditor_b")
+    assert record["status"] == "ERROR", record
+    error = harness.run_dir / str(record["raw_path"])
+    assert "error_during_execution" in error.with_suffix(".error.txt").read_text()
+
+
+def test_redaction_leaves_ordinary_prose_alone() -> None:
+    mod = _mod()
+    prose = (
+        "There is inconsistent treatment of CRLF against the baseline "
+        "behaviour; a baseline implementation would pass."
+    )
+    leaks = (
+        "see /r/workspaces/m/t/p/treatment/a.py and /r/workspaces/m/t/p/baseline\n"
+        "in .polyglot-context/AGENTS.md of the-polyglot-protocol\n"
+        "retry dir baseline-retry, key t1_treatment\n"
+        'arm=baseline, "arm": "treatment", the treatment arm'
+    )
+    rendered = mod.render_prompt(
+        "{{task}}\n\n{{evidence}}",
+        {
+            "task": prose,
+            "evidence": leaks,
+        },
+    )
+    assert rendered.startswith(prose), rendered
+    after = rendered.removeprefix(prose).lower()
+    for word in ("treatment", "baseline", "polyglot"):
+        assert word not in after, rendered
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Auditor A: FINDING HIGH B src/main.py:12 code :: crash",
+        "My finding <HIGH>: it crashes",
+        "Version A: SCORE A correctness: 3",
+        "Final answer: GUESS B 90",
+    ],
+)
+def test_prefixed_auditor_contract_line_is_rejected(line: str) -> None:
+    mod = _mod()
+    with pytest.raises(mod.ContractError, match="malformed contract line"):
+        mod.parse_auditor_output(_auditor_text() + line + "\n")
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Merged: JUDGED CRITICAL B src/main.py:1 agreed :: data loss",
+        "Also judged: NONE",
+        "Next: INSIGHT 3 :: more",
+    ],
+)
+def test_prefixed_judge_contract_line_is_rejected(line: str) -> None:
+    mod = _mod()
+    with pytest.raises(mod.ContractError, match="malformed contract line"):
+        mod.parse_judge_output(JUDGE_TEXT + line + "\n")
+
+
+def test_prose_about_findings_and_scores_is_still_ignored() -> None:
+    mod = _mod()
+    prose = (
+        "My main finding is high memory use; the score is close.\n"
+        "I guess B was built carefully, and I judged it on the code.\n"
+    )
+    assert len(mod.parse_auditor_output(prose + _auditor_text()).findings) == 2
+    assert len(mod.parse_judge_output(prose + JUDGE_TEXT).judged) == 2
 
 
 def test_missing_codex_rate_flags_exit_2_unless_dry_run(harness: Harness) -> None:
