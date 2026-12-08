@@ -21,13 +21,13 @@ import argparse
 import contextlib
 import hashlib
 import json
-import math
 import os
 import re
 import secrets
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -1324,7 +1324,9 @@ ALLOWED_RECORD_KEYS: frozenset[str] = REQUIRED_RECORD_KEYS | {
 USAGE_KEYS: frozenset[str] = frozenset(
     {"cost_usd", "input_tokens", "output_tokens", "duration_ms", "calls"}
 )
-OPTIONAL_USAGE_KEYS: frozenset[str] = frozenset({"cached_input_tokens"})
+OPTIONAL_USAGE_KEYS: frozenset[str] = frozenset(
+    {"cached_input_tokens", "known_cost_usd", "unknown_cost_calls"}
+)
 VALID_ISOLATION: frozenset[str | None] = frozenset(
     {None, "sandbox", "home", "cli-native", "docker"}
 )
@@ -1454,12 +1456,19 @@ def _validate_usage(usage: object) -> list[str]:
     if cost is not None and (
         isinstance(cost, bool)
         or not isinstance(cost, (int, float))
-        or not math.isfinite(cost)
-        or cost < 0
+        or not 0 <= cost <= sys.float_info.max
     ):
         errors.append("usage.cost_usd must be a number >= 0 or null")
+    known = usage.get("known_cost_usd", 0)
+    if (
+        isinstance(known, bool)
+        or not isinstance(known, (int, float))
+        or not 0 <= known <= sys.float_info.max
+    ):
+        errors.append("usage.known_cost_usd must be a number >= 0")
     counted = ("input_tokens", "output_tokens", "duration_ms", "calls")
-    for key in (*counted, *sorted(OPTIONAL_USAGE_KEYS & set(usage.keys()))):
+    optional = (OPTIONAL_USAGE_KEYS - {"known_cost_usd"}) & set(usage.keys())
+    for key in (*counted, *sorted(optional)):
         if not _is_count(usage[key]):
             errors.append(f"usage.{key} must be an integer >= 0")
     return errors

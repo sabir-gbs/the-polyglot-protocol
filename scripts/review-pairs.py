@@ -76,7 +76,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Iterator
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -221,6 +221,49 @@ class CallTracker:
     """Set by ``run_harness`` once the reviewer process has started."""
 
     started: bool = False
+
+
+class RunningCalls:
+    """Reviewer processes in flight, so an interrupt can stop all of them.
+
+    Ctrl-C reaches only the main thread, and each reviewer runs in its own
+    session, so nothing else would stop a call made from a worker thread.
+    """
+
+    def __init__(self) -> None:
+        """Start with nothing running."""
+        self._lock = Lock()
+        self._groups: set[int] = set()
+        self.stopped = False
+
+    def add(self, pid: int) -> None:
+        """Track a started reviewer; kill it at once if the run was stopped."""
+        with self._lock:
+            self._groups.add(pid)
+            if self.stopped:
+                _kill_group(pid)
+
+    def discard(self, pid: int) -> None:
+        """Forget a reviewer that has exited."""
+        with self._lock:
+            self._groups.discard(pid)
+
+    def stop(self) -> None:
+        """Kill every tracked reviewer and refuse later ones."""
+        with self._lock:
+            self.stopped = True
+            for pid in self._groups:
+                _kill_group(pid)
+
+
+class ReviewStoppedError(RuntimeError):
+    """A review was cut short because the run was interrupted."""
+
+
+def _kill_group(pid: int) -> None:
+    """Kill a reviewer's whole process group, if it still exists."""
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(pid, signal.SIGKILL)
 
 
 def _free_call() -> CallUsage:
@@ -837,7 +880,10 @@ def _as_float(value: object) -> float | None:
     """Return a finite int or float (not a bool) as a float, else None."""
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
-    return float(value) if math.isfinite(value) else None
+    # A comparison, not ``isfinite``: a huge int overflows it.
+    if not -sys.float_info.max <= value <= sys.float_info.max:
+        return None
+    return float(value)
 
 
 def _usage_dicts(node: object) -> Iterator[dict[str, object]]:
@@ -1017,15 +1063,48 @@ def _has_json_output(stdout: str) -> bool:
     return False
 
 
+AUTH_ERROR_RE = re.compile(
+    r"\b401\b|unauthori[sz]ed|not logged in|authentication|api[ _-]?key",
+    re.IGNORECASE,
+)
+
+
+def _failed_on_login(stdout: str) -> bool:
+    """Return whether an event stream failed on login before any model work.
+
+    Codex reports a rejected login as JSON ``error`` and ``turn.failed``
+    events. Any ``item.*`` event or token count means a model was reached.
+    """
+    if find_token_usage(stdout) is not None:
+        return False
+    messages: list[str] = []
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = str(event.get("type"))
+        if kind.startswith("item."):
+            return False
+        if kind in {"error", "turn.failed"}:
+            error = event.get("error")
+            source = error if isinstance(error, dict) else event
+            messages.append(str(source.get("message")))
+    return any(AUTH_ERROR_RE.search(message) for message in messages)
+
+
 def is_launch_failure(returncode: int | None, stdout: str, usage: CallUsage) -> bool:
     """Return whether a reviewer call failed before reaching a model.
 
     A launch failure exits non-zero and either prints no JSON at all (as when
-    the shell cannot find or run the CLI, exit 127 or 126) or reports a zero
-    cost with zero tokens (Claude Code's answer when it is not logged in).
-    A timeout
-    (``returncode`` None), a clean exit, or a call that used tokens or cost
-    money is a model error, never a launch failure.
+    the shell cannot find or run the CLI, exit 127 or 126), reports a zero
+    cost with zero tokens (Claude Code's answer when it is not logged in), or
+    is an event stream that failed on login (Codex). A timeout
+    (``returncode`` None), a clean exit, a process killed by a signal
+    (negative, or above 128 from the shell), or a call that used tokens or
+    cost money is a model error, never a launch failure.
 
     Args:
         returncode: The CLI's exit code, or None when it timed out.
@@ -1044,9 +1123,9 @@ def is_launch_failure(returncode: int | None, stdout: str, usage: CallUsage) -> 
     Space complexity:
         O(B).
     """
-    if returncode is None or returncode == 0:
+    if returncode is None or not 0 < returncode <= 128:
         return False
-    if not _has_json_output(stdout):
+    if not _has_json_output(stdout) or _failed_on_login(stdout):
         return True
     tokens = usage.tokens
     return (
@@ -1091,6 +1170,7 @@ def run_harness(
     rates: tuple[float, ...] | None,
     tracker: CallTracker | None = None,
     env: dict[str, str] | None = None,
+    running: RunningCalls | None = None,
 ) -> CallResult:
     """Run one reviewer command and collect its answer and usage.
 
@@ -1108,6 +1188,7 @@ def run_harness(
         tracker: Marked ``started`` as soon as the process runs, so a caller
             can charge a call that raised afterwards.
         env: Environment for the command; None inherits this process's.
+        running: Registry that lets an interrupt kill this call.
 
     Returns:
         The call's answer, usage, and error (None on exit code 0). A call that
@@ -1152,6 +1233,8 @@ def run_harness(
         return CallResult("", _free_call(), f"launch failed: {exc}", launch_error=True)
     if tracker is not None:
         tracker.started = True
+    tracked = running or RunningCalls()
+    tracked.add(proc.pid)
     try:
         stdout, stderr = proc.communicate(timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
@@ -1168,6 +1251,7 @@ def run_harness(
         raise
     else:
         error = None if proc.returncode == 0 else f"exit {proc.returncode}"
+    tracked.discard(proc.pid)
     output_file.with_suffix(".stdout").write_text(stdout, encoding="utf-8")
     output_file.with_suffix(".stderr").write_text(stderr, encoding="utf-8")
     text, usage = parse_call_usage(stdout, rates)
@@ -1450,6 +1534,7 @@ class ReviewContext:
     timeout_seconds: int = 1800
     strip_mode: str = DEFAULT_STRIP_MODE
     lock: Lock = field(default_factory=Lock)
+    running: RunningCalls = field(default_factory=RunningCalls)
 
     def pair_dir(self, pair: Pair) -> Path:
         """Return (and create) ``reviews/<pair_id>/`` for raw outputs."""
@@ -1587,7 +1672,13 @@ def run_review(
     outcome = ReviewOutcome()
     for attempt in range(1, MAX_ATTEMPTS + 1):
         output_file = pair_dir / f"{role}-attempt-{attempt}.txt"
+        if ctx.running.stopped:
+            raise ReviewStoppedError(role)
         call = _paid_call(ctx, spec, prompt_file, output_file, blind_dir)
+        if ctx.running.stopped and call.error is not None:
+            # Killed by the interrupt: charged, but not recorded, so a rerun
+            # makes the review again.
+            raise ReviewStoppedError(role)
         outcome.usages.append(call.usage)
         outcome.attempts = attempt
         outcome.raw_path = output_file.relative_to(ctx.run_dir).as_posix()
@@ -1669,6 +1760,7 @@ def _paid_call(
                     rates=ctx.rates,
                     tracker=tracker,
                     env=reviewer_env(ctx.run_dir, workdir),
+                    running=ctx.running,
                 )
             finally:
                 _keep_outputs(temp_output, output_file)
@@ -1746,6 +1838,15 @@ def _launch_stop(ctx: ReviewContext, record: Record) -> ReviewLaunchError:
     return ReviewLaunchError(msg)
 
 
+def _stop_reviews(ctx: ReviewContext, futures: list[Future[Record]]) -> None:
+    """Kill the running reviewers, then save the reviews that had finished."""
+    ctx.running.stop()
+    wait(futures)
+    for future in futures:
+        if future.exception() is None:
+            ctx.save(future.result())
+
+
 def _run_auditors(
     ctx: ReviewContext, pair: Pair, prompt: str, blind_dir: Path
 ) -> dict[str, Record]:
@@ -1759,14 +1860,19 @@ def _run_auditors(
     results: dict[str, Record] = {}
     futures: dict[str, Future[Record]] = {}
     with ThreadPoolExecutor(max_workers=len(AUDITOR_ROLES)) as pool:
-        for role in AUDITOR_ROLES:
-            earlier = ctx.existing.get((pair.pair_id, role))
-            if earlier is not None:
-                results[role] = earlier
-            else:
-                futures[role] = pool.submit(
-                    run_review, ctx, pair, role, prompt, blind_dir
-                )
+        try:
+            for role in AUDITOR_ROLES:
+                earlier = ctx.existing.get((pair.pair_id, role))
+                if earlier is not None:
+                    results[role] = earlier
+                else:
+                    futures[role] = pool.submit(
+                        run_review, ctx, pair, role, prompt, blind_dir
+                    )
+            wait(futures.values())
+        except KeyboardInterrupt:
+            _stop_reviews(ctx, list(futures.values()))
+            raise
     errors: list[RuntimeError | OSError] = []
     for role, future in futures.items():
         try:

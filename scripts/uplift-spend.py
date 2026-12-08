@@ -25,6 +25,7 @@ This module is imported by the scripts above; it has no command line.
 
 import json
 import math
+import sys
 from pathlib import Path
 from typing import TypedDict
 
@@ -76,7 +77,8 @@ def _number(value: object) -> float | None:
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if not math.isfinite(value) or value < 0:
+    # A comparison, not ``isfinite``: a huge int overflows it.
+    if not 0 <= value <= sys.float_info.max:
         return None
     return float(value)
 
@@ -84,11 +86,15 @@ def _number(value: object) -> float | None:
 def trial_costs(rows: list[dict[str, object]]) -> tuple[float, int]:
     """Return ``(known cost, unknown count)`` over trial rows' ``usage``.
 
+    A trial with an unknown total still adds its ``known_cost_usd``, and
+    counts one unknown per call in ``unknown_cost_calls``. A row without
+    those keys counts as one unknown.
+
     Args:
         rows: Trial records or crashed-trial entries.
 
     Returns:
-        The summed known ``usage.cost_usd`` and how many rows had none.
+        The summed known costs and how many unknown ones to charge.
 
     Raises:
         None.
@@ -102,12 +108,15 @@ def trial_costs(rows: list[dict[str, object]]) -> tuple[float, int]:
     known = 0.0
     unknown = 0
     for row in rows:
-        usage = row.get("usage")
-        cost = _number(usage.get("cost_usd")) if isinstance(usage, dict) else None
-        if cost is None:
-            unknown += 1
-        else:
+        raw = row.get("usage")
+        usage: dict[str, object] = raw if isinstance(raw, dict) else {}
+        cost = _number(usage.get("cost_usd"))
+        if cost is not None:
             known += cost
+            continue
+        known += _number(usage.get("known_cost_usd")) or 0.0
+        calls = usage.get("unknown_cost_calls")
+        unknown += calls if isinstance(calls, int) and calls > 0 else 1
     return known, unknown
 
 

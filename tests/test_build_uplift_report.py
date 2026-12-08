@@ -589,7 +589,7 @@ def test_total_spend_adds_builder_usage_crashed_trials_and_ledger(
     # 6 x $0.50 + 2 unknown x $2.00 + crashed $0.25 + 1 unknown x $2.00
     # + ledger $2.75 = $12.00.
     assert "Total spend: $12.00" in text
-    assert "3 trial(s) with unknown cost counted at $2.00 each" in text
+    assert "3 unknown cost(s) counted at $2.00 each" in text
     assert "--unknown-trial-usd" in text
 
 

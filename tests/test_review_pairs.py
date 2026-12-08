@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -275,6 +276,13 @@ def parent_cmdline():
     return path.read_bytes().replace(b"\\0", b" ").decode("utf-8", "replace")
 
 
+def mark_start(model):
+    with (stub_dir / f"starts-{model}").open("a", encoding="utf-8") as handle:
+        handle.write(f"{os.getpid()}\\n")
+    if setting("kill", model, ""):
+        os.kill(os.getpid(), 9)
+
+
 def log_call(cli, model, prompt, start):
     record = {
         "cli": cli,
@@ -295,6 +303,7 @@ CLAUDE_STUB = """
 start = time.time()
 model = arg_after("--model")
 prompt = sys.stdin.read()
+mark_start(model)
 time.sleep(float(setting("sleep", model, "0")))
 text = setting("out", model, "no output configured")
 cost = float(setting("cost", model, "0.01"))
@@ -313,6 +322,7 @@ start = time.time()
 model = arg_after("-m")
 out_file = arg_after("-o")
 prompt = sys.stdin.read()
+mark_start(model)
 time.sleep(float(setting("sleep", model, "0")))
 Path(out_file).write_text(setting("out", model, "no output"), encoding="utf-8")
 log_call("codex", model, prompt, start)
@@ -326,6 +336,7 @@ usage = {
 events = [{"type": "thread.started", "thread_id": "x"}]
 events.append({"type": "turn.completed", "usage": usage})
 print(setting("raw", model, "\\n".join(json.dumps(e) for e in events)))
+sys.exit(int(setting("exit", model, "0")))
 """
 
 
@@ -1429,6 +1440,107 @@ def test_interrupted_call_is_killed_and_charged(
     rows = [(r["role"], r["cost_usd"], r["estimated"]) for r in harness.spend()]
     assert rows == [("auditor_b", 0.75, True)]
     assert budget.reserved == 0.0
+
+
+def _role_on(harness: Harness, cli: str) -> str:
+    """Return an auditor role whose profile command runs ``cli``."""
+    for role in ("auditor_a", "auditor_b"):
+        if harness.roles[role].command.split()[0] == cli:
+            return role
+    msg = f"no auditor uses {cli}"
+    raise AssertionError(msg)
+
+
+def test_killed_reviewer_is_charged_and_is_not_a_launch_error(
+    harness: Harness,
+) -> None:
+    role = _role_on(harness, "claude")
+    harness.set_value("kill", role, 1)
+    harness.run()
+    record = harness.review(role)
+    assert record["status"] == "ERROR"
+    charges = [e for e in harness.spend() if e["role"] == role]
+    assert charges
+    assert all(float(str(e["cost_usd"])) > 0 and e["estimated"] for e in charges)
+
+
+CODEX_LOGGED_OUT = "\n".join(
+    json.dumps(event)
+    for event in (
+        {"type": "thread.started", "thread_id": "x"},
+        {"type": "turn.started"},
+        {"type": "error", "message": "unexpected status 401 Unauthorized"},
+        {
+            "type": "turn.failed",
+            "error": {"message": "unexpected status 401 Unauthorized"},
+        },
+    )
+)
+
+
+def test_logged_out_codex_reviewer_is_a_free_launch_error(harness: Harness) -> None:
+    role = _role_on(harness, "codex")
+    harness.set_raw(role, CODEX_LOGGED_OUT)
+    harness.set_value("exit", role, 1)
+    assert harness.run() == 4
+    assert len(harness.calls_for(role)) == 1  # not retried
+    assert harness.review(role)["status"] == "LAUNCH_ERROR"
+    charges = [e for e in harness.spend() if e["role"] == role]
+    assert [e["cost_usd"] for e in charges] == [0.0]
+
+
+def test_codex_failure_after_model_work_is_not_a_launch_error() -> None:
+    mod = _mod()
+    unknown = mod.CallUsage(None, None, estimated=True)
+    worked = CODEX_LOGGED_OUT + '\n{"type": "item.completed", "item": {}}\n'
+    other = '{"type": "turn.failed", "error": {"message": "stream disconnected"}}'
+    assert mod.is_launch_failure(1, CODEX_LOGGED_OUT, unknown)
+    assert not mod.is_launch_failure(1, worked, unknown)
+    assert not mod.is_launch_failure(1, other, unknown)
+    assert not mod.is_launch_failure(137, "", unknown)
+    assert not mod.is_launch_failure(-9, "", unknown)
+
+
+def test_ctrl_c_stops_parallel_auditors_and_keeps_finished_work(
+    harness: Harness, tmp_path: Path
+) -> None:
+    slow, fast = _role_on(harness, "claude"), _role_on(harness, "codex")
+    harness.set_value("sleep", slow, 60)
+    env = {
+        "PATH": f"{tmp_path / 'bin'}:{Path(sys.executable).parent}:/usr/bin:/bin",
+        "STUB_DIR": str(harness.stub_dir),
+        "HOME": str(harness.stub_dir),
+    }
+    argv = [
+        sys.executable, str(REPO_ROOT / "scripts" / "review-pairs.py"),
+        "--run-dir", str(harness.run_dir), "--profile", str(PROFILE),
+        "--budget-usd", "50", "--tasks-dir", str(harness.tasks_dir),
+        "--codex-usd-per-mtok-in", "2", "--codex-usd-per-mtok-out", "10",
+    ]  # fmt: skip
+    proc = subprocess.Popen(
+        argv, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    starts = harness.stub_dir / f"starts-{harness.roles[slow].model}"
+    try:
+        deadline = time.monotonic() + 30
+        while not (starts.is_file() and harness.calls_for(fast)):
+            assert time.monotonic() < deadline, "reviewers never started"
+            time.sleep(0.05)
+        time.sleep(1)  # let the fast review finish
+        proc.send_signal(signal.SIGINT)
+        proc.wait(timeout=15)
+    finally:
+        proc.kill()
+        proc.wait()
+    assert proc.returncode != 0
+    pids = starts.read_text(encoding="utf-8").split()
+    assert len(pids) == 1  # the interrupted call is never retried
+    assert not Path(f"/proc/{pids[0]}").exists()
+    statuses = {r["role"]: r["status"] for r in harness.reviews()}
+    assert statuses == {fast: "OK"}
+    charges = [e for e in harness.spend() if e["role"] == slow]
+    assert [e["estimated"] for e in charges] == [True]
+    assert float(str(charges[0]["cost_usd"])) > 0
 
 
 # --------------------------------------------------------------------------- #

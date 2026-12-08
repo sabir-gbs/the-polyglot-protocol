@@ -15,7 +15,6 @@ import contextlib
 import hashlib
 import importlib.util
 import json
-import math
 import os
 import re
 import shlex
@@ -394,6 +393,15 @@ def _invoke_agent(
         if container_name is not None:
             _kill_container(container_name)
         return None, True
+    except BaseException:
+        # Interrupted: the agent runs in its own session, so it would keep
+        # spending unless its whole process group is killed.
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        if container_name is not None:
+            _kill_container(container_name)
+        raise
     return proc.returncode, False
 
 
@@ -938,20 +946,32 @@ def _usage_line(raw: str) -> tuple[float | None, list[int], int | None] | None:
         return None, counts, cached
     if isinstance(cost, bool) or not isinstance(cost, (int, float)) or cost < 0:
         return None
-    # A NaN or infinite cost is not a real amount: count the call as unknown.
-    return (float(cost) if math.isfinite(cost) else None), counts, cached
+    # NaN, infinity, or a huge int is not a real amount: count it as unknown.
+    return (float(cost) if cost <= sys.float_info.max else None), counts, cached
 
 
-def summarize_usage(usage_file: Path) -> dict[str, object] | None:
+def _usage_lines(usage_file: Path) -> list[str]:
+    """Return the usage file's lines, or none when it is missing."""
+    if not usage_file.is_file():
+        return []
+    # Undecodable bytes only spoil their own line, never the whole summary.
+    return usage_file.read_text(encoding="utf-8", errors="replace").splitlines()
+
+
+def summarize_usage(
+    usage_file: Path, *, skip_lines: int = 0
+) -> dict[str, object] | None:
     """Sum the per-call usage lines an agent wrote during one trial.
 
     Lines that are not valid usage objects are skipped. ``cost_usd`` is null
     when any counted call had an unknown cost, because a partial sum would
-    understate spend. ``cached_input_tokens`` sums the calls that reported it
-    and is left out when none did.
+    understate spend; ``known_cost_usd`` and ``unknown_cost_calls`` then keep
+    what is known for the spend ledger. ``cached_input_tokens`` sums the calls
+    that reported it and is left out when none did.
 
     Args:
         usage_file: JSONL file named by ``POLYGLOT_USAGE_FILE``.
+        skip_lines: Lines to leave out, so one attempt can be summed alone.
 
     Returns:
         ``{"cost_usd", "input_tokens", "output_tokens", "duration_ms",
@@ -967,15 +987,12 @@ def summarize_usage(usage_file: Path) -> dict[str, object] | None:
     Space complexity:
         O(N) for the file text.
     """
-    if not usage_file.is_file():
-        return None
     totals = [0] * len(USAGE_COUNT_KEYS)
-    cost_total: float | None = 0.0
+    known_total = 0.0
+    unknown_calls = 0
     cached_total: int | None = None
     calls = 0
-    # Undecodable bytes only spoil their own line, never the whole summary.
-    text = usage_file.read_text(encoding="utf-8", errors="replace")
-    for raw in text.splitlines():
+    for raw in _usage_lines(usage_file)[skip_lines:]:
         parsed = _usage_line(raw) if raw.strip() else None
         if parsed is None:
             continue
@@ -984,22 +1001,28 @@ def summarize_usage(usage_file: Path) -> dict[str, object] | None:
         if cached is not None:
             cached_total = (cached_total or 0) + cached
         totals = [a + b for a, b in zip(totals, counts, strict=True)]
-        # One unknown cost makes the trial's total unknown.
-        cost_total = None if cost is None or cost_total is None else cost_total + cost
+        if cost is None:
+            unknown_calls += 1
+        else:
+            known_total += cost
     if calls == 0:
         return None
     summary: dict[str, object] = {
-        "cost_usd": None if cost_total is None else round(cost_total, 6),
+        # One unknown cost makes the trial's total unknown.
+        "cost_usd": None if unknown_calls else round(known_total, 6),
         **dict(zip(USAGE_COUNT_KEYS, totals, strict=True)),
         "calls": calls,
     }
     if cached_total is not None:
         summary[CACHED_INPUT_KEY] = cached_total
+    if unknown_calls:
+        summary["known_cost_usd"] = round(known_total, 6)
+        summary["unknown_cost_calls"] = unknown_calls
     return summary
 
 
 def record_timed_out_call(usage_file: Path, timeout_seconds: int) -> None:
-    """Append an unknown-cost usage line for an agent call killed by timeout.
+    """Append an unknown-cost line for a call killed by timeout or Ctrl-C.
 
     The killed agent never wrote its own line, but the model may still have
     billed for the call, so the trial's cost must read as unknown, not low.
@@ -1063,6 +1086,15 @@ class TrialCrashedError(RuntimeError):
         self.usage = usage
         self.launch_error = launch_error
         self.budget_stop = budget_stop
+
+
+class TrialInterruptedError(KeyboardInterrupt):
+    """Ctrl-C during a trial; ``usage`` holds the spend so far, or None."""
+
+    def __init__(self, *, usage: dict[str, object] | None) -> None:
+        """Keep the trial's ``usage`` for the spend ledger."""
+        super().__init__("trial interrupted")
+        self.usage = usage
 
 
 def trial_spend(usage_file: Path, unknown_call_usd: float) -> float:
@@ -1226,15 +1258,30 @@ def workspace_snapshot(workspace: Path) -> dict[str, str]:
     return snapshot
 
 
+NO_SPEND: dict[str, object] = {
+    "cost_usd": 0.0,
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "duration_ms": 0,
+    "calls": 0,
+}
+
+
 def _launch_crash(
-    label: str, program: str, reason: str, usage_file: Path
+    label: str, program: str, reason: str, usage_file: Path, *, found: bool
 ) -> TrialCrashedError:
-    """Return the error for a builder that never reached a model."""
+    """Return the error for a builder that never reached a model.
+
+    When the program is not even ``found``, nothing can have been spent.
+    """
     msg = (
         f"error: builder launch failed on {label}: {reason}. Check that the "
         f"agent command starts ({program}) and is logged in; nothing was graded."
     )
-    return TrialCrashedError(msg, usage=summarize_usage(usage_file), launch_error=True)
+    usage = summarize_usage(usage_file)
+    if usage is None and not found:
+        usage = dict(NO_SPEND)
+    return TrialCrashedError(msg, usage=usage, launch_error=True)
 
 
 def _run_agent_attempt(
@@ -1242,7 +1289,7 @@ def _run_agent_attempt(
     *,
     label: str,
     program: str,
-    check_launch: bool,
+    found: bool,
     workspace: Path,
     env: dict[str, str],
     timeout_seconds: int,
@@ -1256,7 +1303,7 @@ def _run_agent_attempt(
         cmd: Full command, sandbox wrapper included.
         label: ``"attempt N of <task> <arm>"``, for the error message.
         program: The agent command before any sandbox wrapper, for the error.
-        check_launch: Apply ``is_launch_failure`` (attempt 0 only).
+        found: Whether the agent program exists (always True under Docker).
         workspace: Trial workspace (the agent's working directory).
         env: Agent environment.
         timeout_seconds: Wall-clock limit for the attempt.
@@ -1269,8 +1316,9 @@ def _run_agent_attempt(
 
     Raises:
         TrialCrashedError: With ``launch_error=True`` if the agent cannot be
-            started, or if ``check_launch`` and the attempt is a launch
-            failure.
+            started, or if the attempt is a launch failure.
+        KeyboardInterrupt: If interrupted; the call is first logged with an
+            unknown cost.
 
     Time complexity:
         O(T + B) for agent run time T and workspace size B.
@@ -1278,7 +1326,8 @@ def _run_agent_attempt(
     Space complexity:
         O(N) for the workspace snapshot of N entries.
     """
-    before = workspace_snapshot(workspace) if check_launch else None
+    before = workspace_snapshot(workspace)
+    earlier_lines = len(_usage_lines(usage_file))
     try:
         exit_code, timed_out = _invoke_agent(
             cmd,
@@ -1288,20 +1337,23 @@ def _run_agent_attempt(
             container_name=container_name,
         )
     except AgentLaunchError as exc:
-        raise _launch_crash(label, program, str(exc), usage_file) from exc
+        raise _launch_crash(label, program, str(exc), usage_file, found=found) from exc
+    except KeyboardInterrupt:
+        record_timed_out_call(usage_file, 0)
+        raise
     return_refreshed_credentials(staged)
     if timed_out:
         record_timed_out_call(usage_file, timeout_seconds)
-    if before is not None and is_launch_failure(
+    if is_launch_failure(
         exit_code=exit_code,
         timed_out=timed_out,
         workspace_changed=workspace_snapshot(workspace) != before,
-        usage=summarize_usage(usage_file),
+        usage=summarize_usage(usage_file, skip_lines=earlier_lines),
     ):
         reason = (
             f"exit {exit_code} with no workspace edit, no model output, and no spend"
         )
-        raise _launch_crash(label, program, reason, usage_file)
+        raise _launch_crash(label, program, reason, usage_file, found=found)
 
 
 @contextlib.contextmanager
@@ -1316,6 +1368,7 @@ def _carry_usage_on_crash(usage_file: Path) -> Iterator[None]:
 
     Raises:
         TrialCrashedError: Wrapping any ``Exception`` raised inside the block.
+        TrialInterruptedError: Wrapping a ``KeyboardInterrupt``.
 
     Time complexity:
         O(N) on error, where N is the usage file size; O(1) otherwise.
@@ -1327,6 +1380,8 @@ def _carry_usage_on_crash(usage_file: Path) -> Iterator[None]:
         yield
     except TrialCrashedError:
         raise
+    except KeyboardInterrupt as exc:
+        raise TrialInterruptedError(usage=summarize_usage(usage_file)) from exc
     except Exception as exc:
         raise TrialCrashedError(str(exc), usage=summarize_usage(usage_file)) from exc
 
@@ -1595,6 +1650,7 @@ def run_single_trial(
                 repo_root=root,
             )
             program = shlex.join(cmd)
+            found = bool(docker_image) or shutil.which(cmd[0]) is not None
             container_name: str | None = None
             if docker_image:
                 container_name = f"polyglot-trial-{uuid.uuid4().hex[:12]}-a{attempt}"
@@ -1625,7 +1681,7 @@ def run_single_trial(
                 cmd,
                 label=f"attempt {attempt} of {task_id} {arm}",
                 program=program,
-                check_launch=attempt == 0,
+                found=found,
                 workspace=workspace,
                 env=env,
                 timeout_seconds=agent_timeout_seconds,
@@ -1716,8 +1772,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--isolation",
         choices=ISOLATION_CHOICES,
-        default="home",
-        help="sandbox=bubblewrap hides the repo and home, keeps agent login; "
+        default=SANDBOX_ISOLATION,
+        help="sandbox (default)=bubblewrap hides the repo and home, keeps agent "
+        "login; "
         "home=temp HOME only; cli-native=rely on CLI --setting-sources flags "
         "(home and cli-native leave reference/ and hidden-tests/ readable)",
     )

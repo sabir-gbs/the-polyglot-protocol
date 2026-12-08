@@ -108,6 +108,16 @@
           "type": "integer",
           "minimum": 0
         },
+        "known_cost_usd": {
+          "description": "Sum of the known call costs, present only when cost_usd is null (harness 2.4.0 and later).",
+          "type": "number",
+          "minimum": 0
+        },
+        "unknown_cost_calls": {
+          "description": "Calls of unknown cost, present only when cost_usd is null (harness 2.4.0 and later).",
+          "type": "integer",
+          "minimum": 0
+        },
         "output_tokens": { "type": "integer", "minimum": 0 },
         "duration_ms": { "type": "integer", "minimum": 0 },
         "calls": { "type": "integer", "minimum": 0 }

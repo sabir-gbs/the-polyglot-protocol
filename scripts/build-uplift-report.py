@@ -1223,8 +1223,9 @@ def _cost(
     ]
     lines += _campaign_line(run_dir, budget_run_dirs, unknown_trial_usd)
     lines += [
-        f"{unknown_total} trial(s) with unknown cost counted at "
-        f"{_money(unknown_trial_usd)} each (`--unknown-trial-usd`).",
+        f"{unknown_total} unknown cost(s) counted at {_money(unknown_trial_usd)} "
+        "each (`--unknown-trial-usd`): one per call of unknown cost, or per trial "
+        "with no usage.",
         "",
     ]
     if spend["ignored_build_rows"]:

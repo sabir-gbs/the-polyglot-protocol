@@ -38,6 +38,13 @@ remediation PRD.
   passes the remaining budget into each trial, which refuses a repair
   attempt that could pass it. `grade-eval.py` rejects a NaN or infinite
   `usage.cost_usd`.
+- `CRIT-02`/`CRIT-03` follow-up (deep scan, 2026-12-07): a signal-killed
+  reviewer is charged instead of treated as free; a rejected Codex login stops
+  the run free; a logout during a repair stops the suite instead of grading
+  `FAIL`; Ctrl-C stops parallel auditors and the builder and keeps their
+  spend; one unknown-cost call no longer hides a trial's known spend; a
+  builder program that does not exist costs nothing; huge integer costs no
+  longer crash; `run-trial.py` now defaults to `--isolation sandbox`.
 - `CRIT-04`: `measure-submission.py` no longer leaks secrets or trusts the
   submission's layout. Measured commands get an allowlisted environment with
   a private `HOME` and `TMPDIR`; the work folder starts from `scaffold/`,

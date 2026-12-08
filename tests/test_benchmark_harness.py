@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -1635,3 +1637,114 @@ def test_suite_stops_a_trial_before_a_repair_that_could_pass_the_cap(
     assert isinstance(usage, dict)
     assert usage["calls"] == 1  # only attempt 0 ran
     assert usage["cost_usd"] == 1.8
+
+
+# --- CRIT-02/03 follow-ups from the deep scan ----------------------------------
+
+spend_mod = load_script("uplift-spend.py")
+
+
+def test_unknown_call_does_not_hide_the_known_spend_of_a_trial(
+    tmp_path: Path,
+) -> None:
+    usage_file = tmp_path / "usage.jsonl"
+    lines = [{**USAGE_LINE, "cost_usd": 5.0}, {**USAGE_LINE, "cost_usd": None}]
+    usage_file.write_text("".join(json.dumps(x) + "\n" for x in lines))
+    usage = trial_driver.summarize_usage(usage_file)
+    record = {**_reference_record(), "usage": usage}
+    assert grader.validate_record_invariants(record) == []
+    (tmp_path / "records.jsonl").write_text(json.dumps(record) + "\n")
+    assert spend_mod.run_spend(tmp_path, 1.0)["total_usd"] == 6.0
+
+
+def test_huge_integer_cost_is_rejected_not_crashed(tmp_path: Path) -> None:
+    huge = {**USAGE_LINE, "cost_usd": 10**400, "calls": 1}
+    errors = grader.validate_record_invariants({**_reference_record(), "usage": huge})
+    assert "usage.cost_usd must be a number >= 0 or null" in errors
+    assert spend_mod.trial_costs([{"usage": huge}]) == (0.0, 1)
+    usage_file = tmp_path / "usage.jsonl"
+    usage_file.write_text(json.dumps(huge) + "\n")
+    assert trial_driver.trial_spend(usage_file, 1.0) == 1.0
+
+
+LOGGED_OUT_ON_REPAIR = (
+    "import json, os, sys\n"
+    "first = os.environ['EVAL_ATTEMPT'] == '0'\n"
+    "line = {'cost_usd': 0.01 if first else 0, 'input_tokens': 50 if first else 0,"
+    " 'output_tokens': 7 if first else 0, 'duration_ms': 3}\n"
+    "with open(os.environ['POLYGLOT_USAGE_FILE'], 'a') as fh:\n"
+    "    fh.write(json.dumps(line) + '\\n')\n"
+    "sys.exit(0 if first else 1)\n"
+)
+
+
+def test_logout_during_a_repair_is_a_launch_failure(tmp_path: Path) -> None:
+    agent = tmp_path / "logout.py"
+    agent.write_text(LOGGED_OUT_ON_REPAIR, encoding="utf-8")
+    with pytest.raises(trial_driver.TrialCrashedError) as info:
+        trial_driver.run_single_trial(
+            SQL_TASK,
+            "baseline",
+            f"{sys.executable} {agent}",
+            model_id="mock-model",
+            provider="local-test",
+            max_repairs=3,
+            root=REPO_ROOT,
+        )
+    assert info.value.launch_error is True
+    assert "attempt 1" in str(info.value)
+    assert info.value.usage is not None
+    assert info.value.usage["cost_usd"] == 0.01
+
+
+def test_builder_that_never_started_costs_nothing(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    proc = _run_suite_cli(run, "--agent-cmd", str(tmp_path / "no-such-agent"))
+    assert proc.returncode == 4, proc.stderr
+    assert spend_mod.run_spend(run, 1.0)["total_usd"] == 0.0
+
+
+def test_ctrl_c_during_a_build_kills_the_agent_and_records_the_spend(
+    tmp_path: Path,
+) -> None:
+    pid_file = tmp_path / "agent.pid"
+    agent = tmp_path / "slow.py"
+    agent.write_text(
+        "import os, time\nfrom pathlib import Path\n"
+        f"Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    run = tmp_path / "run"
+    argv = _suite_argv(
+        agent, run / "records.jsonl",
+        "--isolation", "cli-native", "--allow-host-repo-access",
+    )  # fmt: skip
+    proc = subprocess.Popen(
+        [sys.executable, str(REPO_ROOT / "scripts" / "run-ab-suite.py"), *argv],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not (pid_file.is_file() and pid_file.read_text()):
+            assert time.monotonic() < deadline, "agent never started"
+            time.sleep(0.05)
+        proc.send_signal(signal.SIGINT)
+        proc.wait(timeout=20)
+    finally:
+        proc.kill()
+        proc.wait()
+    assert proc.returncode != 0
+    agent_pid = int(pid_file.read_text())
+    assert not Path(f"/proc/{agent_pid}").exists()
+    assert spend_mod.run_spend(run, 1.0)["total_usd"] == 1.0
+    assert len(_jsonl_rows(run / "records.crashed.jsonl")) == 1
+
+
+def test_trial_cli_defaults_to_the_sandbox() -> None:
+    args = trial_driver.build_parser().parse_args(
+        ["--task", SQL_TASK, "--arm", "baseline", "--agent-cmd", "x",
+         "--model-id", "m", "--provider", "p"]
+    )  # fmt: skip
+    assert args.isolation == "sandbox"

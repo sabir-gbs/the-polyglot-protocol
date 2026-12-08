@@ -476,6 +476,24 @@ def run_ab_suite(
             crashed += 1
             print(f"CRASHED {pair_id} {arm}: {exc}", file=sys.stderr, flush=True)
             continue
+        except KeyboardInterrupt as exc:
+            usage = getattr(exc, "usage", None)
+            if out_path is not None and usage is not None:
+                _append_crashed_trial(
+                    crashed_trials_path(out_path),
+                    {
+                        "task_id": task_id,
+                        "arm": arm,
+                        "seed": seed,
+                        "pair_id": pair_id,
+                        "model_id": model_id,
+                        "error": "interrupted",
+                        "usage": usage,
+                        "launch_error": False,
+                        "budget_stop": False,
+                    },
+                )
+            raise
         records.append(rec)
         if out_path is not None:
             with out_path.open("a", encoding="utf-8") as fh:

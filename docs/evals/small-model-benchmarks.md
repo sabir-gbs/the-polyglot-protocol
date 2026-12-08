@@ -158,8 +158,8 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   `home`, `cli-native`, or `docker`). Records from harness `2.0.0` lack this
   field and cannot show they were sandboxed. From harness `2.4.0` they also
   carry `host_repo_access`, which is `true` for `home` and `cli-native`.
-- **Builder containment**: `--isolation sandbox` (the `run-ab-suite.py`
-  default) runs the builder under bubblewrap (`bwrap`). The host root is
+- **Builder containment**: `--isolation sandbox` (the `run-trial.py` and
+  `run-ab-suite.py` default) runs the builder under bubblewrap (`bwrap`). The host root is
   read-only, and the repository, the user's home, temporary dirs, and `/run`
   (Docker and other service sockets) are replaced by empty mounts, so no
   task's `reference/` or `hidden-tests/` exists inside. Only the workspace, a
@@ -336,15 +336,17 @@ server loads, the user's included) and project settings only, and hands it none
 of the harness's own variables: `POLYGLOT_USAGE_FILE` and `EVAL_*` stay with the
 adapter, so the builder cannot find or rewrite its spend record or the feedback
 file through them.
-A builder that fails before reaching a model on its first attempt (it cannot
-start, or exits non-zero with no edit, no output tokens and no spend, as when
-it is not logged in) stops the suite with exit 4 instead of being graded
+A builder that fails before reaching a model on any attempt (it cannot start,
+or exits non-zero with no edit, no output tokens and no spend in that attempt,
+as when it is not logged in) stops the suite with exit 4 instead of being graded
 `FAIL`; the trial goes to `records.crashed.jsonl` with `launch_error: true`.
 Any other trial crash also stops the suite with exit 4, unless
 `--continue-on-crash` logs it there and runs the remaining trials (the suite
 still exits 4). `review-pairs.py` treats a reviewer CLI that cannot start or
 log in the same way: it charges $0.00, saves a `LAUNCH_ERROR` row, and stops
-with exit 4; a rerun keeps finished reviews and retries that one.
+with exit 4; a rerun keeps finished reviews and retries that one. A rejected
+Codex login (`error` events, no model work) counts as such a failure; a
+reviewer killed by a signal does not and is charged the unknown-call ceiling.
 
 The cap is enforced before every model call. The suite starts a trial, and
 each repair attempt within it, only if the campaign total plus
@@ -353,7 +355,11 @@ stops the suite with exit 3 and logs the trial (`budget_stop: true`) to
 `records.crashed.jsonl` without grading it. `review-pairs.py` holds
 `--unknown-call-usd` for every running call, so its two parallel auditors
 cannot both pass the cap, and charges every call that started, even when
-saving its output fails or the run is interrupted.
+saving its output fails or the run is interrupted. Ctrl-C kills the running
+reviewers and builder; finished reviews are kept, and an interrupted build is
+logged to `records.crashed.jsonl` with its spend. When a trial's total cost is
+unknown, its record keeps `known_cost_usd` and `unknown_cost_calls`, and the
+ledger charges the known part plus the ceiling for each unknown call.
 
 `review-pairs.py` blinds each pair with `--strip-mode code-only` by default:
 besides the protocol files, tool caches (`.pytest_cache`, `.mypy_cache`,
