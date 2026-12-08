@@ -21,10 +21,10 @@ criterion unless an explicitly documented blocker prevents it.
 
 - `SKILL.md`
 - `docs/workflow/dev-workflow.md`
-- `docs/workflow/post-codegen-audit-rule-plan.md`
-- `docs/workflow/post-codegen-audit-rule-implementation-plan.md`
-- `docs/workflow/post-codegen-audit-rule-execution-plan.md`
-- `docs/workflow/post-codegen-audit-rule-audits.md`
+- `docs/workflow/archive/post-codegen-audit-rule-plan.md`
+- `docs/workflow/archive/post-codegen-audit-rule-implementation-plan.md`
+- `docs/workflow/archive/post-codegen-audit-rule-execution-plan.md`
+- `docs/workflow/archive/post-codegen-audit-rule-audits.md`
 - No application URLs are affected.
 - No Docker, deployment, database, or runtime service is affected.
 

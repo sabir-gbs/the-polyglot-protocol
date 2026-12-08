@@ -18,7 +18,7 @@ accounting, edge-case counts, the full treatment bundle, and kept workspaces.
 the `claude`, `codex` CLIs, and task toolchains: Python, Rust, gcc/g++ 16,
 Node 26 + TypeScript.
 
-**Spec:** `docs/workflow/protocol-uplift-benchmark-design.md` (read it first).
+**Spec:** `docs/workflow/archive/protocol-uplift-benchmark-design.md` (read it first).
 
 ## Global Constraints
 

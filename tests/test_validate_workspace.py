@@ -483,3 +483,60 @@ def test_container_toolchains_match_the_documented_baselines() -> None:
         assert f"ARG {arg}={versions[row]}\n" in docker
     major = versions["Node.js"].split(".")[0]
     assert f'node-version: "{major}"' in CI_WORKFLOW.read_text(encoding="utf-8")
+
+
+AGENT_ADAPTERS = (
+    "adapters/gemini-cli/GEMINI.md",
+    "adapters/gemini-cli/readme.md",
+    "adapters/cursor/AGENTS.md",
+    "adapters/cursor/readme.md",
+    "adapters/copilot/copilot-instructions.md",
+    "adapters/copilot/readme.md",
+)
+
+
+def test_every_adapter_file_is_required(tmp_path: Path) -> None:
+    errors = vw.check_files(tmp_path)
+    for rel in AGENT_ADAPTERS:
+        assert f"missing required workspace file: {rel}" in errors
+
+
+def test_adapters_scope_the_validator_to_the_skill_itself() -> None:
+    adapters = sorted((REPO_ROOT / "adapters").rglob("*.md"))
+    assert len(adapters) == 12
+    for path in adapters:
+        text = " ".join(path.read_text(encoding="utf-8").split())
+        assert "`python3 scripts/validate-workspace.py`" in text, path
+        assert "only when you edit this protocol skill" in text, path
+
+
+def test_only_active_workflow_docs_stay_at_the_top_level() -> None:
+    workflow = REPO_ROOT / "docs" / "workflow"
+    names = {p.name for p in workflow.glob("*.md")}
+    assert names >= {*vw.INSTALLED_WORKFLOW_DOCS, "readme.md"}
+    assert len(names) <= 10, sorted(names)
+
+
+def test_archive_references_are_checked_only_where_the_archive_exists(
+    tmp_path: Path,
+) -> None:
+    doc = tmp_path / "notes.md"
+    doc.write_text(
+        "# Notes\n\n`docs/workflow/archive/gone.md` and "
+        "[plan](docs/workflow/archive/gone.md)\n",
+        encoding="utf-8",
+    )
+    assert vw.check_markdown_links(tmp_path) == []
+
+    (tmp_path / "docs" / "workflow" / "archive").mkdir(parents=True)
+    errors = vw.check_markdown_links(tmp_path)
+    assert [e.split(":")[0] for e in errors] == [
+        "broken markdown link",
+        "broken backtick repo path",
+    ]
+
+
+def test_the_gemini_harness_name_is_not_a_model_name() -> None:
+    text = "Gemini CLI reads `GEMINI.md` in `adapters/gemini-cli/`."
+    assert vw.find_model_names(text) == []
+    assert vw.find_model_names("Gemini 3 Pro and Gemini-CLI") == ["Gemini"]

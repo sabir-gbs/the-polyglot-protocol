@@ -8,7 +8,7 @@
 
 **Tech Stack:** Python 3.14 standard library only (`argparse`, `json`, `re`, `datetime`, `unittest`), Markdown.
 
-**Spec:** `docs/workflow/model-agnostic-roles-design.md`
+**Spec:** `docs/workflow/archive/model-agnostic-roles-design.md`
 
 **Scope note:** The spec covers two independent subsystems. This is Plan A. Plan B (`scripts/resolve-roles.py`, `scripts/dispatch-role.py`, `qualification/`) is written after Plan A lands and after round 2 of `polyglot-protocol-upgrade-plan.md`, because it depends on the profile format and the hardened scorer.
 
@@ -1301,8 +1301,8 @@ git commit -m "Collapse adapters to point at SKILL.md and profiles"
 ### Task 6: Verification and audit log
 
 **Files:**
-- Modify: `docs/workflow/polyglot-protocol-upgrade-plan.md` (mark P0-13 done)
-- Create: `docs/workflow/model-agnostic-roles-audits.md`
+- Modify: `docs/workflow/archive/polyglot-protocol-upgrade-plan.md` (mark P0-13 done)
+- Create: `docs/workflow/archive/model-agnostic-roles-audits.md`
 
 **Interfaces:**
 - Consumes: everything above.
@@ -1326,18 +1326,18 @@ Expected: `OK` for both test files, `workspace validation: PASS`, `diff-check: c
 Run: `python -B scripts/score-audit-gate.py <scratchpad>/out-sol-G6.txt <scratchpad>/out-opus-G6.txt --independence full; echo exit=$?`
 Expected: `GATE: FAIL (independence=full, threshold=85)` and `exit=1`, matching the earlier mean of `70.0`. If it prints `invalid input:`, record the exact line in the audit log as a real contract violation in the auditor output.
 
-- [ ] **Step 3: Create `docs/workflow/model-agnostic-roles-audits.md`**
+- [ ] **Step 3: Create `docs/workflow/archive/model-agnostic-roles-audits.md`**
 
 Record: the date, the commands and their real output from Step 1 and Step 2, any `invalid input` lines found in real auditor outputs, the three-round planning, coding, and guidance-file audit tables scored honestly (including any criterion that cannot reach `10/10` and why), and a final-pass checklist. Do not claim `100/100` unless every criterion is `10/10` with evidence.
 
 - [ ] **Step 4: Mark the upgrade plan item**
 
-In `docs/workflow/polyglot-protocol-upgrade-plan.md`, change the P0-13 row's Recommendation cell to start with `Done in model-agnostic-roles Plan A.`
+In `docs/workflow/archive/polyglot-protocol-upgrade-plan.md`, change the P0-13 row's Recommendation cell to start with `Done in model-agnostic-roles Plan A.`
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add docs/workflow/model-agnostic-roles-audits.md docs/workflow/polyglot-protocol-upgrade-plan.md
+git add docs/workflow/archive/model-agnostic-roles-audits.md docs/workflow/archive/polyglot-protocol-upgrade-plan.md
 git commit -m "Record model-agnostic roles verification and audit log"
 ```
 

@@ -8,7 +8,7 @@
 
 **Tech Stack:** Markdown only. No code files change.
 
-**Spec:** `docs/workflow/polyglot-protocol-upgrade-plan.md` (P0-14 to P0-25) and the per-language audit findings (CRITICAL severity).
+**Spec:** `docs/workflow/archive/polyglot-protocol-upgrade-plan.md` (P0-14 to P0-25) and the per-language audit findings (CRITICAL severity).
 
 ## Basic Rule And Scope
 

@@ -141,3 +141,6 @@ vs. anti-pattern code snippets, and runnable verification gates:
 - Codex: [adapters/codex/AGENTS.md](adapters/codex/AGENTS.md)
 - Claude Code: [adapters/claude-code/CLAUDE.md](adapters/claude-code/CLAUDE.md)
 - OpenCode: [adapters/opencode/AGENTS.md](adapters/opencode/AGENTS.md)
+- Gemini CLI: [adapters/gemini-cli/GEMINI.md](adapters/gemini-cli/GEMINI.md)
+- Cursor: [adapters/cursor/AGENTS.md](adapters/cursor/AGENTS.md)
+- GitHub Copilot: [adapters/copilot/copilot-instructions.md](adapters/copilot/copilot-instructions.md)

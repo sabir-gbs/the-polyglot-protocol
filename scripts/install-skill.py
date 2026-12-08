@@ -23,6 +23,9 @@ DEFAULT_TARGETS: dict[str, Path] = {
     "opencode": (
         Path.home() / ".config" / "opencode" / "skills" / "the-polyglot-protocol"
     ),
+    "gemini-cli": Path.home() / ".gemini" / "skills" / "the-polyglot-protocol",
+    "cursor": Path.home() / ".cursor" / "skills" / "the-polyglot-protocol",
+    "copilot": Path.home() / ".copilot" / "skills" / "the-polyglot-protocol",
 }
 
 ALWAYS_EXCLUDED_NAMES: frozenset[str] = frozenset(
@@ -245,6 +248,9 @@ def build_ignore_filter(
             or name.startswith(ALWAYS_EXCLUDED_PREFIXES)
             or name.endswith(ALWAYS_EXCLUDED_SUFFIXES)
         }
+        # Finished plans and audit logs are history, not guidance.
+        if current == workflow_dir:
+            ignored.update(name for name in names if name == "archive")
         if include_dev:
             return ignored
         if current == resolved_source:

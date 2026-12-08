@@ -167,5 +167,5 @@ Copied verbatim from the ledger.
 | Lighthouse | N/A, docs and tooling-only change |
 | CloakBrowser | N/A, docs and tooling-only change |
 | Deployment | Nothing deployed |
-| Upgrade plan P0-13 | Marked done in `docs/workflow/polyglot-protocol-upgrade-plan.md` |
+| Upgrade plan P0-13 | Marked done in `docs/workflow/archive/polyglot-protocol-upgrade-plan.md` |
 | Commit | Committed locally on `feat/model-agnostic-roles`; not pushed because `GITHUB_PAT` is not set (`echo ${GITHUB_PAT:+set}` printed nothing) |

@@ -1,7 +1,7 @@
 # Uplift Benchmark Profile
 
 The model stack for the protocol uplift benchmark (see
-`protocol-uplift-benchmark-design.md` in the repository's workflow docs). This
+`protocol-uplift-benchmark-design.md` in the repository's workflow archive). This
 profile is for benchmark runs from a full checkout. A low-end builder writes
 each task with and without the protocol. Two auditors from different families
 review each blinded pair, and a judge merges their reviews. Model identifiers

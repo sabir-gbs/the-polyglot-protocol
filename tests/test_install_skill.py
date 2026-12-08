@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -157,3 +158,58 @@ def test_include_dev_copies_tests_evals_and_assets(tmp_path: Path) -> None:
     assert (target / "scripts" / "run-eval.py").is_file()
     assert (target / "scripts" / "grade-eval.py").is_file()
     assert (target / "scripts" / "run-trial.py").is_file()
+
+
+@pytest.mark.parametrize(
+    ("agent", "folder", "guidance"),
+    [
+        ("gemini-cli", ".gemini", "GEMINI.md"),
+        ("cursor", ".cursor", "AGENTS.md"),
+        ("copilot", ".copilot", "copilot-instructions.md"),
+    ],
+)
+def test_agent_install_lands_in_the_folder_that_agent_reads(
+    tmp_path: Path, agent: str, folder: str, guidance: str
+) -> None:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "install-skill.py"),
+            "--agent",
+            agent,
+        ],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "HOME": str(tmp_path)},
+        check=False,
+        timeout=120,
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    target = tmp_path / folder / "skills" / "the-polyglot-protocol"
+    assert f"installed The Polyglot Protocol for {agent}: {target}" in proc.stdout
+    assert (target / "SKILL.md").is_file()
+    assert (target / "adapters" / agent / guidance).is_file()
+    assert (target / "adapters" / agent / "readme.md").is_file()
+
+
+@pytest.mark.parametrize("include_dev", [False, True])
+def test_install_leaves_out_the_workflow_archive_and_still_validates(
+    tmp_path: Path, include_dev: bool
+) -> None:
+    assert (REPO_ROOT / "docs" / "workflow" / "archive").is_dir()
+    target = tmp_path / "the-polyglot-protocol"
+    installer.copy_project(
+        target, force=False, include_dev=include_dev, source=REPO_ROOT
+    )
+
+    assert not (target / "docs" / "workflow" / "archive").exists()
+    proc = subprocess.run(
+        [sys.executable, "-B", "scripts/validate-workspace.py"],
+        cwd=target,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=300,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr

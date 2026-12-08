@@ -212,6 +212,10 @@ remediation PRD.
   R, Lua, Dart, Kotlin, Java, Swift and .NET versions. Fixed three card
   snippets (unpinned `govulncheck`, a leaked temp file, an unchecked cast),
   synced the navigation docs, and moved the last `unittest` files to pytest.
+- Added Gemini CLI, Cursor, and GitHub Copilot adapters and install targets.
+  Adapters use `python3` and say the validator is for work on the skill itself.
+  Finished plans and audit logs moved to `docs/workflow/archive/`, which
+  installs leave out; `docs/workflow/readme.md` lists the active workflows.
 
 ## Unreleased: protocol uplift benchmark
 
@@ -231,7 +235,7 @@ their findings.
 - Five held-out tasks, `14-python-log-query` to `18-ts-semver-resolver`, with
   reference and faulty solutions and edge-case tallies, hardened in up to two
   tuning passes each (see the pilot deviation in
-  `docs/workflow/protocol-uplift-benchmark-design.md`).
+  `docs/workflow/archive/protocol-uplift-benchmark-design.md`).
 - Scripts to run arms in pairs, measure submissions, blind and review pairs,
   total campaign spend against a cap, and build the report; the
   `uplift-benchmark` profile names the model stack.
@@ -383,7 +387,7 @@ These change what a user of the protocol is told to do.
   bold, numbered) makes the scorer exit `2` instead of being skipped.
 
 **Model-agnostic roles**
-- `docs/workflow/model-agnostic-roles-design.md`: the approved design. Four
+- `docs/workflow/archive/model-agnostic-roles-design.md`: the approved design. Four
   roles by capability: orchestrator, auditor A, auditor B, worker.
 - `docs/workflow/role-resolution.md`: harness classes, what a harness must
   provide, a table of observed harnesses (12 rows: 11 harnesses and one model
@@ -417,7 +421,7 @@ These change what a user of the protocol is told to do.
   `docs/languages/top-llm-coding-nuances.md`. The rule is applied by review
   and scoring. No script checks it.
 
-**Planning records (all under `docs/workflow/`)**
+**Planning records (all under `docs/workflow/archive/`)**
 - The round one upgrade plan (ranked P0 to P3 items), the implementation
   plans for each wave, and the audit logs. These are history. Some lines in
   them are out of date now (for example test counts and a hardcoded score that
@@ -457,7 +461,7 @@ These change what a user of the protocol is told to do.
   npm `11.19.0` (was `11.13.0`) in the language guidelines, the JavaScript and
   TypeScript guides, and the dev workflow.
 - A correction section was added to
-  `docs/workflow/validate-scripts-packaged-skill-coverage-changelog-entry.md`
+  `docs/workflow/archive/validate-scripts-packaged-skill-coverage-changelog-entry.md`
   listing claims in that earlier entry that were not true.
 - Two audit records showed a local home directory. They now use `~/`.
 
@@ -546,7 +550,7 @@ review while building this change and fixed before it ships.
 ### Known limits
 
 - This branch was not put through its own gate. The audit log
-  `docs/workflow/model-agnostic-roles-audits.md` records the gate as `N/A`
+  `docs/workflow/archive/model-agnostic-roles-audits.md` records the gate as `N/A`
   for these groups. Per-task and whole-branch reviews stood in. The only gate
   run on record is round 1 on the repository before these fixes, and the fixes
   were not re-scored.

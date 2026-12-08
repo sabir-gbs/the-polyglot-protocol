@@ -1,5 +1,7 @@
 # The Polyglot Protocol (Codex)
 
 Read `SKILL.md` in the installed skill folder and follow its Required Workflow
-in order. Validate from the skill root with `python scripts/validate-workspace.py`.
-The default model profile is `profiles/default.md`.
+in order. The default model profile is `profiles/default.md`.
+
+Run `python3 scripts/validate-workspace.py` from the skill root only when you
+edit this protocol skill. It checks the skill, not your project.

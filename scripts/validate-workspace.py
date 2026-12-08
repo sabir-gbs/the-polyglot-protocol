@@ -20,7 +20,9 @@ from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-ALLOWED_UPPERCASE: frozenset[str] = frozenset({"AGENTS.md", "CLAUDE.md", "SKILL.md"})
+ALLOWED_UPPERCASE: frozenset[str] = frozenset(
+    {"AGENTS.md", "CLAUDE.md", "GEMINI.md", "SKILL.md"}
+)
 IGNORED_DIRS: frozenset[str] = frozenset(
     {
         ".git",
@@ -46,6 +48,12 @@ REQUIRED_WORKSPACE_FILES: tuple[Path, ...] = (
     Path("adapters/claude-code/readme.md"),
     Path("adapters/opencode/AGENTS.md"),
     Path("adapters/opencode/readme.md"),
+    Path("adapters/gemini-cli/GEMINI.md"),
+    Path("adapters/gemini-cli/readme.md"),
+    Path("adapters/cursor/AGENTS.md"),
+    Path("adapters/cursor/readme.md"),
+    Path("adapters/copilot/copilot-instructions.md"),
+    Path("adapters/copilot/readme.md"),
 )
 EVAL_FIXTURE_SUBDIRS: frozenset[str] = frozenset(
     {"scaffold", "hidden-tests", "reference", "faulty", "bench"}
@@ -478,6 +486,7 @@ def _check_markdown_links_in_line(
     *,
     has_assets_dir: bool,
     has_evals_dir: bool,
+    has_archive_dir: bool,
 ) -> list[str]:
     """Validate relative Markdown ``[text](target)`` links on one line."""
     errors: list[str] = []
@@ -492,6 +501,8 @@ def _check_markdown_links_in_line(
         if is_image and not has_assets_dir and target_path_str.startswith("assets/"):
             continue
         if not has_evals_dir and "evals/" in target_path_str:
+            continue
+        if not has_archive_dir and ARCHIVE_PART in target_path_str:
             continue
         if not (path.parent / target_path_str).resolve().exists():
             errors.append(f"broken markdown link: {rel}:{line_no} -> {raw_target}")
@@ -517,6 +528,9 @@ LEAN_EXCLUDED_SCRIPTS: frozenset[str] = frozenset(
         "scripts/uplift-spend.py",
     }
 )
+# History an install leaves out, so references to it are checked only where the
+# folder exists.
+ARCHIVE_PART = "workflow/archive/"
 # Workflow docs an install ships. The rest of docs/workflow/ is historical, so
 # its backticked paths are not checked.
 INSTALLED_WORKFLOW_DOCS: frozenset[str] = frozenset(
@@ -537,6 +551,7 @@ def _check_backtick_paths_in_line(
     *,
     root: Path,
     has_evals_dir: bool,
+    has_archive_dir: bool,
 ) -> list[str]:
     """Validate backticked repository paths on one line."""
     errors: list[str] = []
@@ -545,6 +560,8 @@ def _check_backtick_paths_in_line(
         if not has_evals_dir and (
             candidate.startswith("evals/") or candidate in LEAN_EXCLUDED_SCRIPTS
         ):
+            continue
+        if not has_archive_dir and ARCHIVE_PART in candidate:
             continue
         if not (root / candidate).exists():
             errors.append(f"broken backtick repo path: {rel}:{line_no} -> {candidate}")
@@ -572,6 +589,7 @@ def check_markdown_links(root: Path = ROOT) -> list[str]:
     errors: list[str] = []
     has_assets_dir = (root / "assets").is_dir()
     has_evals_dir = (root / "evals").is_dir()
+    has_archive_dir = (root / "docs" / "workflow" / "archive").is_dir()
 
     for path in iter_workspace_files(root):
         if path.suffix != ".md" or not path.is_file():
@@ -593,6 +611,7 @@ def check_markdown_links(root: Path = ROOT) -> list[str]:
                     line,
                     has_assets_dir=has_assets_dir,
                     has_evals_dir=has_evals_dir,
+                    has_archive_dir=has_archive_dir,
                 )
             )
             if not is_historical_log:
@@ -603,6 +622,7 @@ def check_markdown_links(root: Path = ROOT) -> list[str]:
                         line,
                         root=root,
                         has_evals_dir=has_evals_dir,
+                        has_archive_dir=has_archive_dir,
                     )
                 )
     return errors
@@ -712,9 +732,10 @@ CONSTRAINT_KEYS: tuple[str, ...] = (
     "local_only",
 )
 PROFILE_STALE_DAYS = 30
-# "Claude Code" and `claude-code` name a harness, not a model.
+# "Claude Code", "Gemini CLI" and `claude-code` name a harness, not a model.
 MODEL_NAME_RE = re.compile(
-    r"Sonnet|Opus|Haiku|Fable|Inkling|MiniMax|Llama|Mistral|Gemini|Kimi|GLM|"
+    r"Sonnet|Opus|Haiku|Fable|Inkling|MiniMax|Llama|Mistral|Gemini(?![\s-]+CLI)|"
+    r"Kimi|GLM|"
     r"DeepSeek|Qwen|MiMo|GPT[- ]|gpt-|Claude(?![\s-]+Code)|"
     r"claude-(?:fable|opus|sonnet|haiku|\d)"
 )

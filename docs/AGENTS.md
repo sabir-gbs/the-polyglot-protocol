@@ -38,8 +38,8 @@ Key directories and guides:
 - `profiles/`: Model profiles used by the audit gate (`default`,
   `opencode-open-weights`, `template`) and by the protocol uplift benchmark
   (`uplift-benchmark`). Model names live only here.
-- `adapters/`: Lightweight entrypoints and READMEs for Codex, Claude Code, and
-  OpenCode.
+- `adapters/`: Lightweight entrypoints and READMEs for Codex, Claude Code,
+  OpenCode, Gemini CLI, Cursor, and GitHub Copilot.
 - `scripts/`: Zero-dependency Python CLIs.
   - Repository checks and install: `validate-workspace.py`,
     `validate-language-guidance.py`, `install-skill.py`,

@@ -8,7 +8,7 @@
 
 **Tech Stack:** Python 3.14 standard library (`argparse`, `shutil`, `pathlib`, `unittest`, `subprocess`), Markdown.
 
-**Spec:** `docs/workflow/polyglot-protocol-upgrade-plan.md` (items P0-1 to P0-11, P0-13 already done in Plan A). Wave 2 (language guidance files P0-14 to P0-25) is a separate plan, written after the per-language `sol-auditor` runs finish so those runs are not invalidated.
+**Spec:** `docs/workflow/archive/polyglot-protocol-upgrade-plan.md` (items P0-1 to P0-11, P0-13 already done in Plan A). Wave 2 (language guidance files P0-14 to P0-25) is a separate plan, written after the per-language `sol-auditor` runs finish so those runs are not invalidated.
 
 ## Global Constraints
 
@@ -41,7 +41,7 @@
 | `docs/languages/index.md`, `maintenance-policy.md`, `pre-codegen-checklist.md`, `docs/AGENTS.md`, `docs/workflow/dev-workflow.md`, `SKILL.md` | Path and skill-name corrections |
 | `scripts/validate-language-guidance.py` | Remove the hardcoded score |
 | `contributing.md`, `docs/languages/score-report.md` | Remove the score claim |
-| `docs/workflow/validate-scripts-packaged-skill-coverage-changelog-entry.md` | Dated correction note |
+| `docs/workflow/archive/validate-scripts-packaged-skill-coverage-changelog-entry.md` | Dated correction note |
 
 ---
 
@@ -313,7 +313,7 @@ compute, no document presents it as a measured score, and the false changelog cl
 are corrected. No new test file: the grep below proves the effect.
 
 **Files:**
-- Modify: `scripts/validate-language-guidance.py`, `readme.md`, `contributing.md`, `docs/languages/score-report.md`, `docs/workflow/validate-scripts-packaged-skill-coverage-changelog-entry.md`
+- Modify: `scripts/validate-language-guidance.py`, `readme.md`, `contributing.md`, `docs/languages/score-report.md`, `docs/workflow/archive/validate-scripts-packaged-skill-coverage-changelog-entry.md`
 
 **Interfaces:**
 - Consumes: nothing.
@@ -355,7 +355,7 @@ Leave `SKILL.md` and `dev-workflow.md` alone: their `100/100` is the audit targe
 
 - [ ] **Step 3: Correct the changelog entry**
 
-Append this section to the end of `docs/workflow/validate-scripts-packaged-skill-coverage-changelog-entry.md`:
+Append this section to the end of `docs/workflow/archive/validate-scripts-packaged-skill-coverage-changelog-entry.md`:
 
 ```markdown
 
@@ -394,7 +394,7 @@ Expected: `workspace validation: PASS`.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add scripts/validate-language-guidance.py readme.md contributing.md docs/languages/score-report.md docs/workflow/validate-scripts-packaged-skill-coverage-changelog-entry.md
+git add scripts/validate-language-guidance.py readme.md contributing.md docs/languages/score-report.md docs/workflow/archive/validate-scripts-packaged-skill-coverage-changelog-entry.md
 git commit -m "Remove hardcoded validator score and correct false changelog claims"
 ```
 
@@ -411,7 +411,7 @@ fixed list, so a CRITICAL finding written as `1. **FINDING CRITICAL**`, `+ FINDI
 **Files:**
 - Modify: `scripts/score-audit-gate.py` (the `RESERVED_RE` constant only, and a comment if needed)
 - Modify: `tests/test-score-audit-gate.py` (add tests)
-- Modify: `docs/workflow/model-agnostic-roles-audits.md` (stale statements only)
+- Modify: `docs/workflow/archive/model-agnostic-roles-audits.md` (stale statements only)
 
 **Interfaces:**
 - Consumes: the existing decorated-line handling in `parse_audit` (a line that matches `RESERVED_RE` but does not begin with the keyword at column 0 raises `InvalidInputError`, exit 2).
@@ -476,7 +476,7 @@ Expected: `OK`; record the `Ran N tests` number.
 
 - [ ] **Step 5: Fix the stale audit-log statements**
 
-In `docs/workflow/model-agnostic-roles-audits.md`:
+In `docs/workflow/archive/model-agnostic-roles-audits.md`:
 1. Find the sentence that says Task 1 "also carries one entry" that "is open" and rewrite it to say the entry was closed by the final fix wave (commits f8d7b1f, 0958369, 59e850b).
 2. Find the sentence "The deferred findings above are open" (about the three worth fixing before merge) and rewrite it to say they were addressed by the final fix wave, except those the Deviations section still lists.
 3. In the Final-pass checklist, set the scorer and validator test counts to the real values: run `python -B tests/test-score-audit-gate.py` and `python -B tests/test-validate-workspace.py` and use their `Ran N tests` numbers.
@@ -492,7 +492,7 @@ Expected: `workspace validation: PASS`.
 - [ ] **Step 7: Commit**
 
 ```bash
-git add scripts/score-audit-gate.py tests/test-score-audit-gate.py docs/workflow/model-agnostic-roles-audits.md
+git add scripts/score-audit-gate.py tests/test-score-audit-gate.py docs/workflow/archive/model-agnostic-roles-audits.md
 git commit -m "Close scorer decoration bypass and correct stale audit log lines"
 ```
 

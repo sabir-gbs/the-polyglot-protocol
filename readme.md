@@ -169,7 +169,7 @@ If you have to ask for these things manually, you need a protocol.
   staged replacement, and path/unrelated-directory safety guards
 - `tests/`: automated `pytest` suite for repository scripts
 - `adapters/`: lightweight guidance and human-readable README files for Codex,
-  Claude Code, and OpenCode
+  Claude Code, OpenCode, Gemini CLI, Cursor, and GitHub Copilot
 
 ## Quick Start
 
@@ -198,6 +198,24 @@ OpenCode (macOS/Linux — installs to `~/.config/opencode/skills/the-polyglot-pr
 
 ```sh
 tmp="$(mktemp -d)" && git clone --depth 1 https://github.com/sabir-gbs/the-polyglot-protocol.git "$tmp/repo" && python3 "$tmp/repo/scripts/install-skill.py" --agent opencode && rm -rf "$tmp"
+```
+
+Gemini CLI (macOS/Linux — installs to `~/.gemini/skills/the-polyglot-protocol`):
+
+```sh
+tmp="$(mktemp -d)" && git clone --depth 1 https://github.com/sabir-gbs/the-polyglot-protocol.git "$tmp/repo" && python3 "$tmp/repo/scripts/install-skill.py" --agent gemini-cli && rm -rf "$tmp"
+```
+
+Cursor (macOS/Linux — installs to `~/.cursor/skills/the-polyglot-protocol`):
+
+```sh
+tmp="$(mktemp -d)" && git clone --depth 1 https://github.com/sabir-gbs/the-polyglot-protocol.git "$tmp/repo" && python3 "$tmp/repo/scripts/install-skill.py" --agent cursor && rm -rf "$tmp"
+```
+
+GitHub Copilot (macOS/Linux — installs to `~/.copilot/skills/the-polyglot-protocol`):
+
+```sh
+tmp="$(mktemp -d)" && git clone --depth 1 https://github.com/sabir-gbs/the-polyglot-protocol.git "$tmp/repo" && python3 "$tmp/repo/scripts/install-skill.py" --agent copilot && rm -rf "$tmp"
 ```
 
 Custom location (add `--dry-run` to preview without modifying files):
@@ -264,6 +282,9 @@ Each coding environment adapter also has a README:
 - `adapters/codex/readme.md`
 - `adapters/claude-code/readme.md`
 - `adapters/opencode/readme.md`
+- `adapters/gemini-cli/readme.md`
+- `adapters/cursor/readme.md`
+- `adapters/copilot/readme.md`
 
 ## Project Status
 
