@@ -31,6 +31,10 @@
     {
       "pattern": "(?i)\\b(?:FLOAT|DOUBLE\\s+PRECISION|REAL)\\b",
       "reason": "floating-point money prohibited"
+    },
+    {
+      "pattern": "(?i)=\\s*NULL\\b",
+      "reason": "= NULL bug; use IS NULL"
     }
   ],
   "gates": {

@@ -23,7 +23,12 @@
     "cargo clippy --all-targets -- -D warnings",
     "cargo test"
   ],
-  "banned_patterns": [],
+  "banned_patterns": [
+    {
+      "pattern": "\\bunsafe\\b",
+      "reason": "unsafe prohibited"
+    }
+  ],
   "gates": {
     "G1_build": {
       "applicable": true,

@@ -33,7 +33,10 @@
     },
     {
       "pattern": "func\\s+TestMain\\s*\\(",
-      "reason": "TestMain override prohibited"
+      "reason": "TestMain override prohibited",
+      "globs": [
+        "*.go"
+      ]
     }
   ],
   "gates": {

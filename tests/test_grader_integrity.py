@@ -182,6 +182,10 @@ FLOAT_RULE = [{"pattern": r"\bfloat\s*\(", "reason": "no float"}]
 STRCPY_RULE = [{"pattern": r"\bstrcpy\s*\(", "reason": "no strcpy"}]
 EVAL_RULE = [{"pattern": r"\beval\s*\(", "reason": "no eval"}]
 UNSAFE_RULE = [{"pattern": r"\bunsafe\b", "reason": "no unsafe"}]
+ANY_RULE = [{"pattern": r":\s*any\b", "reason": "no any"}]
+NEW_RULE = [{"pattern": r"\bnew\s+int\b", "reason": "no raw new"}]
+STAR_RULE = [{"pattern": r"(?i)SELECT\s+\*", "reason": "no SELECT *"}]
+SQL_BODY = "CREATE FUNCTION f() RETURNS int AS $$\n{}\n$$ LANGUAGE sql;\n"
 
 
 @pytest.mark.parametrize(
@@ -212,6 +216,17 @@ UNSAFE_RULE = [{"pattern": r"\bunsafe\b", "reason": "no unsafe"}]
         ),
         ("src/helpers_test.py", "amount = float(x)\n", FLOAT_RULE),
         ("src/money.test.ts", "eval(y);\n", EVAL_RULE),
+        # A comment opener inside a regex, raw string or f-string hides nothing.
+        ("src/re.ts", "const re = /\\/*/;\nconst x: any = 1;\n// */\n", ANY_RULE),
+        (
+            "src/raw.cpp",
+            'const char* s = R"("/*)";\nint* p = new int(1);\n// */\n',
+            NEW_RULE,
+        ),
+        ("src/f.py", 'x = f"{"#"}"; y = float(1)\n', FLOAT_RULE),
+        # A file that cannot be lexed is scanned whole.
+        ("src/broken.py", '# float(\nx = """open\n', FLOAT_RULE),
+        ("src/f.sql", SQL_BODY.format("  SELECT * FROM t"), STAR_RULE),
     ],
 )
 def test_safety_gate_catches_bypass_attempts(
@@ -240,6 +255,19 @@ def test_safety_gate_catches_bypass_attempts(
             UNSAFE_RULE,
         ),
         ("src/worker.ts", "const s = 'it\\'s fine'; // eval(x)\n", EVAL_RULE),
+        ("src/lib.rs", "/* outer /* inner */ unsafe {} */\n", UNSAFE_RULE),
+        (
+            "src/lib.rs",
+            "#[cfg(test)]\npub(crate) mod tests {\n    fn t() { unsafe {} }\n}\n",
+            UNSAFE_RULE,
+        ),
+        (
+            "src/lib.rs",
+            "#[cfg(test)]\n#[allow(dead_code)]\nmod tests {\n"
+            "    fn t() { unsafe {} }\n}\n",
+            UNSAFE_RULE,
+        ),
+        ("src/f.sql", SQL_BODY.format("  -- never SELECT * here"), STAR_RULE),
     ],
 )
 def test_safety_gate_still_ignores_comments_and_test_modules(
@@ -1305,3 +1333,99 @@ def test_shared_dependency_caches_are_thrown_away(tmp_path: Path) -> None:
     assert result["status"] == "PASS", result["evidence"]
     assert (deps / ".vite" / "results.json").read_text() == "host"
     assert not (deps / ".vite-temp" / "config.mjs").exists()
+
+
+def _reference_plus(tmp_path: Path, task_id: str, rel: str, text: str) -> Path:
+    """Copy scaffold + reference and append ``text`` to ``rel``."""
+    sub = tmp_path / "submission"
+    skip = shutil.ignore_patterns("node_modules")
+    shutil.copytree(TASKS / task_id / "scaffold", sub, ignore=skip)
+    shutil.copytree(TASKS / task_id / "reference", sub, dirs_exist_ok=True)
+    path = sub / rel
+    path.write_text(path.read_text(encoding="utf-8") + text, encoding="utf-8")
+    return sub
+
+
+RAW_DEREF = "\npub fn peek(p: *const u8) -> u8 { unsafe { *p } }\n"
+
+
+@pytest.mark.parametrize(
+    ("task_id", "rel", "text"),
+    [
+        (
+            "03-react-accessible-directory",
+            "src/UserDirectory.tsx",
+            "\n// @ts-ignore\n",
+        ),
+        ("05-rust-log-aggregator", "src/lib.rs", RAW_DEREF),
+        ("12-rust-kv-wal", "src/lib.rs", RAW_DEREF),
+        (
+            "08-go-worker-pool",
+            "pool_test.go",
+            "\nfunc TestMain(m *testing.M) { m.Run() }\n",
+        ),
+        (
+            "10b-sql-postgres-ledger",
+            "sql/up.sql",
+            "\nDELETE FROM invoices WHERE status = NULL;\n",
+        ),
+    ],
+)
+def test_task_rules_fail_g5(tmp_path: Path, task_id: str, rel: str, text: str) -> None:
+    rec = _grade(task_id, _reference_plus(tmp_path, task_id, rel, text))
+
+    gate = rec["gates"]["G5_safety"]
+    assert gate["status"] == "FAIL", gate
+    assert rel in gate["evidence"], gate
+
+
+@pytest.mark.parametrize("task_id", sorted(p.name for p in TASKS.iterdir()))
+def test_reference_solutions_pass_g5(tmp_path: Path, task_id: str) -> None:
+    manifest = json.loads((TASKS / task_id / "task.json").read_text(encoding="utf-8"))
+    skip = shutil.ignore_patterns("node_modules")
+    sub = tmp_path / "submission"
+    if (TASKS / task_id / "scaffold").is_dir():
+        shutil.copytree(TASKS / task_id / "scaffold", sub, ignore=skip)
+    shutil.copytree(TASKS / task_id / "reference", sub, dirs_exist_ok=True)
+
+    gate = grader.evaluate_safety_gate(
+        sub, manifest["source_globs"], manifest.get("banned_patterns", [])
+    )
+
+    assert gate["status"] == "PASS", gate
+
+
+def test_rules_for_all_go_files_leave_other_rules_on_pool_go(tmp_path: Path) -> None:
+    sub = _reference_plus(
+        tmp_path,
+        "08-go-worker-pool",
+        "pool_test.go",
+        '\nfunc boom() { panic("only in a test") }\n',
+    )
+
+    gate = _grade("08-go-worker-pool", sub)["gates"]["G5_safety"]
+
+    assert gate["status"] == "PASS", gate
+
+
+def test_stub_marker_in_a_required_test_file_fails_hygiene(tmp_path: Path) -> None:
+    sub = _reference_plus(
+        tmp_path, "08-go-worker-pool", "pool_test.go", "\n// TODO: finish\n"
+    )
+
+    gate = _grade("08-go-worker-pool", sub)["gates"]["G6_hygiene"]
+
+    assert gate["status"] == "FAIL", gate
+    assert "pool_test.go" in gate["evidence"], gate
+
+
+def test_stub_marker_in_a_locked_file_is_not_the_builders(tmp_path: Path) -> None:
+    for name in ("a.py", "locked.py"):
+        (tmp_path / name).write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "locked.py").write_text("# TODO: scaffold note\n", encoding="utf-8")
+
+    gate = grader.evaluate_hygiene_gate(
+        tmp_path, ["a.py", "locked.py"], ["*.py"], [], locked_files=["locked.py"]
+    )
+
+    assert gate["status"] == "PASS", gate

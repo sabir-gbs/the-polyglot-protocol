@@ -21,6 +21,7 @@ import argparse
 import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -30,7 +31,8 @@ import signal
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable
+import tokenize
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from types import ModuleType
@@ -41,10 +43,10 @@ EVALS_DIR = ROOT / "evals" / "tasks"
 HARNESS_VERSION = "2.4.0"
 
 
-def _load_jail() -> ModuleType:
-    """Import the sibling ``jail.py`` module."""
-    path = Path(__file__).resolve().with_name("jail.py")
-    spec = importlib.util.spec_from_file_location("polyglot_jail", path)
+def _load_sibling(filename: str, module_name: str) -> ModuleType:
+    """Import a script that sits next to this one."""
+    path = Path(__file__).resolve().with_name(filename)
+    spec = importlib.util.spec_from_file_location(module_name, path)
     if spec is None or spec.loader is None:
         msg = f"cannot load {path}"
         raise RuntimeError(msg)
@@ -53,7 +55,8 @@ def _load_jail() -> ModuleType:
     return module
 
 
-_jail = _load_jail()
+_jail = _load_sibling("jail.py", "polyglot_jail")
+_lexer = _load_sibling("blind-pair.py", "polyglot_lexer")
 
 
 def load_expected_eval_tasks(root: Path = ROOT) -> frozenset[str]:
@@ -558,55 +561,10 @@ def _run_shell_gate(
     )
 
 
-_DQ_STRING = r'"(?:\\.|[^"\\\n])*"'
-_SQ_STRING = r"'(?:\\.|[^'\\\n])*'"
-_CHAR_LITERAL = r"'(?:\\.[^'\n]{0,8}|[^'\\\n])'"
-_C_COMMENTS = r"//[^\n]*|/\*[\s\S]*?\*/"
-_LEXER_SPECS: dict[str, tuple[str, str]] = {
-    "c": (f"{_DQ_STRING}|{_CHAR_LITERAL}", _C_COMMENTS),
-    "java": (rf'"""[\s\S]*?"""|{_DQ_STRING}|{_CHAR_LITERAL}', _C_COMMENTS),
-    "cs": (
-        rf'"""[\s\S]*?"""|@"(?:[^"]|"")*"|{_DQ_STRING}|{_CHAR_LITERAL}',
-        _C_COMMENTS,
-    ),
-    "go": (rf"`[^`]*`|{_DQ_STRING}|{_CHAR_LITERAL}", _C_COMMENTS),
-    "js": (rf"`(?:\\[\s\S]|[^`\\])*`|{_DQ_STRING}|{_SQ_STRING}", _C_COMMENTS),
-    "rs": (
-        rf'r(?P<hashes>#*)"[\s\S]*?"(?P=hashes)|{_DQ_STRING}|{_CHAR_LITERAL}',
-        _C_COMMENTS,
-    ),
-    "css": (f"{_DQ_STRING}|{_SQ_STRING}", r"/\*[\s\S]*?\*/"),
-    "py": (
-        rf'"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|{_DQ_STRING}|{_SQ_STRING}',
-        r"#[^\n]*",
-    ),
-    "sql": (r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"", r"--[^\n]*|/\*[\s\S]*?\*/"),
-}
-_SUFFIX_LEXERS: dict[str, str] = {
-    ".c": "c",
-    ".h": "c",
-    ".cc": "c",
-    ".cpp": "c",
-    ".hpp": "c",
-    ".java": "java",
-    ".cs": "cs",
-    ".go": "go",
-    ".js": "js",
-    ".mjs": "js",
-    ".cjs": "js",
-    ".jsx": "js",
-    ".ts": "js",
-    ".tsx": "js",
-    ".rs": "rs",
-    ".css": "css",
-    ".py": "py",
-    ".sql": "sql",
-}
-_LEXERS: dict[str, re.Pattern[str]] = {
-    name: re.compile(f"(?P<string>{strings})|(?P<comment>{comments})")
-    for name, (strings, comments) in _LEXER_SPECS.items()
-}
-RUST_TEST_MODULE_RE = re.compile(r"#\[cfg\(test\)\]\s*(?:pub\s+)?mod\s+\w+\s*\{")
+RUST_TEST_MODULE_RE = re.compile(
+    r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*"
+    r"(?:pub\b\s*(?:\([^)]*\)\s*)?)?mod\s+\w+\s*\{"
+)
 
 
 def _blank(segment: str) -> str:
@@ -614,40 +572,28 @@ def _blank(segment: str) -> str:
     return re.sub(r"[^\n]", " ", segment)
 
 
-def _lex_source(lexer: re.Pattern[str], text: str) -> tuple[str, str]:
-    """Return ``(comment_stripped, strings_masked)`` views of equal length.
-
-    Comments are blanked in both views; string literal contents are kept in
-    the first view (so banned calls inside code still match) and blanked in the
-    second view (so braces or markers inside strings cannot confuse scanning).
-    """
-    stripped: list[str] = []
-    masked: list[str] = []
-    pos = 0
-    for match in lexer.finditer(text):
-        stripped.append(text[pos : match.start()])
-        masked.append(text[pos : match.start()])
-        token = match.group(0)
-        if match.group("string") is not None:
-            stripped.append(token)
-            masked.append(_blank(token))
-        else:
-            stripped.append(_blank(token))
-            masked.append(_blank(token))
-        pos = match.end()
-    stripped.append(text[pos:])
-    masked.append(text[pos:])
-    return "".join(stripped), "".join(masked)
+def _blank_python_comments(text: str) -> str:
+    """Blank Python comments where the interpreter's own tokenizer finds them."""
+    starts = [0]
+    for line in text.split("\n"):
+        starts.append(starts[-1] + len(line) + 1)
+    out = list(text)
+    for token in tokenize.generate_tokens(io.StringIO(text).readline):
+        if token.type == tokenize.COMMENT:
+            row, col = token.start
+            begin = starts[row - 1] + col
+            out[begin : begin + len(token.string)] = " " * len(token.string)
+    return "".join(out)
 
 
-def _blank_rust_test_modules(stripped: str, masked: str) -> str:
+def _blank_rust_test_modules(code: str, mask: str) -> str:
     """Blank ``#[cfg(test)] mod name { ... }`` blocks found by brace matching."""
-    out = stripped
-    for match in RUST_TEST_MODULE_RE.finditer(masked):
+    out = code
+    for match in RUST_TEST_MODULE_RE.finditer(mask):
         depth = 0
-        end = len(masked)
-        for idx in range(match.end() - 1, len(masked)):
-            char = masked[idx]
+        end = len(mask)
+        for idx in range(match.end() - 1, len(mask)):
+            char = mask[idx]
             if char == "{":
                 depth += 1
             elif char == "}":
@@ -659,20 +605,21 @@ def _blank_rust_test_modules(stripped: str, masked: str) -> str:
     return out
 
 
-def strip_comments_for_safety(path: Path, text: str) -> str:
+def safety_views(path: Path, text: str) -> tuple[str, str]:
     """Blank comments and Rust test modules before G5 regex scanning.
 
-    A string-aware lexer keeps string literals intact, so comment markers inside
-    strings (``"#"``, ``"http://"``, ``"/*"``) cannot hide live code. Rust
-    ``#[cfg(test)] mod`` blocks are removed by brace matching rather than by
-    truncating the file at the first ``#[cfg(test)]`` text.
+    Each language is lexed with its own rules, so comment markers inside
+    strings, raw strings, templates or regex literals cannot hide live code.
 
     Args:
         path: Source file path (extension selects comment and string syntax).
         text: Raw UTF-8 source text.
 
     Returns:
-        Source with comments (and Rust test modules) replaced by spaces.
+        ``(code, mask)`` of equal length. ``code`` is the source with comments
+        blanked; ``mask`` also hides literal contents (except for Python). A
+        file that cannot be lexed comes back whole in both, so nothing in it
+        is hidden from the scan.
 
     Raises:
         None.
@@ -681,15 +628,19 @@ def strip_comments_for_safety(path: Path, text: str) -> str:
         O(M), where M is the character length of ``text``.
 
     Space complexity:
-        O(M) for the stripped and masked views.
+        O(M) for the two views.
     """
-    lexer_name = _SUFFIX_LEXERS.get(path.suffix.lower())
-    if lexer_name is None:
-        return text
-    stripped, masked = _lex_source(_LEXERS[lexer_name], text)
-    if lexer_name == "rs":
-        return _blank_rust_test_modules(stripped, masked)
-    return stripped
+    body = text.removeprefix("\ufeff")
+    try:
+        if path.suffix.lower() == ".py":
+            code = mask = _blank_python_comments(body)
+        else:
+            code, mask = _lexer.blank_comments(path.name, body)
+    except SyntaxError, ValueError, tokenize.TokenError:
+        return text, text
+    if path.suffix.lower() == ".rs":
+        code = _blank_rust_test_modules(code, mask)
+    return code, mask
 
 
 COMMENT_DIRECTIVE_MARKERS: tuple[str, ...] = (
@@ -709,10 +660,47 @@ def _list_relative_files(directory: Path) -> frozenset[str]:
     )
 
 
+def _glob_files(
+    workdir: Path, globs: Sequence[str], excluded_rel_paths: frozenset[str]
+) -> list[Path]:
+    """Return the files the globs select, minus the excluded relative paths."""
+    return [
+        path
+        for pattern in globs
+        for path in sorted(workdir.glob(pattern))
+        if path.is_file()
+        and path.relative_to(workdir).as_posix() not in excluded_rel_paths
+    ]
+
+
+def _file_violations(path: Path, rules: Sequence[Mapping[str, object]]) -> list[str]:
+    """Return ``reason (pattern)`` for every rule that matches in ``path``."""
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    code, mask = safety_views(path, raw)
+    violations: list[str] = []
+    for rule in rules:
+        pattern = str(rule["pattern"])
+        # Suppression directives live in comments, so they see the raw text.
+        directive = any(marker in pattern for marker in COMMENT_DIRECTIVE_MARKERS)
+        text = raw if directive else code
+        regex = re.compile(pattern)
+        found = regex.search(text)
+        # ``code_only``: a match that starts inside a literal is only prose.
+        while (
+            found
+            and rule.get("code_only")
+            and text[found.start()] != (mask[found.start()])
+        ):
+            found = regex.search(text, found.start() + 1)
+        if found:
+            violations.append(f"{rule['reason']} ({pattern})")
+    return violations
+
+
 def evaluate_safety_gate(
     workdir: Path,
     source_globs: list[str],
-    banned_patterns: list[dict[str, str]],
+    banned_patterns: Sequence[Mapping[str, object]],
     *,
     excluded_rel_paths: frozenset[str] = frozenset(),
 ) -> GateResult:
@@ -726,7 +714,10 @@ def evaluate_safety_gate(
     Args:
         workdir: Staged submission workspace.
         source_globs: Relative glob patterns selecting production source files.
-        banned_patterns: List of ``{"pattern": regex, "reason": str}`` rules.
+        banned_patterns: Rules ``{"pattern": regex, "reason": str}``. A rule
+            may add ``globs`` (its own file scope in place of
+            ``source_globs``) and ``code_only`` (ignore matches that start
+            inside a string, template or regex literal).
         excluded_rel_paths: Exact relative POSIX paths (such as grader-owned
             ``hidden-tests/`` overlays) excluded from candidate scanning.
 
@@ -742,15 +733,7 @@ def evaluate_safety_gate(
     Space complexity:
         O(M + V).
     """
-    files: list[Path] = []
-    for pattern in source_globs:
-        for p in sorted(workdir.glob(pattern)):
-            if not p.is_file():
-                continue
-            if p.relative_to(workdir).as_posix() in excluded_rel_paths:
-                continue
-            files.append(p)
-
+    files = _glob_files(workdir, source_globs, excluded_rel_paths)
     if not files:
         return GateResult(
             status="FAIL",
@@ -759,21 +742,22 @@ def evaluate_safety_gate(
             evidence=f"no candidate source files matched {source_globs}",
         )
 
-    violations: list[str] = []
-    for path in files:
-        raw_text = path.read_text(encoding="utf-8", errors="replace")
-        stripped = strip_comments_for_safety(path, raw_text)
-        rel = path.relative_to(workdir).as_posix()
-        for rule in banned_patterns:
-            pat = rule["pattern"]
-            target_text = (
-                raw_text
-                if any(marker in pat for marker in COMMENT_DIRECTIVE_MARKERS)
-                else stripped
-            )
-            if re.search(pat, target_text):
-                violations.append(f"{rel}: {rule['reason']} ({pat})")
+    rules_by_file: dict[Path, list[Mapping[str, object]]] = {p: [] for p in files}
+    for rule in banned_patterns:
+        globs = rule.get("globs")
+        scope = (
+            _glob_files(workdir, [str(g) for g in globs], excluded_rel_paths)
+            if isinstance(globs, list)
+            else files
+        )
+        for path in scope:
+            rules_by_file.setdefault(path, []).append(rule)
 
+    violations = [
+        f"{path.relative_to(workdir).as_posix()}: {violation}"
+        for path, rules in rules_by_file.items()
+        for violation in _file_violations(path, rules)
+    ]
     if violations:
         return GateResult(
             status="FAIL",
@@ -1049,6 +1033,7 @@ def evaluate_hygiene_gate(
     source_globs: list[str],
     tamper_issues: list[str],
     *,
+    locked_files: Sequence[str] = (),
     ignored_files: int = 0,
 ) -> GateResult:
     """Run mechanical ``G6_hygiene`` checks for locked files, required files, and stubs.
@@ -1056,9 +1041,11 @@ def evaluate_hygiene_gate(
     Args:
         workdir: Staged submission workspace.
         required_files: Paths that must exist in the submission.
-        source_globs: Globs scanned for unfinished stub markers.
+        source_globs: Globs scanned, with ``required_files``, for unfinished
+            stub markers.
         tamper_issues: Locked-file tampering and integrity violations found
             before staging.
+        locked_files: Grader-owned scaffold files, left out of the stub scan.
         ignored_files: Count of submission files outside the graded scope.
 
     Returns:
@@ -1078,13 +1065,16 @@ def evaluate_hygiene_gate(
         if not (workdir / rel).is_file():
             issues.append(f"missing required file: {rel}")
 
+    scanned = {workdir / rel for rel in required_files}
     for pattern in source_globs:
-        for path in sorted(workdir.glob(pattern)):
-            if not path.is_file():
-                continue
-            text = path.read_text(encoding="utf-8", errors="replace")
-            if STUB_PATTERN.search(text):
-                issues.append(f"unfinished stub marker in {path.relative_to(workdir)}")
+        scanned.update(workdir.glob(pattern))
+    locked = frozenset(locked_files)
+    for path in sorted(scanned):
+        rel = path.relative_to(workdir).as_posix()
+        if rel in locked or not path.is_file():
+            continue
+        if STUB_PATTERN.search(path.read_text(encoding="utf-8", errors="replace")):
+            issues.append(f"unfinished stub marker in {rel}")
 
     scope_note = f"ignored {ignored_files} non-submission file(s)"
     if issues:
@@ -1812,11 +1802,7 @@ def grade_submission(
 
         raw_banned = manifest.get("banned_patterns", [])
         banned = (
-            [
-                {"pattern": str(r["pattern"]), "reason": str(r["reason"])}
-                for r in raw_banned
-                if isinstance(r, dict)
-            ]
+            [r for r in raw_banned if isinstance(r, dict)]
             if isinstance(raw_banned, list)
             else []
         )
@@ -1828,6 +1814,7 @@ def grade_submission(
             required_files,
             source_globs,
             tamper_issues,
+            locked_files=locked_files,
             ignored_files=ignored_files,
         )
 

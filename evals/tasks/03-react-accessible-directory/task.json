@@ -51,6 +51,10 @@
     {
       "pattern": "!important",
       "reason": "!important escalation prohibited"
+    },
+    {
+      "pattern": "@ts-ignore",
+      "reason": "@ts-ignore prohibited"
     }
   ],
   "gates": {

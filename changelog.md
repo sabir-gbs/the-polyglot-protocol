@@ -133,6 +133,13 @@ remediation PRD.
   `:`), review rows carry `builder_model_id`, the report shows every section per
   model, and `measure-submission.py --run-dir --overwrite` re-measures cleanly.
   Old model-less folders are used only when one model can own them.
+- `HIGH-04`: the G5 scan lexes each language properly, so a comment marker in a
+  JavaScript regex, a C++ raw string or a Python f-string no longer hides code,
+  nested Rust comments and `pub(crate)` test modules no longer fail it, and a
+  file that cannot be lexed is scanned whole. Task 18 catches every package
+  import form and `createRequire` and ignores prose in literals. Added the
+  missing rules to tasks 03, 05, 08 (`TestMain` in any Go file), 10b and 12.
+  The G6 stub scan covers required and source files, except locked ones.
 
 ## Unreleased: protocol uplift benchmark
 

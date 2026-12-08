@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import fnmatch
 import json
 import random
@@ -433,8 +434,8 @@ class _Lexer:
             return True
         return False
 
-    def line_comment(self) -> None:
-        """Drop a comment that runs to the end of the line."""
+    def line_end(self) -> int:
+        """Return where the line comment that starts at ``i`` ends."""
         end = self.src.find("\n", self.i)
         # In C and C++ a backslash at the end of the line continues the comment.
         while (
@@ -444,8 +445,11 @@ class _Lexer:
         ):
             end = self.src.find("\n", end + 1)
         end = len(self.src) if end < 0 else end
-        if self.src[:end].endswith("\r"):
-            end -= 1
+        return end - 1 if self.src[:end].endswith("\r") else end
+
+    def line_comment(self) -> None:
+        """Drop a comment that runs to the end of the line."""
+        end = self.line_end()
         if self.keep_comment(end):
             return
         self.i = end
@@ -466,7 +470,11 @@ class _Lexer:
     def block_end(self) -> int:
         """Return the index just past the block comment that starts at ``i``."""
         if not self.d.nested:
-            return self.find("*/", self.i + 2, "block comment") + 2
+            end = self.find("*/", self.i + 2, "block comment") + 2
+            if self.d.sql and self.src.find("/*", self.i + 2, end) >= 0:
+                msg = "nested block comment: SQL engines disagree where it ends"
+                raise StripError(msg)
+            return end
         depth, index = 0, self.i
         while True:
             opener = self.src.find("/*", index)
@@ -481,9 +489,6 @@ class _Lexer:
     def block_comment(self) -> None:
         """Drop a ``/* */`` comment, keeping lines and tokens apart."""
         end = self.block_end()
-        if self.d.sql and self.src.find("/*", self.i + 2, end) >= 0:
-            msg = "nested block comment: SQL engines disagree where it ends"
-            raise StripError(msg)
         if self.keep_comment(end):
             return
         spans_lines = "\n" in self.src[self.i : end]
@@ -873,6 +878,68 @@ class _Lexer:
                 self.take(end, literal=True)
         msg = "unterminated JSX element"
         raise StripError(msg)
+
+
+class _Blanker(_Lexer):
+    """Turn comments into spaces, so every offset in the source still holds."""
+
+    def blank(self, end: int) -> None:
+        """Emit spaces and newlines in place of the source up to ``end``."""
+        self.emit(re.sub(r"[^\n]", " ", self.src[self.i : end]))
+        self.i = end
+
+    def line_comment(self) -> None:
+        """Blank a comment that runs to the end of the line."""
+        self.blank(self.line_end())
+
+    def block_comment(self) -> None:
+        """Blank a ``/* */`` comment."""
+        self.blank(self.block_end())
+
+    def dollar_quoted(self) -> bool:
+        """Blank comments inside a PostgreSQL function body too."""
+        if not super().dollar_quoted():
+            return False
+        quoted = self.out.pop()
+        self.mask.pop()
+        tag = quoted[: quoted.index("$", 1) + 1]
+        body = quoted[len(tag) : -len(tag)]
+        # A body in another language may not lex as SQL; it then stays whole.
+        with contextlib.suppress(StripError):
+            body = _Blanker(body, self.d).run()[0]
+        self.emit(tag + body + tag, literal=True)
+        return True
+
+
+def blank_comments(name: str, text: str) -> tuple[str, str]:
+    """Blank comments in place, for scanners that report on real code.
+
+    Args:
+        name: File name; its suffix selects the language.
+        text: File contents.
+
+    Returns:
+        ``(code, mask)``, each as long as ``text``. ``code`` keeps string
+        literals; ``mask`` also hides their contents as ``_``. A file type
+        without a dialect comes back unchanged in both.
+
+    Raises:
+        StripError: If the file cannot be lexed.
+
+    Time complexity:
+        O(N) for N characters.
+
+    Space complexity:
+        O(N).
+    """
+    dialect = DIALECTS.get(Path(name).suffix.lower())
+    if dialect is None:
+        return text, text
+    try:
+        return _Blanker(text, dialect).run()
+    except RecursionError as error:
+        msg = "too deeply nested to lex"
+        raise StripError(msg) from error
 
 
 def _would_join(before: str, after: str) -> bool:

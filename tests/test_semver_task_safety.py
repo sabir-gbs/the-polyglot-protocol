@@ -41,6 +41,15 @@ def _scan(tmp_path: Path, source: str) -> str:
         'import type { SemVer } from "./types.ts";\nexport type { SemVer };\n',
         'export * from "./types.ts";\n',
         "export const parts = Array.from('1.2.3');\n",
+        'export const msg = `foo / bar import("semver")`;\n',
+        'const p = "a/b"; const msg = "do not call import(pkg)";\n',
+        'export const hint = "never require(\\"semver\\") here";\n',
+        'export const note = "createRequire is banned";\n',
+        'export const re = / from "semver"/;\n',
+        'export const doc = `\nimport x from "semver"\n`;\n',
+        'export const path = await import("node:path");\n',
+        'export const local = await import("./parse.ts");\n',
+        '// import { b } from "semver";\nexport const a = 1;\n',
     ],
 )
 def test_string_literals_and_local_imports_pass_g5(tmp_path: Path, source: str) -> None:
@@ -59,6 +68,16 @@ def test_string_literals_and_local_imports_pass_g5(tmp_path: Path, source: str) 
         'import "reflect-metadata";\n',
         'export async function load() {\n  return await import("semver");\n}\n',
         'const sv = require("semver");\n',
+        'import { a } from "./x.ts"; import { b } from "semver";\n',
+        'export const a = 1; export * from "semver";\n',
+        'import { "satisfies" as ok } from "semver";\n',
+        'import { createRequire } from "node:module";\nexport { createRequire };\n',
+        'import * as m from "node:module";\n'
+        'export const sv = m.createRequire(import.meta.url)("semver");\n',
+        'import sv from "../node_modules/semver/index.js";\n',
+        'const p = "a/b"; const sv = await import("semver");\n',
+        'export const v = `${(await import("semver")).valid}`;\n',
+        'export const sv = await import(/* c */ "semver");\n',
     ],
 )
 def test_package_imports_fail_g5(tmp_path: Path, source: str) -> None:

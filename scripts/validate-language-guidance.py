@@ -633,6 +633,20 @@ def _validate_manifest_gates(task_id: str, raw_gates: object) -> list[str]:
     return errors
 
 
+def _validate_rule_scope(task_id: str, rule: dict[str, object]) -> list[str]:
+    """Reject unknown or malformed rule keys; a typo would weaken the rule."""
+    errors = [
+        f"eval task {task_id}: unknown banned_pattern key: {key}"
+        for key in sorted(set(rule) - {"pattern", "reason", "globs", "code_only"})
+    ]
+    globs = rule.get("globs", ["unset"])
+    if not isinstance(globs, list) or not globs:
+        errors.append(f"eval task {task_id}: globs must be a non-empty list")
+    if not isinstance(rule.get("code_only", False), bool):
+        errors.append(f"eval task {task_id}: code_only must be a boolean")
+    return errors
+
+
 def _validate_banned_patterns(task_id: str, raw_patterns: object) -> list[str]:
     """Validate ``banned_patterns`` list items and compile every regex."""
     if not isinstance(raw_patterns, list):
@@ -640,6 +654,7 @@ def _validate_banned_patterns(task_id: str, raw_patterns: object) -> list[str]:
     errors: list[str] = []
     for entry in raw_patterns:
         if isinstance(entry, dict):
+            errors.extend(_validate_rule_scope(task_id, entry))
             pat = entry.get("pattern")
             reason = entry.get("reason")
             if not isinstance(reason, str) or not reason.strip():

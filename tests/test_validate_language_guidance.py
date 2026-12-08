@@ -193,3 +193,22 @@ def test_edge_case_protocol_doc_is_required(tmp_path: Path) -> None:
 
     errors: list[str] = vlg.validate_language_guidance(tmp_path)
     assert any("edge-case-protocol.md" in err for err in errors)
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        ({"glob": ["*.go"]}, "unknown banned_pattern key"),
+        ({"globs": "*.go"}, "globs must be a non-empty list"),
+        ({"globs": []}, "globs must be a non-empty list"),
+        ({"code_only": "yes"}, "code_only must be a boolean"),
+    ],
+)
+def test_misspelled_banned_pattern_scope_is_rejected(
+    extra: dict[str, object], message: str
+) -> None:
+    rule: dict[str, object] = {"pattern": "x", "reason": "no x", **extra}
+
+    errors: list[str] = vlg._validate_banned_patterns("08-go-worker-pool", [rule])
+
+    assert any(message in err for err in errors), errors

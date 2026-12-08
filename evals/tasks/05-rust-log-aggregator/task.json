@@ -22,7 +22,12 @@
     "cargo clippy --lib -- -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::indexing_slicing",
     "cargo test --all-targets && cargo test --doc"
   ],
-  "banned_patterns": [],
+  "banned_patterns": [
+    {
+      "pattern": "\\bunsafe\\b",
+      "reason": "unsafe prohibited"
+    }
+  ],
   "gates": {
     "G1_build": {
       "applicable": true,

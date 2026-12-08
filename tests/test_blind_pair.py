@@ -776,3 +776,22 @@ def test_a_file_that_cannot_be_stripped_puts_both_sides_in_standard_mode(
     assert "a.c" in json.dumps(mapping["strip_errors"])
     for side in ("A", "B"):
         assert "// c" in (out / side / "a.c").read_text(encoding="utf-8")
+
+
+def test_blanking_comments_keeps_every_offset_in_the_task_sources() -> None:
+    sources = [
+        path
+        for kind in ("reference", "faulty", "scaffold")
+        for path in sorted(REPO_ROOT.glob(f"evals/tasks/*/{kind}/**/*"))
+        if path.is_file()
+        and "node_modules" not in path.parts
+        and path.suffix in blind.DIALECTS
+    ]
+    assert len(sources) > 40
+
+    for path in sources:
+        text = path.read_text(encoding="utf-8")
+        code, mask = blind.blank_comments(path.name, text)
+        for view in (code, mask):
+            assert len(view) == len(text), path
+            assert view.count("\n") == text.count("\n"), path
