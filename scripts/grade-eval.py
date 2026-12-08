@@ -1578,6 +1578,40 @@ def _validate_record_bounds(record: dict[str, object]) -> list[str]:
     return errors
 
 
+def _validate_identity(record: dict[str, object]) -> list[str]:
+    """Validate the names, seed, pair id, and loaded files of a record."""
+    errors: list[str] = []
+    for key in ("harness_version", "task_id", "model_id", "provider"):
+        value = record.get(key)
+        if not isinstance(value, str) or not value:
+            errors.append(f"{key} must be a non-empty string")
+    if not isinstance(record.get("pair_id"), str | None):
+        errors.append("pair_id must be a string or null")
+    seed = record.get("seed")
+    if isinstance(seed, bool) or not isinstance(seed, int | None):
+        errors.append("seed must be an integer or null")
+    loaded = record.get("loaded_files")
+    if not isinstance(loaded, list) or not all(isinstance(f, str) for f in loaded):
+        errors.append("loaded_files must be a list of strings")
+    return errors
+
+
+def _validate_gate_counts(record: dict[str, object]) -> list[str]:
+    """Check ``passed_gates`` and ``applicable_gates`` against the gates."""
+    gates = record.get("gates")
+    if not isinstance(gates, dict):
+        return []  # _validate_gate_objects reports it
+    statuses = [g.get("status") for g in gates.values() if isinstance(g, dict)]
+    errors: list[str] = []
+    for key, count in (
+        ("passed_gates", statuses.count("PASS")),
+        ("applicable_gates", sum(status != "N/A" for status in statuses)),
+    ):
+        if record.get(key) != count:
+            errors.append(f"{key} is {record.get(key)!r} but the gates give {count}")
+    return errors
+
+
 def _is_count(value: object) -> TypeGuard[int]:
     """Return True for a non-negative int that is not a bool."""
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
@@ -1672,7 +1706,9 @@ def validate_record_invariants(record: EvalRecord | dict[str, object]) -> list[s
         errors.append(f"unexpected additionalProperties: {extra}")
     errors.extend(_validate_record_hashes_and_enums(rec))
     errors.extend(_validate_record_bounds(rec))
+    errors.extend(_validate_identity(rec))
     errors.extend(_validate_gate_objects(rec.get("gates")))
+    errors.extend(_validate_gate_counts(rec))
     errors.extend(_validate_usage(rec.get("usage")))
     errors.extend(_validate_edge_cases(rec.get("edge_cases")))
     errors.extend(_validate_calibration(rec))
@@ -2196,6 +2232,17 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _load_context(parser: argparse.ArgumentParser, path: Path) -> dict[str, object]:
+    """Read the ``--context-file`` JSON object, or exit 2 saying why not."""
+    try:
+        context: object = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        parser.error(f"--context-file {path}: {exc}")
+    if not isinstance(context, dict):
+        parser.error(f"--context-file {path}: not a JSON object")
+    return context
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point for ``grade-eval.py``."""
     parser = build_parser()
@@ -2221,12 +2268,14 @@ def main(argv: list[str] | None = None) -> int:
 
     loaded_files: list[str] | None = None
     instr_hash: str | None = None
-    if args.context_file is not None and args.context_file.is_file():
-        ctx = json.loads(args.context_file.read_text(encoding="utf-8"))
-        if isinstance(ctx.get("loaded_files"), list):
-            loaded_files = [str(x) for x in ctx["loaded_files"]]
-        if isinstance(ctx.get("instructions_sha256"), str):
-            instr_hash = ctx["instructions_sha256"]
+    if args.context_file is not None:
+        ctx = _load_context(parser, args.context_file)
+        files = ctx.get("loaded_files")
+        if isinstance(files, list):
+            loaded_files = [str(x) for x in files]
+        digest = ctx.get("instructions_sha256")
+        if isinstance(digest, str):
+            instr_hash = digest
 
     task_dir = EVALS_DIR / args.task
     record = grade_submission(
@@ -2249,8 +2298,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     schema_errors = validate_record_invariants(record)
     if schema_errors:
-        msg = f"error: refusing to emit schema-invalid record: {schema_errors}"
-        raise SystemExit(msg)
+        print(
+            f"error: refusing to emit schema-invalid record: {schema_errors}",
+            file=sys.stderr,
+        )
+        return 2
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         with args.out.open("a", encoding="utf-8") as fh:

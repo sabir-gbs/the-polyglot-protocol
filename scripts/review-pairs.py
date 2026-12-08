@@ -2456,6 +2456,15 @@ def dry_run_pair(ctx: ReviewContext, pair: Pair) -> None:
 # --------------------------------------------------------------------------- #
 
 
+def _positive_int(text: str) -> int:
+    """Parse an argparse value that must be a whole number of at least 1."""
+    value = int(text)
+    if value < 1:
+        msg = f"must be at least 1, got {value}"
+        raise argparse.ArgumentTypeError(msg)
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the ``review-pairs.py`` argument parser."""
     parser = argparse.ArgumentParser(
@@ -2499,7 +2508,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--tasks-dir", type=Path, default=DEFAULT_TASKS_DIR)
-    parser.add_argument("--timeout-seconds", type=int, default=1800)
+    parser.add_argument("--timeout-seconds", type=_positive_int, default=1800)
     parser.add_argument(
         "--unknown-call-usd",
         type=float,
@@ -2699,8 +2708,12 @@ def main(argv: list[str] | None = None, *, blind_pair_fn: BlindFn | None = None)
         print(f"ERROR {error}", file=sys.stderr)
         return 2
     if args.dry_run:
-        for pair in pairs:
-            dry_run_pair(ctx, pair)
+        try:
+            for pair in pairs:
+                dry_run_pair(ctx, pair)
+        except (OSError, RuntimeError) as error:
+            print(f"ERROR {error}", file=sys.stderr)
+            return 2
         return 0
     return _review_all(ctx, pairs)
 

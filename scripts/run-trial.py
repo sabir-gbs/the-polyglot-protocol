@@ -1799,6 +1799,15 @@ def run_single_trial(
         return last_record
 
 
+def _positive_int(text: str) -> int:
+    """Parse an argparse value that must be a whole number of at least 1."""
+    value = int(text)
+    if value < 1:
+        msg = f"must be at least 1, got {value}"
+        raise argparse.ArgumentTypeError(msg)
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build CLI argument parser for ``run-trial.py``."""
     parser = argparse.ArgumentParser(
@@ -1843,7 +1852,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--agent-timeout-seconds",
-        type=int,
+        type=_positive_int,
         default=DEFAULT_AGENT_TIMEOUT_S,
         help=f"wall-clock limit per agent attempt (default: {DEFAULT_AGENT_TIMEOUT_S})",
     )
@@ -1858,6 +1867,20 @@ def build_parser() -> argparse.ArgumentParser:
         default="full",
         help="what the baseline arms' GATES.md says (default: full)",
     )
+    parser.add_argument(
+        "--max-repairs",
+        type=int,
+        choices=tuple(range(MAX_REPAIRS + 1)),
+        default=MAX_REPAIRS,
+        help=f"repair attempts after the first (default: {MAX_REPAIRS})",
+    )
+    parser.add_argument(
+        "--keep-workspace",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="copy the finished workspace to DIR (must not exist)",
+    )
     parser.add_argument("--out", type=Path, help="JSONL file to append trial record")
     return parser
 
@@ -1866,6 +1889,9 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entry point for ``run-trial.py``."""
     parser = build_parser()
     args = parser.parse_args(argv)
+    if not (ROOT / "evals" / "tasks" / args.task / "task.json").is_file():
+        print(f"error: unknown task: {args.task}", file=sys.stderr)
+        return 2
     try:
         record = run_single_trial(
             args.task,
@@ -1884,12 +1910,18 @@ def main(argv: list[str] | None = None) -> int:
             agent_timeout_seconds=args.agent_timeout_seconds,
             effort=args.effort,
             baseline_gates_mode=args.baseline_gates_mode,
+            max_repairs=args.max_repairs,
+            keep_workspace=args.keep_workspace,
             root=ROOT,
         )
     except TrialCrashedError as exc:
         # Show the spend so a crashed trial's cost is never invisible.
         print(f"{exc}\ncrashed trial usage: {json.dumps(exc.usage)}", file=sys.stderr)
         return 1
+    except (OSError, ValueError) as exc:
+        # Bad input found before any builder call (unknown task, say).
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         with args.out.open("a", encoding="utf-8") as fh:

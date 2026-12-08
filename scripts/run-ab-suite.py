@@ -14,6 +14,7 @@ import importlib.util
 import json
 import random
 import sys
+from collections import Counter
 from pathlib import Path
 from types import ModuleType
 
@@ -74,6 +75,54 @@ def build_schedule(
             for arm in pair_arms:
                 schedule.append((task_id, arm, seed, pair_id))
     return schedule
+
+
+def _check_schedule(tasks: list[str], arms: list[str], seeds: list[int]) -> None:
+    """Refuse a value listed twice: it would run the same trial again.
+
+    Raises:
+        ValueError: Naming the flag and the repeated values.
+    """
+    listed: tuple[tuple[str, list[str]], ...] = (
+        ("--tasks", tasks),
+        ("--arms", arms),
+        ("--seeds", [str(seed) for seed in seeds]),
+    )
+    for flag, values in listed:
+        repeated = sorted(v for v, n in Counter(values).items() if n > 1)
+        if repeated:
+            msg = f"{flag} lists {', '.join(repeated)} more than once"
+            raise ValueError(msg)
+
+
+def _check_append(
+    out_path: Path | None, schedule: list[tuple[str, str, int, str]], model_id: str
+) -> None:
+    """Refuse to append a trial that ``out_path`` already records.
+
+    Raises:
+        ValueError: Naming the first recorded trial, or if a line of
+            ``out_path`` is not a JSON object.
+    """
+    if out_path is None or not out_path.is_file():
+        return
+    done: set[tuple[object, object, object]] = set()
+    for line in out_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        row: object = json.loads(line)
+        if not isinstance(row, dict):
+            msg = f"{out_path}: a line is not a JSON object"
+            raise ValueError(msg)
+        if row.get("model_id") == model_id:
+            done.add((row.get("task_id"), row.get("seed"), row.get("arm")))
+    for task_id, arm, seed, _ in schedule:
+        if (task_id, seed, arm) in done:
+            msg = (
+                f"--append: {out_path} already has {task_id} seed {seed} {arm} "
+                f"for {model_id}; drop it from the schedule or use a new --out"
+            )
+            raise ValueError(msg)
 
 
 def crashed_trials_path(out_path: Path) -> Path:
@@ -425,6 +474,8 @@ def run_ab_suite(
             "file or pass --append to add to it"
         )
         raise FileExistsError(msg)
+    _check_schedule(tasks, arms, seeds)
+    _check_append(out_path, build_schedule(tasks, arms, seeds), model_id)
     trial_mod = _load_sibling("run-trial.py", root)
     _require_containment(trial_mod, isolation, docker_image, allow_host_repo_access)
     analyzer_mod = _load_sibling("analyze-results.py", root)
@@ -527,6 +578,15 @@ def run_ab_suite(
     return summary
 
 
+def _positive_int(text: str) -> int:
+    """Parse an argparse value that must be a whole number of at least 1."""
+    value = int(text)
+    if value < 1:
+        msg = f"must be at least 1, got {value}"
+        raise argparse.ArgumentTypeError(msg)
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build CLI argument parser for ``run-ab-suite.py``."""
     parser = argparse.ArgumentParser(
@@ -587,13 +647,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument(
+        "--shuffle-seed",
+        type=int,
+        default=42,
+        help="seed for the arm order inside each pair (default: 42)",
+    )
+    parser.add_argument(
         "--append",
         action="store_true",
         help="add records to an existing non-empty --out file instead of refusing",
     )
     parser.add_argument(
         "--agent-timeout-seconds",
-        type=int,
+        type=_positive_int,
         default=DEFAULT_AGENT_TIMEOUT_S,
         help=f"wall-clock limit per agent attempt (default: {DEFAULT_AGENT_TIMEOUT_S})",
     )
@@ -658,7 +724,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         summary = _run_from_args(args)
     except FileExistsError as exc:
-        print(exc)
+        print(exc, file=sys.stderr)
         return 2
     except BudgetReachedError as exc:
         print(f"STOP {exc}", file=sys.stderr)
@@ -697,6 +763,7 @@ def _run_from_args(args: argparse.Namespace) -> dict[str, object]:
         temperature=args.temperature,
         max_output_tokens=args.max_output_tokens,
         out_path=args.out,
+        shuffle_seed=args.shuffle_seed,
         docker_image=args.docker_image,
         docker_network=args.docker_network,
         isolation=args.isolation,

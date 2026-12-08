@@ -924,6 +924,27 @@ def _load_paths() -> ModuleType:
 _paths = _load_paths()
 
 
+def _check_trial_record(record: object, where: str) -> None:
+    """Require the fields a measurement row is keyed by.
+
+    Raises:
+        ValueError: If ``task_id`` or ``pair_id`` is missing or blank, or
+            ``seed`` is not an integer or null.
+    """
+    if not isinstance(record, dict):
+        msg = f"{where}: not a JSON object"
+        raise ValueError(msg)
+    for key in ("task_id", "pair_id"):
+        value = record.get(key)
+        if not isinstance(value, str) or not value.strip():
+            msg = f"{where}: needs a non-empty {key}"
+            raise ValueError(msg)
+    seed = record.get("seed")
+    if isinstance(seed, bool) or not isinstance(seed, int | None):
+        msg = f"{where}: seed must be an integer or null, got {seed!r}"
+        raise ValueError(msg)
+
+
 def measure_run_dir(
     run_dir: Path,
     tasks_dir: Path,
@@ -960,6 +981,9 @@ def measure_run_dir(
     seen = set(done or ())
     text = (run_dir / "records.jsonl").read_text(encoding="utf-8")
     records = [json.loads(line) for line in text.splitlines() if line.strip()]
+    # Check every row first, so a bad one stops the run before any work.
+    for number, record in enumerate(records, start=1):
+        _check_trial_record(record, f"{run_dir / 'records.jsonl'} record {number}")
     for record in records:
         key = _trial_key(record)
         if key in seen:
@@ -1091,14 +1115,21 @@ def main(argv: list[str] | None = None) -> int:
             print(f"missing records.jsonl in {args.run_dir}", file=sys.stderr)
             return 2
         out: Path = args.out or args.run_dir / "measurements.jsonl"
-        done = set() if args.overwrite else measured_trials(out)
-        records = measure_run_dir(args.run_dir, tasks_dir, done)
+        try:
+            done = set() if args.overwrite else measured_trials(out)
+            records = measure_run_dir(args.run_dir, tasks_dir, done)
+        except (OSError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     else:
         needed = ("task", "submission", "arm", "pair_id", "seed", "model_id", "out")
         missing = [name for name in needed if getattr(args, name) is None]
         if missing:
             flags = ", ".join("--" + name.replace("_", "-") for name in missing)
             print(f"missing required arguments: {flags}", file=sys.stderr)
+            return 2
+        if not args.pair_id.strip():
+            print("--pair-id must not be blank", file=sys.stderr)
             return 2
         task_dir = tasks_dir / args.task
         if not (task_dir / "task.json").is_file():

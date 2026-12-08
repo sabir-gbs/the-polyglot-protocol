@@ -982,6 +982,42 @@ def test_spend_ledger_records_how_long_each_call_took(harness: Harness) -> None:
     assert all(isinstance(d, float) and d > 0 for d in durations), durations
 
 
+def _review_subprocess(
+    harness: Harness, *extra: str
+) -> subprocess.CompletedProcess[str]:
+    """Run the real script; the harness's stub CLIs stay first on ``PATH``."""
+    return subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "review-pairs.py"),
+            *("--run-dir", str(harness.run_dir), "--profile", str(PROFILE)),
+            *("--tasks-dir", str(harness.tasks_dir), "--budget-usd", "50", *extra),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+
+def test_review_cli_rejects_a_zero_timeout(harness: Harness) -> None:
+    done = _review_subprocess(harness, "--timeout-seconds", "0", "--dry-run")
+    assert done.returncode == 2, done.stderr
+    assert "must be at least 1" in done.stderr
+    assert "Traceback" not in done.stderr
+
+
+def test_review_dry_run_reports_a_file_error_without_a_traceback(
+    harness: Harness,
+) -> None:
+    (harness.run_dir / "blind").write_text("a file where the folder goes")
+    done = _review_subprocess(harness, "--dry-run")
+    assert done.returncode == 2, done.stderr
+    assert done.stderr.rstrip().splitlines()[-1].startswith("ERROR "), done.stderr
+    assert "Traceback" not in done.stderr
+    assert harness.calls() == []
+
+
 def test_missing_codex_rate_flags_exit_2_unless_dry_run(harness: Harness) -> None:
     assert harness.run(rates=False) == 2
     assert harness.calls() == []

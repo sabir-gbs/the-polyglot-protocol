@@ -192,6 +192,13 @@ remediation PRD.
   states that temperature was not controlled, adds mean cost per run and per
   call and wall-clock time per stage, takes `--headline-note`, and lists
   one-sided measurements. A KPI missing from any repeat fails the command.
+- `MED-05`: the eval CLIs reject bad input with exit 2 and a message on
+  stderr, before any builder or reviewer runs: repeated tasks, seeds or arms,
+  `--append` onto recorded trials, zero timeouts, unknown tasks, a missing
+  `--context-file`, and trial records without a pair or task id. The record
+  validator covers every schema field and checks the gate counts.
+  `run-trial.py` gains `--max-repairs` and `--keep-workspace`,
+  `run-ab-suite.py` gains `--shuffle-seed`.
 
 ## Unreleased: protocol uplift benchmark
 
