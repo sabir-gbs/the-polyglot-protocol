@@ -459,6 +459,14 @@ print or skew its own figures in other ways, for example by redirecting its
 output before the harness prints, so treat the measured numbers as checked
 against the known tricks, not against a hostile submission.
 
+For a task with `"uses_gpu": true` the jail also gets the NVIDIA device nodes,
+and `nvidia-smi` is sampled for the command's own processes. `gpu_mem_mib` is
+their peak memory. `gpu_time_ms` is the time their kernels were running,
+estimated from per-process utilisation (`nvidia-smi pmon`) and summed over
+devices; it is never wall-clock time, runs of a second or less are resolved only
+roughly, and a failed sample leaves it unrecorded. The grading jail does not
+expose a GPU yet, so a task whose tests need one cannot be graded.
+
 Rerunning the measure step skips trials that already have a row in
 `measurements.jsonl` and measures only new ones; delete a trial's rows to
 measure it again. Do not change `scripts/` or a task while builds run; the

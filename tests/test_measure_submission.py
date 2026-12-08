@@ -1029,3 +1029,130 @@ def test_verify_bench_accepts_preinstalled_node_modules(
     _preinstalled(tmp_path, "t")
     assert grader.run_verify_bench(evals, strict=True) == 0
     assert "t: c OK" in capsys.readouterr().out
+
+
+# --- GPU time: a stub nvidia-smi on PATH, run as a real subprocess ----------
+
+GPU_MARKER = "gpu-time-marker"
+# Answers both queries about the marked bench process, plus an unrelated pid 1.
+FAKE_SMI = """\
+import os, sys
+from pathlib import Path
+
+folder = Path(__file__).parent
+
+
+def marked():
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            argv = (entry / "cmdline").read_bytes().split(b"\\0")[:-1]
+        except OSError:
+            continue
+        if len(argv) == 3 and argv[1] == b"-c" and b"MARKER" in argv[2]:
+            if b"python" in argv[0].rsplit(b"/", 1)[-1]:
+                yield entry.name
+
+
+with (folder / "calls").open("a") as log:
+    log.write(sys.argv[1] + "\\n")
+if sys.argv[1] != "pmon":
+    for pid in marked():
+        print(f"{pid}, 256")
+    sys.exit(0)
+calls = (folder / "calls").read_text().split().count("pmon")
+mode = (folder / "mode").read_text()
+if mode == "broken" or (mode == "flaky" and calls == 3):
+    sys.exit(1)
+column = "mem" if mode == "no-sm-column" else "sm"
+print(f"# gpu         pid   type     {column}    enc    command")
+print("# Idx           #    C/G      %      %    name")
+for pid in marked():
+    print(f"    0   {pid}     C     {os.environ['FAKE_SM']}      -    python3")
+print("    0       1     C     90      -    other")
+print("    1       -     -      -      -    -")
+"""
+
+
+def fake_smi(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, mode: str = "ok", sm: int = 50
+) -> Path:
+    """Put a stub ``nvidia-smi`` first on ``PATH`` and return its call log."""
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    tool = folder / "nvidia-smi"
+    body = FAKE_SMI.replace("MARKER", GPU_MARKER)
+    tool.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+    tool.chmod(0o755)
+    (folder / "mode").write_text(mode, encoding="utf-8")
+    monkeypatch.setenv("PATH", f"{folder}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_SM", str(sm))
+    return folder / "calls"
+
+
+def gpu_bench(tmp_path: Path, *, uses_gpu: bool = True) -> dict[str, Any]:
+    code = f"import time; time.sleep(1.2)  # {GPU_MARKER}"
+    task_dir, sub = make_task(tmp_path, [cmd(code)], repeats=1, uses_gpu=uses_gpu)
+    (rec,) = run(task_dir, sub)
+    assert rec["status"] == "OK", rec["error"]
+    return rec
+
+
+def test_gpu_time_is_the_busy_share_of_the_sampled_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_smi(tmp_path, monkeypatch, sm=50)
+    rec = gpu_bench(tmp_path)
+    assert rec["error"] is None
+    assert rec["gpu_mem_mib"]["median"] == 256.0
+    # Half busy for about 1.2 s. The other process's 90% must not count.
+    busy = rec["gpu_time_ms"]["median"]
+    assert 250.0 < busy < 900.0
+    assert busy < rec["wall_s"]["median"] * 1000 * 0.75
+
+
+def test_idle_gpu_process_has_zero_gpu_time_not_wall_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_smi(tmp_path, monkeypatch, sm=0)
+    rec = gpu_bench(tmp_path)
+    assert rec["gpu_time_ms"] == {"median": 0.0, "min": 0.0, "max": 0.0}
+
+
+@pytest.mark.parametrize("mode", ["broken", "flaky", "no-sm-column"])
+def test_unreadable_or_partial_utilization_records_no_gpu_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    fake_smi(tmp_path, monkeypatch, mode=mode)
+    rec = gpu_bench(tmp_path)
+    assert rec["gpu_time_ms"] is None
+    assert rec["gpu_mem_mib"]["median"] == 256.0
+    assert "gpu_time_ms not recorded" in str(rec["error"])
+    assert "gpu_mem_mib not recorded" not in str(rec["error"])
+
+
+def test_task_without_a_gpu_has_no_gpu_time_and_no_queries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = fake_smi(tmp_path, monkeypatch)
+    rec = gpu_bench(tmp_path, uses_gpu=False)
+    assert rec["gpu_time_ms"] is None
+    assert not calls.exists()
+
+
+@pytest.mark.parametrize("uses_gpu", [True, False])
+def test_gpu_devices_are_visible_only_to_gpu_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, uses_gpu: bool
+) -> None:
+    device = tmp_path / "dev" / "nvidia0"
+    device.parent.mkdir()
+    device.write_text("", encoding="utf-8")
+    fake_smi(tmp_path, monkeypatch)
+    monkeypatch.setattr(ms, "GPU_DEVICE_DIR", device.parent)
+    # Without a jail every path is visible, so there is nothing to hide.
+    visible = uses_gpu or ms._jail.bwrap_path() is None
+    code = f"import os, sys; sys.exit(os.path.exists({str(device)!r}) != {visible})"
+    task_dir, sub = make_task(tmp_path, [cmd(code)], repeats=1, uses_gpu=uses_gpu)
+    (rec,) = run(task_dir, sub)
+    assert rec["status"] == "OK", rec["error"]

@@ -14,6 +14,12 @@ so a broken or forged run can never look fast. Commands get an allowlisted
 environment with a throwaway ``HOME`` and ``TMPDIR``: no API key, token, or
 other host secret reaches the code under test.
 
+For a ``uses_gpu`` task the jail also gets the NVIDIA device nodes, and
+``nvidia-smi`` is sampled for the command's own processes: ``gpu_mem_mib`` is
+their peak memory and ``gpu_time_ms`` the time their kernels were running,
+estimated from per-process utilisation and summed over devices. It is never
+wall-clock time; runs of a second or less are resolved only roughly.
+
 Usage:
     python3 scripts/measure-submission.py --task ID --submission DIR --arm ARM \\
         --pair-id P --seed N --model-id M --out FILE [--repeats-override N]
@@ -72,6 +78,7 @@ _grader = _load_sibling("grade-eval.py")
 EVALS_DIR = ROOT / "evals" / "tasks"
 DEFAULT_BUILD_TIMEOUT = 600
 GPU_SAMPLE_SECONDS = 0.2
+GPU_DEVICE_DIR = Path("/dev")
 KPI_PATTERN = re.compile(r"^KPI (\S+) (\S+) (\S+)\s*$")
 # The only host variables a measured command sees: locale, the tool search
 # path, and toolchain and GPU locations. Everything else (API keys, tokens,
@@ -103,6 +110,7 @@ GPU_QUERY = [
     "--query-compute-apps=pid,used_gpu_memory",
     "--format=csv,noheader,nounits",
 ]
+GPU_UTIL_QUERY = ["nvidia-smi", "pmon", "-c", "1", "-s", "u"]
 
 # Runs inside a fresh interpreter: start the command, wait, report rusage. It
 # hides itself from the command and signs its report with a token read from
@@ -227,13 +235,71 @@ def query_gpu_processes() -> dict[int, int] | None:
     return usage
 
 
-def _sample_gpu(root_pid: int, stop: threading.Event, peak: list[float]) -> None:
-    """Sample GPU memory for a process tree until ``stop`` is set.
+def query_gpu_utilization() -> dict[int, int] | None:
+    """Read how busy each process kept the GPUs from ``nvidia-smi pmon``.
+
+    Args:
+        None.
+
+    Returns:
+        Mapping of pid to percent of the last sampling period its kernels ran,
+        summed over devices, or ``None`` when ``pmon`` cannot be read.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(G) for G GPU processes.
+
+    Space complexity:
+        O(G).
+    """
+    try:
+        out = subprocess.run(  # noqa: S603
+            GPU_UTIL_QUERY, capture_output=True, text=True, timeout=10, check=False
+        )
+    except OSError, subprocess.SubprocessError:
+        return None
+    columns: list[str] = []
+    busy: dict[int, int] = {}
+    for line in out.stdout.splitlines():
+        if line.startswith("#"):
+            # The first comment line names the columns, which vary by driver.
+            columns = columns or line.lstrip("#").split()
+            continue
+        row = dict(zip(columns, line.split(), strict=False))
+        pid, percent = row.get("pid", ""), row.get("sm", "")
+        if pid.isdigit() and percent.isdigit():
+            busy[int(pid)] = busy.get(int(pid), 0) + min(int(percent), 100)
+    if out.returncode != 0 or not {"pid", "sm"} <= set(columns):
+        return None
+    return busy
+
+
+class _GpuUsage:
+    """GPU use seen for one process tree."""
+
+    def __init__(self) -> None:
+        self.peak_mib = 0.0
+        self.samples = 0
+        self.busy_ms = 0.0
+        self.busy_complete = True
+
+    def memory(self) -> float | None:
+        return self.peak_mib if self.samples else None
+
+    def time_ms(self) -> float | None:
+        # A total with a gap in it would read as less GPU work than was done.
+        return self.busy_ms if self.samples and self.busy_complete else None
+
+
+def _sample_gpu(root_pid: int, stop: threading.Event, usage: _GpuUsage) -> None:
+    """Sample GPU memory and busy time for a process tree until ``stop`` is set.
 
     Args:
         root_pid: Helper process id whose tree is watched.
         stop: Event that ends sampling.
-        peak: Two-item list: max MiB seen, and count of successful samples.
+        usage: Totals updated in place.
 
     Returns:
         None.
@@ -247,14 +313,24 @@ def _sample_gpu(root_pid: int, stop: threading.Event, peak: list[float]) -> None
     Space complexity:
         O(P).
     """
+    previous = time.monotonic()
     while True:
-        usage = query_gpu_processes()
-        if usage is None:
+        memory = query_gpu_processes()
+        if memory is None:
+            usage.busy_complete = False
             return
+        busy = query_gpu_utilization()
         tree = process_tree(root_pid)
-        total = sum(mib for pid, mib in usage.items() if pid in tree)
-        peak[0] = max(peak[0], float(total))
-        peak[1] += 1.0
+        now = time.monotonic()
+        total = sum(mib for pid, mib in memory.items() if pid in tree)
+        usage.peak_mib = max(usage.peak_mib, float(total))
+        usage.samples += 1
+        if busy is None:
+            usage.busy_complete = False
+        else:
+            percent = sum(share for pid, share in busy.items() if pid in tree)
+            usage.busy_ms += (now - previous) * 1000 * percent / 100
+        previous = now
         if stop.wait(GPU_SAMPLE_SECONDS):
             return
 
@@ -315,14 +391,15 @@ def run_once(
         command: Shell command to run.
         workdir: Working directory for the command.
         timeout: Wall-clock limit in seconds.
-        sample_gpu: Whether to sample GPU memory while the command runs.
+        sample_gpu: Whether the command may use the GPU, and to sample it.
         env: Environment for the helper and the command (see
             ``measure_env``); None inherits this process's environment.
         read_only: Shared folders the command may read.
 
     Returns:
         Dict with ``error`` (str or None) and, on success, ``wall``, ``cpu``,
-        ``rss``, ``stdout``, and ``gpu`` (MiB peak or None).
+        ``rss``, ``stdout``, ``gpu`` (MiB peak or None), and ``gpu_time_ms``
+        (busy milliseconds or None).
 
     Raises:
         None.
@@ -342,6 +419,7 @@ def run_once(
         env=command_env,
         writable=[workdir, *private],
         read_only=list(read_only),
+        devices=sorted(GPU_DEVICE_DIR.glob("nvidia*")) if sample_gpu else [],
     )
     token = secrets.token_hex(16)
     proc = subprocess.Popen(  # noqa: S603
@@ -354,11 +432,11 @@ def run_once(
         start_new_session=True,
     )
     stop = threading.Event()
-    peak = [0.0, 0.0]
+    usage = _GpuUsage()
     sampler: threading.Thread | None = None
     if sample_gpu:
         sampler = threading.Thread(
-            target=_sample_gpu, args=(proc.pid, stop, peak), daemon=True
+            target=_sample_gpu, args=(proc.pid, stop, usage), daemon=True
         )
         sampler.start()
     try:
@@ -382,7 +460,8 @@ def run_once(
         tail = str(info["stderr"]).strip()[-300:]
         return {"error": f"exit code {info['exit']}: {tail}"}
     info["error"] = None
-    info["gpu"] = peak[0] if peak[1] > 0 else None
+    info["gpu"] = usage.memory()
+    info["gpu_time_ms"] = usage.time_ms()
     return dict(info)
 
 
@@ -441,6 +520,7 @@ def _record(
         "cpu_s": None,
         "max_rss_kib": None,
         "gpu_mem_mib": None,
+        "gpu_time_ms": None,
         "kpis": {},
         "error": error,
     }
@@ -455,6 +535,26 @@ def _incomplete_kpi(kpi_values: dict[str, list[float]], repeats: int) -> str | N
         if len(values) != repeats:
             return f"KPI {kpi} appeared in {len(values)} of {repeats} repeats"
     return None
+
+
+def _num(value: object) -> float | None:
+    return float(value) if isinstance(value, (int, float)) else None
+
+
+def _gpu_stats(gpu: dict[str, list[float | None]]) -> dict[str, object]:
+    """Summarize each GPU metric that every repeat measured, and note the rest."""
+    tools = {"gpu_mem_mib": "nvidia-smi", "gpu_time_ms": "nvidia-smi pmon"}
+    stats: dict[str, object] = {}
+    notes: list[str] = []
+    for metric, values in gpu.items():
+        known = [value for value in values if value is not None]
+        if known and len(known) == len(values):
+            stats[metric] = summarize(known)
+        else:
+            notes.append(f"{tools[metric]} unavailable; {metric} not recorded")
+    if notes:
+        stats["error"] = "; ".join(notes)
+    return stats
 
 
 def _measure_command(
@@ -472,10 +572,9 @@ def _measure_command(
     walls: list[float] = []
     cpus: list[float] = []
     rss: list[float] = []
-    gpus: list[float] = []
+    gpu: dict[str, list[float | None]] = {"gpu_mem_mib": [], "gpu_time_ms": []}
     kpi_values: dict[str, list[float]] = {}
     units: dict[str, str] = {}
-    gpu_missing = False
     for index in range(1, repeats + 1):
         result = run_once(
             str(spec["command"]),
@@ -491,10 +590,8 @@ def _measure_command(
         cpus.append(float(str(result["cpu"])))
         rss.append(float(str(result["rss"])))
         if uses_gpu:
-            if result["gpu"] is None:
-                gpu_missing = True
-            else:
-                gpus.append(float(str(result["gpu"])))
+            gpu["gpu_mem_mib"].append(_num(result["gpu"]))
+            gpu["gpu_time_ms"].append(_num(result["gpu_time_ms"]))
         try:
             parsed = parse_kpis(str(result["stdout"]))
         except ValueError as err:
@@ -510,10 +607,8 @@ def _measure_command(
     record["wall_s"] = summarize(walls)
     record["cpu_s"] = summarize(cpus)
     record["max_rss_kib"] = summarize(rss)
-    if gpus and not gpu_missing:
-        record["gpu_mem_mib"] = summarize(gpus)
-    elif uses_gpu:
-        record["error"] = "nvidia-smi unavailable; gpu_mem_mib not recorded"
+    if uses_gpu:
+        record.update(_gpu_stats(gpu))
     record["kpis"] = {
         kpi: {"median": float(statistics.median(vals)), "unit": units[kpi]}
         for kpi, vals in kpi_values.items()

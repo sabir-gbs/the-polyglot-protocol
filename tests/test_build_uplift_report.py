@@ -1487,3 +1487,33 @@ def test_one_sided_measurement_is_listed_as_skipped(tmp_path: Path) -> None:
     )
     text = _build(run)
     assert "- t1 bench t1-s1: only treatment measured OK" in text
+
+
+def test_runtime_section_shows_gpu_time_beside_gpu_memory(tmp_path: Path) -> None:
+    run = _make_run(tmp_path)
+    rows = []
+    for arm, busy, mib in (("baseline", 40.0, 512.0), ("treatment", 25.0, 256.0)):
+        row = _measurement("t1", 1, arm, 1.0, 1000, 100.0)
+        row["gpu_time_ms"] = {"median": busy, "min": busy, "max": busy}
+        row["gpu_mem_mib"] = {"median": mib, "min": mib, "max": mib}
+        rows.append(row)
+    _write_jsonl(run / "measurements.jsonl", rows)
+    text = _build(run)
+    assert "| t1 | bench | gpu_time_ms | 1 | 40.00 | 25.00 | -15.00 |" in text
+    assert "| t1 | bench | gpu_mem_mib | 1 | 512.00 | 256.00 | -256.00 |" in text
+
+
+@pytest.mark.parametrize("bad", [-5.0, float("nan"), float("inf"), "40", None])
+def test_invalid_gpu_time_is_left_out_of_the_runtime_table(
+    tmp_path: Path, bad: object
+) -> None:
+    run = _make_run(tmp_path)
+    rows = []
+    for arm, busy in (("baseline", bad), ("treatment", 25.0)):
+        row = _measurement("t1", 1, arm, 1.0, 1000, 100.0)
+        row["gpu_time_ms"] = {"median": busy, "min": busy, "max": busy}
+        rows.append(row)
+    _write_jsonl(run / "measurements.jsonl", rows)
+    text = _build(run)
+    assert "| t1 | bench | cpu_s |" in text
+    assert "| t1 | bench | gpu_time_ms |" not in text

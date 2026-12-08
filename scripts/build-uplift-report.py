@@ -501,7 +501,7 @@ def _runtime_rows(
     if not both:
         return []
     metrics: list[tuple[str, dict[str, float]]] = []
-    for key in ("cpu_s", "wall_s", "max_rss_kib", "gpu_mem_mib"):
+    for key in ("cpu_s", "wall_s", "max_rss_kib", "gpu_time_ms", "gpu_mem_mib"):
         series = _metric_series(both, partial(_stat, key=key))
         if series:
             metrics.append((key, series))
@@ -525,8 +525,12 @@ def _runtime_rows(
 
 
 def _stat(row: Record, key: str) -> float | None:
-    """Return the median of a measurement stat block, or ``None``."""
-    return _num(_dict(row.get(key)).get("median"))
+    """Return the median of a measurement stat block, or ``None``.
+
+    Time and memory cannot be negative, so such a value is not a measurement.
+    """
+    median = _num(_dict(row.get(key)).get("median"))
+    return None if median is None or median < 0 else median
 
 
 def _kpi(row: Record, name: str) -> float | None:

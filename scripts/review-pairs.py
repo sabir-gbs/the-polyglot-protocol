@@ -806,7 +806,7 @@ def _format_measurement(row: Record) -> str:
     if row.get("status") != "OK":
         return f"{head}: {row.get('error')}"
     parts = [f"{row.get('repeats')} repeats"]
-    for metric in ("wall_s", "cpu_s", "max_rss_kib", "gpu_mem_mib"):
+    for metric in ("wall_s", "cpu_s", "max_rss_kib", "gpu_time_ms", "gpu_mem_mib"):
         phrase = _format_stats(metric, row.get(metric))
         if phrase:
             parts.append(phrase)

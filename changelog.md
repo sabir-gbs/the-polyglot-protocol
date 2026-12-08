@@ -232,6 +232,10 @@ remediation PRD.
 - A kept trial workspace is now copied to a temporary sibling and renamed, so a
   failed copy leaves nothing behind. Links in the bundled protocol text are
   resolved as text, never against the host's files; the bundle is unchanged.
+- Runtime measurement records `gpu_time_ms` beside `gpu_mem_mib` for GPU tasks,
+  from sampled per-process utilisation, and the measure jail now lets those
+  tasks open the GPU (it could not before). The report and the judge show it and
+  drop negative or non-finite figures. The grading jail still has no GPU.
 
 ## Unreleased: protocol uplift benchmark
 

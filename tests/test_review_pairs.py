@@ -2104,3 +2104,17 @@ def test_two_models_on_one_task_and_seed_are_reviewed_as_two_pairs(
     calls = len(harness.calls())
     assert harness.run() == 0
     assert len(harness.calls()) == calls
+
+
+def test_judge_measurement_line_includes_gpu_time() -> None:
+    line = load_script("review-pairs.py")._format_measurement(
+        {
+            "name": "bench",
+            "status": "OK",
+            "repeats": 3,
+            "gpu_time_ms": {"median": 40.0, "min": 38.0, "max": 41.0},
+            "gpu_mem_mib": {"median": 512.0, "min": 512.0, "max": 512.0},
+        }
+    )
+    assert "gpu_time_ms median 40.0 (min 38.0, max 41.0)" in line
+    assert "gpu_mem_mib median 512.0" in line

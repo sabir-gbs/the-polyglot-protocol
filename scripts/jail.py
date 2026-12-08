@@ -154,6 +154,7 @@ def wrap(
     env: dict[str, str],
     writable: list[Path],
     read_only: list[Path],
+    devices: list[Path] | None = None,
 ) -> list[str]:
     """Return ``argv`` wrapped so it runs inside the jail.
 
@@ -164,6 +165,8 @@ def wrap(
         writable: Folders the command may change; the first is its working dir.
         read_only: Folders it may read, such as shared ``node_modules``. Tool
             caches inside a ``node_modules`` are writable and thrown away.
+        devices: Device nodes (such as a GPU's) the command may open; the
+            jail's ``/dev`` otherwise has none.
 
     Returns:
         The full argument list, or ``argv`` unchanged when no jail can start.
@@ -197,6 +200,8 @@ def wrap(
     cmd += _scratch_caches(read_only)
     for path in writable:
         cmd += ["--bind", str(path.resolve()), str(path.resolve())]
+    for device in devices or []:
+        cmd += ["--dev-bind", str(device), str(device)]
     return [*cmd, "--chdir", str(writable[0].resolve()), "--", *argv]
 
 
