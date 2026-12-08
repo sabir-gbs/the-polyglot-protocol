@@ -935,13 +935,70 @@ def test_usage_summary_leaves_cached_input_out_when_no_call_reports_it(
     assert "cached_input_tokens" not in usage
 
 
-def test_usage_line_with_a_bad_cached_count_is_skipped(tmp_path: Path) -> None:
+def test_usage_line_with_a_bad_cached_count_is_an_unknown_cost_call(
+    tmp_path: Path,
+) -> None:
     usage_file = tmp_path / "usage.jsonl"
     lines = [{**USAGE_LINE, "cached_input_tokens": -5}, USAGE_LINE]
     usage_file.write_text("".join(json.dumps(x) + "\n" for x in lines))
     usage = trial_driver.summarize_usage(usage_file)
     assert usage is not None
-    assert usage["calls"] == 1
+    assert (usage["calls"], usage["cost_usd"]) == (2, None)
+    assert usage["unknown_cost_calls"] == 1
+    assert usage["input_tokens"] == USAGE_LINE["input_tokens"]
+    assert "cached_input_tokens" not in usage
+
+
+def test_malformed_usage_lines_are_unknown_cost_calls(tmp_path: Path) -> None:
+    usage_file = tmp_path / "usage.jsonl"
+    usage_file.write_text(
+        json.dumps({"caps": {"max_turns": 5}})
+        + "\n"
+        + json.dumps(USAGE_LINE)
+        + "\n\n"
+        + '{"cost_usd": 0.4, "input_tok\n'  # cut off mid-write
+        + "[1]\n"
+    )
+    usage = trial_driver.summarize_usage(usage_file)
+    assert usage is not None
+    # The caps line and the blank line are not calls.
+    assert (usage["calls"], usage["unknown_cost_calls"]) == (3, 2)
+    assert usage["cost_usd"] is None
+    assert usage["known_cost_usd"] == pytest.approx(0.12)
+
+
+def test_timed_out_call_is_recorded_after_a_half_written_character(
+    tmp_path: Path,
+) -> None:
+    usage_file = tmp_path / "usage.jsonl"
+    # The kill landed inside a multi-byte character.
+    usage_file.write_bytes(b'{"note": "\xe2\x82')
+    trial_driver.record_timed_out_call(usage_file, 7)
+    usage = trial_driver.summarize_usage(usage_file)
+    assert usage is not None
+    assert (usage["calls"], usage["unknown_cost_calls"]) == (2, 2)
+    assert usage["duration_ms"] == 7000
+
+
+def test_list_wrapped_error_result_keeps_its_cost() -> None:
+    events = [
+        {"type": "system", "subtype": "init"},
+        {
+            "type": "result",
+            "subtype": "error_max_turns",
+            "total_cost_usd": 0.42,
+            "usage": {
+                "input_tokens": 3,
+                "output_tokens": 4,
+                "cache_read_input_tokens": True,
+                "cache_creation_input_tokens": -1,
+            },
+        },
+    ]
+    _, usage = trial_agent.parse_cli_output(json.dumps(events), 5)
+    assert usage["cost_usd"] == pytest.approx(0.42)
+    assert (usage["input_tokens"], usage["output_tokens"]) == (3, 4)
+    assert usage["cached_input_tokens"] == 0
 
 
 # --- CRIT-01: builder filesystem containment ---------------------------------
@@ -2075,3 +2132,13 @@ def test_builder_tests_without_a_check_fail_g4_and_keep_edge_cases(
     assert "builder tests call no CHECK" in gates["G4_tests"]["evidence"], gates
     assert rec["overall_status"] == "FAIL", gates
     assert rec["edge_cases"] == full, gates
+
+
+def test_list_wrapped_result_is_found_by_type_or_by_cost() -> None:
+    # A result event that reports tokens but no cost, and one with only a cost.
+    typed = {"type": "result", "usage": {"input_tokens": 7, "output_tokens": 1}}
+    _, usage = trial_agent.parse_cli_output(json.dumps([typed]), 5)
+    assert (usage["input_tokens"], usage["cost_usd"]) == (7, None)
+
+    _, usage = trial_agent.parse_cli_output(json.dumps([{"total_cost_usd": 0.1}]), 5)
+    assert usage["cost_usd"] == pytest.approx(0.1)

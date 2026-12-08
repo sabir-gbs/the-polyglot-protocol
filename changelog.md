@@ -176,6 +176,12 @@ remediation PRD.
 - `MED-01`: the C and C++ tasks that require `CHECK` (16, 17, 21) now fail
   `G4_tests` when the builder's test program calls none, instead of passing on
   an empty `main`. The hidden phase still runs, so the edge-case tally is kept.
+- `MED-02`: usage and spend edge cases. A list-wrapped error result keeps its
+  cost; a cut-off or malformed `usage.jsonl` line counts as a call of unknown
+  cost instead of vanishing; a half-written character no longer crashes the
+  timeout path. The report ignores non-finite numbers, lists superseded
+  reviews, and charges unknown costs in the per-arm table as it does in the
+  stage table. Codex usage stays last-event-wins because it is cumulative.
 
 ## Unreleased: protocol uplift benchmark
 

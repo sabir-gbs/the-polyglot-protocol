@@ -115,7 +115,12 @@ def _result_payload(stdout: str) -> dict[str, object] | None:
     # Some CLI modes print a list of events; the final result is the last one.
     if isinstance(parsed, list):
         for item in reversed(parsed):
-            if isinstance(item, dict) and "result" in item:
+            # An error result (max turns, say) has a cost but no text.
+            if isinstance(item, dict) and (
+                item.get("type") == "result"
+                or "total_cost_usd" in item
+                or "result" in item
+            ):
                 return item
     return None
 

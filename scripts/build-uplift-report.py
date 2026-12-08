@@ -143,8 +143,11 @@ def _str(value: object, default: str = "") -> str:
 
 
 def _num(value: object) -> float | None:
-    """Return ``value`` as a float when it is a real number, else ``None``."""
+    """Return ``value`` as a float when it is a finite number, else ``None``."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    # False for NaN, infinity, and an int too large for a float.
+    if not -sys.float_info.max <= value <= sys.float_info.max:
         return None
     return float(value)
 
@@ -676,6 +679,27 @@ def _current_reviews(reviews: list[Record], sealed: list[Record]) -> list[Record
         row
         for (pair_id, _), row in latest.items()
         if pair_id not in sealed_ids or row.get("blind_id") == sealed_ids[pair_id]
+    ]
+
+
+def _superseded_review_lines(reviews: list[Record], *, several: bool) -> list[str]:
+    """Say which ``OK`` reviews a later ``OK`` row replaced.
+
+    ``_current_reviews`` keeps the last row only; this counts what it left out.
+    """
+    counts = Counter(
+        f"{_str(r.get('pair_id'))} {_str(r.get('role'))}"
+        + (f" [{_str(r.get('builder_model_id'))}]" if several else "")
+        for r in reviews
+        if _str(r.get("status")) == "OK"
+    )
+    extra = sum(n - 1 for n in counts.values())
+    if not extra:
+        return []
+    names = ", ".join(sorted(name for name, n in counts.items() if n > 1))
+    return [
+        f"- {extra} duplicate OK review row(s) ({names}); only the last of each "
+        "pair and role counts."
     ]
 
 
@@ -1290,25 +1314,28 @@ def _cost(
     lines += [
         "Builder usage per arm (from trial records). Uncached input leaves out "
         "prompt-cache reads and writes, which have their own column; trials "
-        "from before harness 2.3.0 did not record them.",
+        "from before harness 2.3.0 did not record them. Cost is counted as in "
+        "the stage table: unknown costs are charged the same ceiling, and "
+        "duplicate records count in both tables because each was billed.",
         "",
     ]
-    return [*lines, *_usage_by_model(records)]
+    return [*lines, *_usage_by_model(records, unknown_trial_usd)]
 
 
-def _usage_by_model(records: list[Record]) -> list[str]:
+def _usage_by_model(records: list[Record], unknown_trial_usd: float) -> list[str]:
     """Render the usage table, one per builder model when there are several."""
     models = _models(records)
     if len(models) <= 1:
-        return [*_usage_table(records), ""]
+        return [*_usage_table(records, unknown_trial_usd), ""]
     lines: list[str] = []
     for model in models:
         mine = [r for r in records if _model_of(r) == model]
-        lines += [f"### {model}", "", *_usage_table(mine), ""]
+        table = _usage_table(mine, unknown_trial_usd)
+        lines += [f"### {model}", "", *table, ""]
     return lines
 
 
-def _usage_table(records: list[Record]) -> list[str]:
+def _usage_table(records: list[Record], unknown_trial_usd: float) -> list[str]:
     """Render builder tokens, calls, and cost per arm."""
     lines = [
         "| Arm | Trials | Uncached input tokens | Cached input tokens "
@@ -1321,10 +1348,13 @@ def _usage_table(records: list[Record]) -> list[str]:
         tokens_in = sum(int(_num(u.get("input_tokens")) or 0) for u in usage)
         tokens_out = sum(int(_num(u.get("output_tokens")) or 0) for u in usage)
         calls = sum(int(_num(u.get("calls")) or 0) for u in usage)
-        cost = sum(_num(u.get("cost_usd")) or 0.0 for u in usage)
+        known, unknown = _spend.trial_costs(recs)
+        cost = _money(known + unknown * unknown_trial_usd)
+        if unknown:
+            cost += f" ({unknown} unknown at {_money(unknown_trial_usd)})"
         lines.append(
             f"| {arm} | {len(recs)} | {tokens_in} | {_cached_cell(usage)} "
-            f"| {tokens_out} | {calls} | {_money(cost)} |"
+            f"| {tokens_out} | {calls} | {cost} |"
         )
     return lines
 
@@ -1475,6 +1505,7 @@ def _limits(
     unmapped: list[str],
     builder_effort: str,
     timeout_seconds: str,
+    superseded: list[str],
 ) -> list[str]:
     """Render the method and limits section, including every exclusion."""
     models = sorted({_str(r.get("model_id")) for r in records})
@@ -1493,6 +1524,7 @@ def _limits(
         "- Blinding: reviewers saw each pair as sides A and B; the sealed "
         "mapping was applied only when building this report.",
         _strip_mode_line(sealed),
+        *superseded,
     ]
     mixed = _mixed_instructions(records)
     if mixed:
@@ -1953,6 +1985,7 @@ def build_report(
         sorted(unmapped),
         builder_effort,
         timeout_seconds,
+        _superseded_review_lines(reviews, several=several),
     )
     lines += _rerun_kit(
         run_dir,

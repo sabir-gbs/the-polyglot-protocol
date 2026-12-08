@@ -1360,3 +1360,45 @@ def test_default_runs_say_nothing_about_caps(tmp_path: Path) -> None:
 
     assert "Builder caps" not in text
     assert "--max-turns" not in text
+
+
+def test_duplicate_ok_reviews_keep_the_last_and_are_listed(tmp_path: Path) -> None:
+    run = _make_run(tmp_path)  # A is treatment in every pair
+    first = {"A": dict.fromkeys(CRITERIA, 1), "B": dict.fromkeys(CRITERIA, 1)}
+    last = {"A": dict.fromkeys(CRITERIA, 4), "B": dict.fromkeys(CRITERIA, 2)}
+    _write_jsonl(
+        run / "reviews.jsonl",
+        [_review("t1-s1", "auditor_a", first), _review("t1-s1", "auditor_a", last)],
+    )
+    text = _build(run)
+    assert "| auditor_a | correctness | 2.00 | 4.00 |" in text
+    assert "1 duplicate OK review row(s)" in text
+    assert "t1-s1 auditor_a" in text
+
+
+def test_non_finite_and_oversized_numbers_are_ignored(tmp_path: Path) -> None:
+    rows = _base_records()
+    rows[0]["usage"] = {
+        "cost_usd": 0.5,
+        "input_tokens": float("nan"),
+        "output_tokens": 10**400,
+        "calls": float("inf"),
+    }
+    text = _build(_make_run(tmp_path, rows))
+    # rows[0] is baseline: the other three trials still add up.
+    assert "| baseline | 4 | 300 | not recorded | 150 | 6 | $2.00 |" in text
+
+
+def test_builder_usage_table_charges_unknown_costs_like_the_stage_table(
+    tmp_path: Path,
+) -> None:
+    rows = _base_records()  # 8 trials at $0.50 each; rows[0] is baseline
+    rows[0]["usage"] = None
+    rows.append(dict(rows[1]))  # a billed duplicate of a treatment trial
+    run = _make_run(tmp_path, rows)
+    text: str = report_mod.build_report(run, unknown_trial_usd=2.0)
+    # 8 x $0.50 + 1 unknown x $2.00 = $6.00 = $3.50 baseline + $2.50 treatment.
+    assert "| build (trial records) | $6.00 ($2.00 estimated) |" in text
+    assert "| $3.50 (1 unknown at $2.00) |" in text
+    assert "| $2.50 |" in text
+    assert "duplicate records count in both tables" in text

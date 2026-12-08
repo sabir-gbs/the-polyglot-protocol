@@ -969,6 +969,9 @@ def find_token_usage(stdout: str) -> dict[str, int] | None:
     """Find token totals in a JSON Lines event stream (Codex ``--json``).
 
     The last event object holding ``input_tokens`` and ``output_tokens`` wins.
+    ``codex exec --json`` reports the thread's running total on each
+    ``turn.completed`` (checked in the 0.174.0 source), so adding the events
+    up would count earlier turns twice.
     Reasoning tokens are added to output tokens when ``total_tokens`` shows
     they were counted separately, or when no total is given (so a budget
     estimate errs high, not low). Cached input is counted in the input total;

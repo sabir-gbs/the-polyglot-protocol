@@ -916,6 +916,15 @@ def _usage_line(raw: str) -> tuple[float | None, list[int], int | None] | None:
     return (float(cost) if cost <= sys.float_info.max else None), counts, cached
 
 
+def _is_caps_line(raw: str) -> bool:
+    """Whether ``raw`` is the adapter's ``{"caps": ...}`` line, not a call."""
+    try:
+        line: object = json.loads(raw)
+    except ValueError:
+        return False
+    return isinstance(line, dict) and set(line) == {"caps"}
+
+
 def _usage_lines(usage_file: Path) -> list[str]:
     """Return the usage file's lines, or none when it is missing."""
     if not usage_file.is_file():
@@ -967,7 +976,9 @@ def summarize_usage(
 ) -> dict[str, object] | None:
     """Sum the per-call usage lines an agent wrote during one trial.
 
-    Lines that are not valid usage objects are skipped. ``cost_usd`` is null
+    Any other non-empty line (cut off, or not a usage object) counts as a
+    call of unknown cost and adds no tokens; blank and caps lines are not
+    calls. ``cost_usd`` is null
     when any counted call had an unknown cost, because a partial sum would
     understate spend; ``known_cost_usd`` and ``unknown_cost_calls`` then keep
     what is known for the spend ledger. ``cached_input_tokens`` sums the calls
@@ -980,7 +991,7 @@ def summarize_usage(
     Returns:
         ``{"cost_usd", "input_tokens", "output_tokens", "duration_ms",
         "calls"}`` plus ``cached_input_tokens`` when a call reported it, or
-        None when the file is missing or holds no valid line.
+        None when the file is missing or records no call.
 
     Raises:
         None.
@@ -997,11 +1008,14 @@ def summarize_usage(
     cached_total: int | None = None
     calls = 0
     for raw in _usage_lines(usage_file)[skip_lines:]:
-        parsed = _usage_line(raw) if raw.strip() else None
+        if not raw.strip() or _is_caps_line(raw):
+            continue
+        calls += 1
+        parsed = _usage_line(raw)
         if parsed is None:
+            unknown_calls += 1
             continue
         cost, counts, cached = parsed
-        calls += 1
         if cached is not None:
             cached_total = (cached_total or 0) + cached
         totals = [a + b for a, b in zip(totals, counts, strict=True)]
@@ -1069,7 +1083,11 @@ def record_timed_out_call(usage_file: Path, timeout_seconds: int) -> None:
         "duration_ms": timeout_seconds * 1000,
     }
     # Start on a fresh line if the killed agent left a half-written one.
-    text = usage_file.read_text(encoding="utf-8") if usage_file.is_file() else ""
+    text = (
+        usage_file.read_text(encoding="utf-8", errors="replace")
+        if usage_file.is_file()
+        else ""
+    )
     lead = "\n" if text and not text.endswith("\n") else ""
     with usage_file.open("a", encoding="utf-8") as fh:
         fh.write(lead + json.dumps(line) + "\n")

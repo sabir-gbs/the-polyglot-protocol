@@ -953,6 +953,21 @@ def test_codex_usage_counts_separate_reasoning_tokens() -> None:
     assert mod.find_token_usage("prose only") is None
 
 
+def test_multi_turn_codex_usage_is_cumulative_not_summed() -> None:
+    # `codex exec --json` puts the thread's running total on every
+    # `turn.completed`, so the last event already is the whole call.
+    mod = _mod()
+    turns = [
+        {"input_tokens": 100, "cached_input_tokens": 40, "output_tokens": 20},
+        {"input_tokens": 260, "cached_input_tokens": 150, "output_tokens": 55},
+    ]
+    events = "\n".join(
+        json.dumps({"type": "turn.completed", "usage": usage}) for usage in turns
+    )
+    assert mod.find_token_usage(events) == {"input": 260, "output": 55}
+    assert mod.find_cached_input_tokens(events) == 150
+
+
 def test_dry_run_makes_no_model_calls(harness: Harness) -> None:
     assert harness.run("--dry-run") == 0
     assert harness.calls() == []
