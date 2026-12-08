@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -655,3 +656,50 @@ def test_run_ab_suite_cli_parses_max_repairs() -> None:
                 "4",
             ]
         )
+
+
+def _provision_cli(workspace: Path, arm: str, *extra: str) -> str:
+    """Provision task 01 through the real CLI and return its ``GATES.md``."""
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "run-eval.py"),
+            "--task",
+            "01-python-ledger-cli",
+            "--arm",
+            arm,
+            "--workspace",
+            str(workspace),
+            *extra,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return (workspace / "GATES.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("arm", ["baseline", "baseline-retry"])
+def test_minimal_baseline_gates_keep_the_contract_only(
+    tmp_path: Path, arm: str
+) -> None:
+    gates = _provision_cli(tmp_path / "ws", arm, "--baseline-gates-mode", "minimal")
+
+    assert "- `src/ledger_cli.py`" in gates  # required file
+    assert "python3 -m py_compile src/ledger_cli.py" in gates  # build
+    assert "pytest -v -s tests" in gates  # the builder's own tests
+    assert "ruff" not in gates
+    assert "mypy" not in gates
+    assert "Banned" not in gates
+    assert "float" not in gates
+
+
+def test_minimal_mode_leaves_the_treatment_gates_whole(tmp_path: Path) -> None:
+    full = _provision_cli(tmp_path / "a", "treatment")
+    minimal = _provision_cli(
+        tmp_path / "b", "treatment", "--baseline-gates-mode", "minimal"
+    )
+
+    assert minimal == full
+    assert "Banned Unsafe Patterns" in full

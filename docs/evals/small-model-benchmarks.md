@@ -488,8 +488,8 @@ two models could, the pair is skipped rather than guessed. `measure-submission.p
 
 ### Fix before the full run
 
-- Make the baseline fail sometimes: harder tasks, or a weaker builder, since
-  Haiku 5.5 on medium clears every task here.
+- Choose a difficulty regime (below): Haiku 5.5 on medium clears every task
+  here, so a pass-rate headline needs a constrained builder.
 - Done: blinding now defaults to `--strip-mode code-only` (builder tests,
   notes, comments and docstrings removed from both sides), and the report
   flags a guess rate above 70% with binomial p < 0.05 as confounded. Check
@@ -507,6 +507,27 @@ two models could, the pair is skipped rather than guessed. `measure-submission.p
   copying: similarity to the reference 0.03 to 0.43). The suite now defaults
   to `--isolation sandbox`, which hides them, and its report flags the pilot's
   trials as uncontained.
+
+### Difficulty regimes
+
+- **Regime A (agentic quality uplift)**: full tools and public commands. Read
+  the blinded code-only dual-auditor findings and rubric scores, the runtime
+  KPIs, and cost. Do not claim a pass-rate uplift.
+- **Regime B (pass-rate uplift)**: a builder constrained until the baseline
+  passes 20% to 60%: a small or open-weights model, or turn and tool caps:
+
+```sh
+--agent-cmd "python3 {repo_root}/scripts/claude-trial-agent.py --model {model} --max-turns 8 --allowed-tools Read,Write,Edit,Glob,Grep"
+```
+
+  Both flags apply to each attempt; add `--max-repairs 0` for pass@1. The cap
+  is enforced with `claude --tools`, so a tool left out does not exist for the
+  builder. `--baseline-gates-mode minimal` on the suite also leaves lint, type
+  and banned-pattern rules out of the baseline arms' `GATES.md`; the treatment
+  arm keeps them, so report that as its own comparison. Records carry
+  `max_turns`, `allowed_tools` and `baseline_gates_mode`, and the report
+  states them and warns when trials differ. The values above are a starting
+  point; no capped run has been made yet.
 
 ## Benchmark Status
 

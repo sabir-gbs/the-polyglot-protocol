@@ -1323,3 +1323,40 @@ def test_review_no_model_can_claim_is_listed_not_counted(tmp_path: Path) -> None
     for model in ("model-x", "model-y"):
         block = _model_block(_section(text, "Review scores"), model)
         assert "No guesses recorded." in block
+
+
+def test_non_default_builder_caps_are_stated_and_repeatable(tmp_path: Path) -> None:
+    rows = _base_records()
+    for row in rows:
+        row["max_turns"] = 5
+        row["allowed_tools"] = "Read,Write,Edit,Glob,Grep"
+        row["baseline_gates_mode"] = "minimal"
+
+    text = _build(_make_run(tmp_path, rows))
+
+    limits = text.split("## Method and limits", 1)[1].split("## Rerun kit", 1)[0]
+    assert (
+        "Builder caps: max turns 5, tools Read,Write,Edit,Glob,Grep, "
+        "baseline gates minimal (8 trials)."
+    ) in limits
+    assert "treatment arm still saw the full gates" in limits
+    kit = text.split("## Rerun kit", 1)[1]
+    assert "--max-turns 5 --allowed-tools Read,Write,Edit,Glob,Grep" in kit
+    assert "run-ab-suite.py --baseline-gates-mode minimal" in kit
+
+
+def test_trials_with_different_caps_are_flagged(tmp_path: Path) -> None:
+    rows = _base_records()
+    rows[0]["max_turns"] = 5
+
+    text = _build(_make_run(tmp_path, rows))
+
+    assert "Builder caps: default (7 trials); max turns 5 (1 trial)." in text
+    assert "WARNING: trials ran under different builder caps" in text
+
+
+def test_default_runs_say_nothing_about_caps(tmp_path: Path) -> None:
+    text = _build(_make_run(tmp_path))
+
+    assert "Builder caps" not in text
+    assert "--max-turns" not in text

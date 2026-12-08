@@ -1849,3 +1849,168 @@ def test_trial_cli_defaults_to_the_sandbox() -> None:
          "--model-id", "m", "--provider", "p"]
     )  # fmt: skip
     assert args.isolation == "sandbox"
+
+
+# --- calibration: turn caps, tool caps, minimal baseline gates ---------------
+
+NO_BASH = "Read,Write,Edit,Glob,Grep"
+
+
+def _fake_claude(tmp_path: Path, argv_log: Path) -> Path:
+    """Put a stub ``claude`` in a new bin folder that logs its arguments."""
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    reply = {"result": "ok", "total_cost_usd": 0.01, "usage": {"output_tokens": 1}}
+    _make_executable(
+        fake_bin / "claude",
+        "import json, sys\n"
+        "sys.stdin.read()\n"
+        f"open({str(argv_log)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+        f"print(json.dumps({reply!r}))\n",
+    )
+    return fake_bin
+
+
+def _run_adapter(
+    tmp_path: Path, *flags: str
+) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+    """Run the real adapter against the stub; return process, argv log, usage."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    for name in ("AGENTS.md", "PROMPT.md", "GATES.md"):
+        (ws / name).write_text(f"# {name}\n", encoding="utf-8")
+    argv_log = tmp_path / "claude-argv.json"
+    usage_file = tmp_path / "usage.jsonl"
+    env = dict(os.environ)
+    env["PATH"] = f"{_fake_claude(tmp_path, argv_log)}{os.pathsep}{env['PATH']}"
+    env["POLYGLOT_USAGE_FILE"] = str(usage_file)
+    env.pop("EVAL_ATTEMPT", None)
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "claude-trial-agent.py"), *flags],
+        cwd=ws,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc, argv_log, usage_file
+
+
+def test_trial_agent_caps_turns_and_removes_tools(tmp_path: Path) -> None:
+    proc, argv_log, usage_file = _run_adapter(
+        tmp_path, "--max-turns", "5", "--allowed-tools", NO_BASH
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    argv = json.loads(argv_log.read_text(encoding="utf-8"))
+    assert argv[argv.index("--max-turns") + 1] == "5"
+    # Only --tools removes a tool under bypassPermissions.
+    assert argv[argv.index("--tools") + 1] == NO_BASH
+    assert argv[argv.index("--allowedTools") + 1] == NO_BASH
+    caps, usage = [json.loads(line) for line in usage_file.read_text().splitlines()]
+    assert caps == {"caps": {"max_turns": 5, "allowed_tools": NO_BASH}}
+    assert usage["cost_usd"] == 0.01
+
+
+def test_trial_agent_has_no_caps_by_default(tmp_path: Path) -> None:
+    proc, argv_log, usage_file = _run_adapter(tmp_path)
+
+    assert proc.returncode == 0, proc.stderr
+    argv = json.loads(argv_log.read_text(encoding="utf-8"))
+    assert "--max-turns" not in argv
+    assert "--tools" not in argv
+    assert len(usage_file.read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize(
+    ("flag", "value", "message"),
+    [
+        ("--max-turns", "0", "positive integer"),
+        ("--max-turns", "-3", "positive integer"),
+        ("--max-turns", "five", "positive integer"),
+        ("--allowed-tools", "", "non-empty list"),
+        ("--allowed-tools", " , ", "non-empty list"),
+        ("--allowed-tools", "Read,WebFetch", "non-empty list"),
+        ("--allowed-tools", "default", "non-empty list"),
+    ],
+)
+def test_trial_agent_rejects_a_bad_cap_before_calling_the_model(
+    tmp_path: Path, flag: str, value: str, message: str
+) -> None:
+    proc, argv_log, _ = _run_adapter(tmp_path, f"{flag}={value}")
+
+    assert proc.returncode == 2
+    assert message in proc.stderr
+    assert not argv_log.exists()
+
+
+def test_trial_record_carries_the_builder_caps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_bin = _fake_claude(tmp_path, tmp_path / "argv.json")
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+    agent = (
+        f"{sys.executable} {{repo_root}}/scripts/claude-trial-agent.py "
+        f"--max-turns 5 --allowed-tools {NO_BASH}"
+    )
+
+    rec = trial_driver.run_single_trial(
+        SQL_TASK,
+        "baseline",
+        agent,
+        model_id="stub",
+        provider="local",
+        max_repairs=0,
+        root=REPO_ROOT,
+    )
+
+    assert rec["max_turns"] == 5
+    assert rec["allowed_tools"] == NO_BASH
+    usage = rec["usage"]
+    assert isinstance(usage, dict)
+    assert usage["calls"] == 1
+    assert grader.validate_record_invariants(rec) == []
+
+
+def test_suite_gives_a_minimal_baseline_only_the_contract(tmp_path: Path) -> None:
+    agent = tmp_path / "agent.py"
+    agent.write_text(
+        "from pathlib import Path\nPath('note.txt').write_text('x')\n",
+        encoding="utf-8",
+    )
+    out, kept = tmp_path / "records.jsonl", tmp_path / "kept"
+
+    code = ab_suite.main(
+        _suite_argv(
+            agent,
+            out,
+            "--baseline-gates-mode",
+            "minimal",
+            "--keep-workspaces",
+            str(kept),
+        )
+    )
+
+    assert code == 0
+    banned = {
+        arm: {
+            "Banned Unsafe Patterns" in path.read_text(encoding="utf-8")
+            for path in kept.glob(f"**/{arm}/GATES.md")
+        }
+        for arm in ("baseline", "treatment")
+    }
+    assert banned == {"baseline": {False}, "treatment": {True}}
+    records = [json.loads(line) for line in out.read_text().splitlines()]
+    assert [r["baseline_gates_mode"] for r in records] == ["minimal"] * 4
+    assert all(grader.validate_record_invariants(r) == [] for r in records)
+
+
+def test_record_rejects_malformed_calibration_fields() -> None:
+    good = _reference_record()
+    for key, value in (
+        ("max_turns", 0),
+        ("allowed_tools", ""),
+        ("baseline_gates_mode", "tiny"),
+    ):
+        errors = grader.validate_record_invariants({**good, key: value})
+        assert any(error.startswith(key) for error in errors), (key, errors)

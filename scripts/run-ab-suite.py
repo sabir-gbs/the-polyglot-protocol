@@ -325,6 +325,7 @@ def run_ab_suite(
     agent_timeout_seconds: int = DEFAULT_AGENT_TIMEOUT_S,
     effort: str = DEFAULT_EFFORT,
     keep_workspaces: Path | None = None,
+    baseline_gates_mode: str = "full",
     budget_usd: float | None = None,
     budget_run_dirs: list[Path] | None = None,
     unknown_trial_usd: float | None = None,
@@ -361,6 +362,8 @@ def run_ab_suite(
             status is pass@1 on G4.
         agent_timeout_seconds: Wall-clock limit for each agent attempt.
         effort: Builder reasoning effort passed to every trial.
+        baseline_gates_mode: ``full``, or ``minimal`` to leave lint, type and
+            banned-pattern rules out of the baseline arms' ``GATES.md``.
         keep_workspaces: Optional directory; each finished workspace is copied
             to ``<keep_workspaces>/<model>/<task_id>/<pair_id>/<arm>/``, each
             part slugged so no folder holds a ``:``.
@@ -475,6 +478,7 @@ def run_ab_suite(
                 agent_timeout_seconds=agent_timeout_seconds,
                 effort=effort,
                 keep_workspace=keep_dir,
+                baseline_gates_mode=baseline_gates_mode,
                 budget_remaining_usd=remaining,
                 repair_reserve_usd=trial_ceiling,
                 root=root,
@@ -634,6 +638,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="log a crashed trial to <out>.crashed.jsonl and run the rest "
         f"(exit {CRASH_EXIT} at the end); a builder launch failure still stops",
     )
+    parser.add_argument(
+        "--baseline-gates-mode",
+        choices=("full", "minimal"),
+        default="full",
+        help="minimal gives the baseline arms only the files, locked files and "
+        "build and test commands (default: full)",
+    )
     return parser
 
 
@@ -695,6 +706,7 @@ def _run_from_args(args: argparse.Namespace) -> dict[str, object]:
         agent_timeout_seconds=args.agent_timeout_seconds,
         effort=args.effort,
         keep_workspaces=args.keep_workspaces,
+        baseline_gates_mode=args.baseline_gates_mode,
         budget_usd=args.budget_usd,
         budget_run_dirs=args.budget_run_dirs,
         unknown_trial_usd=args.unknown_trial_usd,

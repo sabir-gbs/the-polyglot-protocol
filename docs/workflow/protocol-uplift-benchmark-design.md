@@ -277,6 +277,26 @@ from the two blind auditors and the judge, edge-case pass rate, runtime
 measurements, and tokens and cost per arm. The report states this next to
 the headline.
 
+## Difficulty Regimes (added 2026-12-07, after the pilot)
+
+Each run states its regime before any data.
+
+- **Regime A: agentic quality uplift.** The builder keeps its tools and every
+  public command, and both arms are expected to pass almost every build. The
+  result is read from blinded code-only review (dual-auditor findings by
+  severity and rubric scores, merged by the judge), the runtime KPIs, and
+  tokens and cost per arm. No pass-rate uplift is claimed.
+- **Regime B: pass-rate uplift.** The builder is constrained until the
+  baseline passes 20% to 60% of trials: a smaller or open-weights model, or a
+  turn cap (`--max-turns`) and a tool cap
+  (`--allowed-tools Read,Write,Edit,Glob,Grep`, so it can run nothing) on
+  `claude-trial-agent.py`. Find the band on tuning tasks, then freeze the
+  settings, which are the same for both arms.
+
+`run-ab-suite.py --baseline-gates-mode minimal` also withholds lint, type and
+banned-pattern rules from the baseline arms. That changes what the arms are
+told, not only the protocol, so report it as its own comparison.
+
 ## Proposed (not confirmed by the user)
 
 - Low-end models for the full run: Haiku 5.5, DeepSeek V4.1 Flash, GLM 5.3

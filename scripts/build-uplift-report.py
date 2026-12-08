@@ -1403,6 +1403,69 @@ def _containment_lines(records: list[Record]) -> list[str]:
     return lines
 
 
+def _calibration(record: Record) -> str:
+    """Describe a trial's non-default builder caps, or ``""``."""
+    parts: list[str] = []
+    turns = _num(record.get("max_turns"))
+    if turns is not None:
+        parts.append(f"max turns {int(turns)}")
+    if tools := _str(record.get("allowed_tools")):
+        parts.append(f"tools {_one_line(tools)}")
+    if _str(record.get("baseline_gates_mode")) == "minimal":
+        parts.append("baseline gates minimal")
+    return ", ".join(parts)
+
+
+def _calibration_lines(records: list[Record]) -> list[str]:
+    """State the builder caps used; nothing when every trial ran the default."""
+    counts = Counter(_calibration(r) or "default" for r in records)
+    if set(counts) <= {"default"}:
+        return []
+    parts = [
+        f"{name} ({count} trial{'' if count == 1 else 's'})"
+        for name, count in sorted(counts.items())
+    ]
+    lines = [f"- Builder caps: {'; '.join(parts)}."]
+    if len(counts) > 1:
+        lines.append(
+            "- WARNING: trials ran under different builder caps; their results "
+            "are not comparable."
+        )
+    if any(_str(r.get("baseline_gates_mode")) == "minimal" for r in records):
+        lines.append(
+            "- Baseline arms got a minimal `GATES.md` (no lint, type or banned "
+            "pattern rules). The treatment arm still saw the full gates, so the "
+            "difference includes that information, not only the protocol."
+        )
+    return lines
+
+
+def _calibration_kit(records: list[Record]) -> list[str]:
+    """Return the build flags that repeat the run's non-default caps."""
+    flags: set[str] = set()
+    for record in records:
+        agent: list[str] = []
+        turns = _num(record.get("max_turns"))
+        if turns is not None:
+            agent.append(f"--max-turns {int(turns)}")
+        if tools := _str(record.get("allowed_tools")):
+            agent.append(f"--allowed-tools {shlex.quote(_one_line(tools))}")
+        if agent:
+            flags.add(f"claude-trial-agent.py {' '.join(agent)}  # in --agent-cmd")
+        if _str(record.get("baseline_gates_mode")) == "minimal":
+            flags.add("run-ab-suite.py --baseline-gates-mode minimal")
+    if not flags:
+        return []
+    return [
+        "The builds used these non-default settings:",
+        "",
+        "```sh",
+        *sorted(flags),
+        "```",
+        "",
+    ]
+
+
 def _limits(
     sealed: list[Record],
     records: list[Record],
@@ -1426,6 +1489,7 @@ def _limits(
         "not sampling seeds: they label repeated runs of the same task.",
         f"- Builder effort: {builder_effort}. Timeout per trial: {timeout_seconds}.",
         *_containment_lines(records),
+        *_calibration_lines(records),
         "- Blinding: reviewers saw each pair as sides A and B; the sealed "
         "mapping was applied only when building this report.",
         _strip_mode_line(sealed),
@@ -1550,6 +1614,7 @@ def _shown_path(path: Path) -> str:
 def _rerun_kit(
     run_dir: Path,
     *,
+    records: list[Record],
     builder_effort: str,
     timeout_seconds: str,
     unknown_trial_usd: float,
@@ -1562,6 +1627,7 @@ def _rerun_kit(
 
     Args:
         run_dir: Run directory.
+        records: Trial records, for the build settings that need repeating.
         builder_effort: ``--builder-effort`` value used for this report.
         timeout_seconds: ``--timeout-seconds`` value used for this report.
         unknown_trial_usd: ``--unknown-trial-usd`` value used for this report.
@@ -1615,6 +1681,7 @@ def _rerun_kit(
         " \\\n  ".join(["python3 scripts/build-uplift-report.py", *args]),
         "```",
         "",
+        *_calibration_kit(records),
     ]
     return lines
 
@@ -1889,6 +1956,7 @@ def build_report(
     )
     lines += _rerun_kit(
         run_dir,
+        records=records,
         builder_effort=builder_effort,
         timeout_seconds=timeout_seconds,
         unknown_trial_usd=unknown_trial_usd,

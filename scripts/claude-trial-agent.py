@@ -32,6 +32,7 @@ EFFORT_ENV = "EVAL_EFFORT"
 DEFAULT_EFFORT = "medium"
 HARNESS_ENV_PREFIX = "EVAL_"
 PR_SET_DUMPABLE = 4  # Linux prctl option
+BUILDER_TOOLS = ("Read", "Write", "Edit", "Bash", "Glob", "Grep")
 
 
 def hide_from_builder() -> None:
@@ -200,6 +201,23 @@ def append_usage_line(usage: dict[str, object], usage_file: Path) -> None:
         fh.write(json.dumps(usage) + "\n")
 
 
+def _positive_int(text: str) -> int:
+    """Parse ``--max-turns``."""
+    if not text.isdecimal() or int(text) < 1:
+        msg = f"must be a positive integer: {text!r}"
+        raise argparse.ArgumentTypeError(msg)
+    return int(text)
+
+
+def _tool_list(text: str) -> str:
+    """Parse ``--allowed-tools``: some of the builder's own tools, comma-separated."""
+    names = [name.strip() for name in text.split(",") if name.strip()]
+    if not names or set(names) - set(BUILDER_TOOLS):
+        msg = f"must be a non-empty list of {','.join(BUILDER_TOOLS)}: {text!r}"
+        raise argparse.ArgumentTypeError(msg)
+    return ",".join(names)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build CLI argument parser for ``claude-trial-agent.py``."""
     parser = argparse.ArgumentParser(description="Claude CLI trial agent adapter.")
@@ -208,6 +226,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--effort",
         default=os.environ.get(EFFORT_ENV) or DEFAULT_EFFORT,
         help=f"reasoning effort (default: ${EFFORT_ENV}, else {DEFAULT_EFFORT})",
+    )
+    parser.add_argument(
+        "--max-turns",
+        type=_positive_int,
+        help="cap the agentic turns of each attempt (default: no cap)",
+    )
+    parser.add_argument(
+        "--allowed-tools",
+        type=_tool_list,
+        help="the only tools the builder has, for example Read,Write,Edit,Glob,Grep "
+        f"(default: {','.join(BUILDER_TOOLS)} pre-approved, none removed)",
     )
     return parser
 
@@ -237,11 +266,23 @@ def main(argv: list[str] | None = None) -> int:
         "--disable-slash-commands",
         "--no-session-persistence",
         "--allowedTools",
-        "Read,Write,Edit,Bash,Glob,Grep",
+        args.allowed_tools or ",".join(BUILDER_TOOLS),
         # The builder may act freely, but only inside its own trial workspace.
         "--permission-mode",
         "bypassPermissions",
     ]
+    caps: dict[str, object] = {}
+    if args.max_turns:
+        cmd += ["--max-turns", str(args.max_turns)]
+        caps["max_turns"] = args.max_turns
+    if args.allowed_tools:
+        # Under bypassPermissions only --tools removes a tool.
+        cmd += ["--tools", args.allowed_tools]
+        caps["allowed_tools"] = args.allowed_tools
+    usage_env = os.environ.get(USAGE_FILE_ENV)
+    if usage_env and caps:
+        # Written first, so a call that times out is still labelled.
+        append_usage_line({"caps": caps}, Path(usage_env))
     started = time.monotonic()
     try:
         proc = subprocess.run(  # noqa: S603
@@ -259,7 +300,6 @@ def main(argv: list[str] | None = None) -> int:
     elapsed_ms = int((time.monotonic() - started) * 1000)
     text, usage = parse_cli_output(proc.stdout, elapsed_ms)
     print(text)
-    usage_env = os.environ.get(USAGE_FILE_ENV)
     if usage_env:
         append_usage_line(usage, Path(usage_env))
     return proc.returncode

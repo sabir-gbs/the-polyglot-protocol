@@ -924,6 +924,44 @@ def _usage_lines(usage_file: Path) -> list[str]:
     return usage_file.read_text(encoding="utf-8", errors="replace").splitlines()
 
 
+def builder_caps(usage_file: Path) -> dict[str, object]:
+    """Return the turn and tool caps the builder adapter reported, if any.
+
+    The adapter writes its ``{"caps": ...}`` line before it starts the model,
+    so the first valid value of each cap is kept.
+
+    Args:
+        usage_file: Trial usage JSONL file.
+
+    Returns:
+        Any of ``max_turns`` and ``allowed_tools``; empty without caps.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(N), where N is the file size.
+
+    Space complexity:
+        O(N) for the file text.
+    """
+    found: dict[str, object] = {}
+    for raw in _usage_lines(usage_file):
+        try:
+            line: object = json.loads(raw)
+        except ValueError:
+            continue
+        caps = line.get("caps") if isinstance(line, dict) else None
+        if not isinstance(caps, dict):
+            continue
+        turns, tools = caps.get("max_turns"), caps.get("allowed_tools")
+        if isinstance(turns, int) and not isinstance(turns, bool) and turns > 0:
+            found.setdefault("max_turns", turns)
+        if isinstance(tools, str) and tools:
+            found.setdefault("allowed_tools", tools)
+    return found
+
+
 def summarize_usage(
     usage_file: Path, *, skip_lines: int = 0
 ) -> dict[str, object] | None:
@@ -1482,6 +1520,7 @@ def run_single_trial(
     isolation: str = "home",
     effort: str = DEFAULT_EFFORT,
     keep_workspace: Path | None = None,
+    baseline_gates_mode: str = "full",
     budget_remaining_usd: float | None = None,
     repair_reserve_usd: float = DEFAULT_REPAIR_RESERVE_USD,
     root: Path = ROOT,
@@ -1577,7 +1616,12 @@ def run_single_trial(
         feedback_file.write_text("", encoding="utf-8")
 
         ctx = runner.provision_workspace(
-            task_id, arm, workspace, context_out=context_file, root=root
+            task_id,
+            arm,
+            workspace,
+            context_out=context_file,
+            baseline_gates_mode=baseline_gates_mode,
+            root=root,
         )
         loaded_files = [str(x) for x in ctx["loaded_files"]]
         instr_hash = str(ctx["instructions_sha256"])
@@ -1716,6 +1760,9 @@ def run_single_trial(
 
         last_record["repair_iterations"] = repairs_used
         last_record["usage"] = summarize_usage(usage_file)
+        last_record.update(builder_caps(usage_file))
+        if baseline_gates_mode != "full":
+            last_record["baseline_gates_mode"] = baseline_gates_mode
         last_record["host_repo_access"] = recorded_isolation in UNCONTAINED_ISOLATION
         inv_errors = grader.validate_record_invariants(last_record)
         if inv_errors:
@@ -1779,6 +1826,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_EFFORT,
         help=f"builder reasoning effort as EVAL_EFFORT (default: {DEFAULT_EFFORT})",
     )
+    parser.add_argument(
+        "--baseline-gates-mode",
+        choices=("full", "minimal"),
+        default="full",
+        help="what the baseline arms' GATES.md says (default: full)",
+    )
     parser.add_argument("--out", type=Path, help="JSONL file to append trial record")
     return parser
 
@@ -1804,6 +1857,7 @@ def main(argv: list[str] | None = None) -> int:
             isolation=args.isolation,
             agent_timeout_seconds=args.agent_timeout_seconds,
             effort=args.effort,
+            baseline_gates_mode=args.baseline_gates_mode,
             root=ROOT,
         )
     except TrialCrashedError as exc:

@@ -143,6 +143,12 @@ remediation PRD.
 - `HIGH-05`: the sanitizer builds of tasks 06 and 07 stop on the first UBSan
   report, in the public commands and the gates, so signed overflow now fails
   them. A test checks every task's commands and prompt for the flag.
+- `HIGH-06`: knobs to calibrate difficulty. `claude-trial-agent.py` takes
+  `--max-turns` and `--allowed-tools` (passed as `claude --tools`, which
+  removes the other tools); the suite takes `--baseline-gates-mode minimal`.
+  Records carry them and the report states them. The docs define two regimes:
+  quality uplift with full tools, and pass-rate uplift with a constrained
+  builder.
 
 ## Unreleased: protocol uplift benchmark
 

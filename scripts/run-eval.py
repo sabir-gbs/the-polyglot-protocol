@@ -66,13 +66,32 @@ def _is_safe_existing_workspace(workspace: Path) -> bool:
     return (workspace / MARKER_FILE).is_file()
 
 
-def _render_public_gates_md(manifest: dict[str, object]) -> str:
-    """Generate ``GATES.md`` exposing public contract, gates, and safety rules."""
+def _entrypoints(manifest: dict[str, object]) -> list[str]:
+    """Return the build command and the command that runs the builder's tests."""
+    public = manifest.get("public_commands", [])
+    commands = [str(c) for c in public] if isinstance(public, list) else []
+    gates = manifest.get("gates", {})
+    tests = gates.get("G4_tests", {}) if isinstance(gates, dict) else {}
+    own = tests.get("builder_command") if isinstance(tests, dict) else None
+    test_command = str(own) if own else (commands[-1] if commands else "")
+    return list(dict.fromkeys([*commands[:1], test_command]))
+
+
+def _render_public_gates_md(
+    manifest: dict[str, object], *, minimal: bool = False
+) -> str:
+    """Generate ``GATES.md`` exposing public contract, gates, and safety rules.
+
+    ``minimal`` keeps only the files and the build and test commands.
+    """
     lines = [
         f"# Public Verification Gates — {manifest.get('id', '')}",
         "",
-        "These public rules govern both Baseline and Treatment arms.",
-        "",
+        *(
+            []
+            if minimal
+            else ["These public rules govern both Baseline and Treatment arms.", ""]
+        ),
         "## Required Files",
         "",
     ]
@@ -84,6 +103,11 @@ def _render_public_gates_md(manifest: dict[str, object]) -> str:
     if isinstance(raw_locked, list) and raw_locked:
         lines.extend(["", "## Locked Files (Do Not Modify)", ""])
         lines.extend(f"- `{item}`" for item in raw_locked)
+
+    if minimal:
+        lines.extend(["", "## Build and Test Commands", "", "```sh"])
+        lines.extend([*_entrypoints(manifest), "```"])
+        return "\n".join(lines) + "\n"
 
     lines.extend(["", "## Public Commands (Run Before Finishing)", ""])
     raw_public = manifest.get("public_commands", [])
@@ -186,6 +210,7 @@ def _populate_staged_workspace(
     prompt_file: Path,
     manifest: dict[str, object],
     treatment_sources: list[tuple[str, Path]],
+    minimal_gates: bool,
 ) -> str:
     """Populate ``staged`` workspace and return SHA-256 hex of delivered guidance."""
     hasher = hashlib.sha256()
@@ -194,7 +219,7 @@ def _populate_staged_workspace(
     )
     shutil.copy2(prompt_file, staged / "PROMPT.md")
     (staged / "GATES.md").write_text(
-        _render_public_gates_md(manifest), encoding="utf-8"
+        _render_public_gates_md(manifest, minimal=minimal_gates), encoding="utf-8"
     )
     (staged / MARKER_FILE).write_text(f"{task_id}\n", encoding="utf-8")
 
@@ -235,6 +260,7 @@ def _swap_staged_workspace(
     prompt_file: Path,
     manifest: dict[str, object],
     treatment_sources: list[tuple[str, Path]],
+    minimal_gates: bool,
 ) -> str:
     """Build staged workspace in a sibling temp dir and atomically swap into place."""
     resolved_ws.parent.mkdir(parents=True, exist_ok=True)
@@ -253,6 +279,7 @@ def _swap_staged_workspace(
             prompt_file=prompt_file,
             manifest=manifest,
             treatment_sources=treatment_sources,
+            minimal_gates=minimal_gates,
         )
         if resolved_ws.exists():
             resolved_ws.rename(backup)
@@ -287,6 +314,7 @@ def provision_workspace(
     *,
     force: bool = False,
     context_out: Path | None = None,
+    baseline_gates_mode: str = "full",
     root: Path = ROOT,
 ) -> dict[str, object]:
     """Create an isolated benchmark workspace for ``task_id`` and ``arm``.
@@ -298,6 +326,8 @@ def provision_workspace(
         force: Replace an existing empty or marker-owned eval workspace.
         context_out: External JSON path for run context metadata (defaults to
             ``<workspace>.context.json`` outside the workspace).
+        baseline_gates_mode: ``full``, or ``minimal`` to leave lint, type and
+            banned-pattern rules out of the baseline arms' ``GATES.md``.
         root: Repository root directory.
 
     Returns:
@@ -305,8 +335,8 @@ def provision_workspace(
 
     Raises:
         FileNotFoundError: If the task manifest, scaffold, or cards are missing.
-        SystemExit: On invalid ``task_id``/``arm``, unsafe path, or unowned
-            non-empty destination.
+        SystemExit: On invalid ``task_id``/``arm``/``baseline_gates_mode``,
+            unsafe path, or unowned non-empty destination.
 
     Time complexity:
         O(F + B), where F is copied file count and B is byte size.
@@ -319,6 +349,10 @@ def provision_workspace(
         raise SystemExit(msg)
     if arm not in VALID_ARMS:
         msg = f"error: invalid arm {arm!r}; expected one of {sorted(VALID_ARMS)}"
+        raise SystemExit(msg)
+
+    if baseline_gates_mode not in {"full", "minimal"}:
+        msg = f"error: invalid baseline_gates_mode {baseline_gates_mode!r}"
         raise SystemExit(msg)
 
     resolved_ws = _validate_workspace_target(root, workspace)
@@ -352,6 +386,7 @@ def provision_workspace(
         prompt_file=prompt_file,
         manifest=manifest,
         treatment_sources=treatment_sources,
+        minimal_gates=baseline_gates_mode == "minimal" and arm != "treatment",
     )
 
     ctx_path = (
@@ -403,6 +438,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="replace an existing empty or marker-owned eval workspace",
     )
+    parser.add_argument(
+        "--baseline-gates-mode",
+        choices=("full", "minimal"),
+        default="full",
+        help="minimal gives the baseline arms only the files, locked files and "
+        "build and test commands",
+    )
     return parser
 
 
@@ -416,6 +458,7 @@ def main(argv: list[str] | None = None) -> int:
         args.workspace,
         force=args.force,
         context_out=args.context_out,
+        baseline_gates_mode=args.baseline_gates_mode,
         root=ROOT,
     )
     print(json.dumps(context, indent=2))

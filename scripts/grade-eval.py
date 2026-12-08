@@ -153,6 +153,9 @@ class EvalRecord(TypedDict):
     usage: NotRequired[Usage | None]
     host_repo_access: NotRequired[bool]
     grading_jail: NotRequired[bool]
+    max_turns: NotRequired[int]
+    allowed_tools: NotRequired[str]
+    baseline_gates_mode: NotRequired[str]
 
 
 IGNORED_TREE_DIRS: frozenset[str] = frozenset(
@@ -1454,6 +1457,9 @@ ALLOWED_RECORD_KEYS: frozenset[str] = REQUIRED_RECORD_KEYS | {
     "grading_jail",
     "usage",
     "edge_cases",
+    "max_turns",
+    "allowed_tools",
+    "baseline_gates_mode",
 }
 USAGE_KEYS: frozenset[str] = frozenset(
     {"cost_usd", "input_tokens", "output_tokens", "duration_ms", "calls"}
@@ -1619,6 +1625,20 @@ def _validate_edge_cases(edge: object) -> list[str]:
     return []
 
 
+def _validate_calibration(rec: dict[str, object]) -> list[str]:
+    """Validate the optional builder-cap and gates-mode fields."""
+    errors: list[str] = []
+    turns = rec.get("max_turns", 1)
+    if not (_is_count(turns) and turns >= 1):
+        errors.append("max_turns must be a positive integer")
+    tools = rec.get("allowed_tools", "Read")
+    if not (isinstance(tools, str) and tools):
+        errors.append("allowed_tools must be a non-empty string")
+    if rec.get("baseline_gates_mode", "full") not in {"full", "minimal"}:
+        errors.append("baseline_gates_mode must be full or minimal")
+    return errors
+
+
 def validate_record_invariants(record: EvalRecord | dict[str, object]) -> list[str]:
     """Validate a record against every constraint in ``evals/run-config.schema.json``.
 
@@ -1650,6 +1670,7 @@ def validate_record_invariants(record: EvalRecord | dict[str, object]) -> list[s
     errors.extend(_validate_gate_objects(rec.get("gates")))
     errors.extend(_validate_usage(rec.get("usage")))
     errors.extend(_validate_edge_cases(rec.get("edge_cases")))
+    errors.extend(_validate_calibration(rec))
     return errors
 
 

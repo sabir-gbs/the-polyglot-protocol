@@ -46,6 +46,20 @@
       "enum": ["sandbox", "home", "cli-native", "docker", null]
     },
     "host_repo_access": { "type": "boolean" },
+    "max_turns": {
+      "description": "Turn cap of the builder, when one was set.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "allowed_tools": {
+      "description": "The only tools the builder had, when restricted.",
+      "type": "string",
+      "minLength": 1
+    },
+    "baseline_gates_mode": {
+      "description": "Present when the baseline arms of the run got minimal GATES.md.",
+      "enum": ["full", "minimal"]
+    },
     "grading_jail": {
       "description": "Whether graded commands ran under bubblewrap (harness 2.4.0 and later).",
       "type": "boolean"
