@@ -1461,7 +1461,8 @@ def keep_workspace_copy(workspace: Path, dest: Path) -> None:
 
     Symlinks (such as a shared ``node_modules``) are copied as links, and
     build output and tool caches (``target/``, ``__pycache__/``, ...) are left
-    out because they are not part of the submission.
+    out because they are not part of the submission. The copy is built in a
+    temporary sibling folder and renamed, so ``dest`` is complete or absent.
 
     Args:
         workspace: Trial workspace after the last agent attempt.
@@ -1472,6 +1473,7 @@ def keep_workspace_copy(workspace: Path, dest: Path) -> None:
 
     Raises:
         FileExistsError: If ``dest`` already exists.
+        OSError: If a file cannot be copied.
 
     Time complexity:
         O(B), where B is the copied byte size.
@@ -1483,7 +1485,10 @@ def keep_workspace_copy(workspace: Path, dest: Path) -> None:
         msg = f"error: keep-workspace destination already exists: {dest}"
         raise FileExistsError(msg)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(workspace, dest, symlinks=True, ignore=_ignore_build_dirs)
+    with tempfile.TemporaryDirectory(prefix=".tmp-", dir=dest.parent) as staging:
+        staged = Path(staging) / dest.name
+        shutil.copytree(workspace, staged, symlinks=True, ignore=_ignore_build_dirs)
+        staged.rename(dest)
 
 
 def _sandbox_for(isolation: str, docker_image: str | None) -> str | None:

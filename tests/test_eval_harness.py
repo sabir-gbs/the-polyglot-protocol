@@ -703,3 +703,18 @@ def test_minimal_mode_leaves_the_treatment_gates_whole(tmp_path: Path) -> None:
 
     assert minimal == full
     assert "Banned Unsafe Patterns" in full
+
+
+def test_bundle_links_are_resolved_without_reading_the_host(tmp_path: Path) -> None:
+    # A bundle folder whose path happens to be a symlink on this host.
+    (tmp_path / "real").mkdir()
+    (tmp_path / "alias").symlink_to(tmp_path / "real")
+    folder = Path(*(tmp_path / "alias").parts[1:])
+
+    text = runner._sanitize_bundle_markdown(
+        "[a](other.md#part) [b](./sub/../other.md) [c](../gone.md)\n",
+        rel_path=folder / "page.md",
+        bundled_paths=frozenset({folder / "other.md"}),
+    )
+
+    assert text == "[a](other.md#part) [b](./sub/../other.md) `c`\n"

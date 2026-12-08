@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import posixpath
 import re
 import shutil
 import tempfile
@@ -155,9 +156,9 @@ def _sanitize_bundle_markdown(
         target_part = raw_target.split("#", 1)[0].split("?", 1)[0]
         if not target_part:
             return match.group(0)
-        resolved = Path(
-            *(Path("/") / rel_path.parent / target_part).resolve().parts[1:]
-        )
+        # Resolve the link as text: the host's own files must not matter.
+        joined = posixpath.join("/", rel_path.parent.as_posix(), target_part)
+        resolved = Path(posixpath.normpath(joined).lstrip("/"))
         if resolved in bundled_paths:
             return match.group(0)
         return f"`{label}`"

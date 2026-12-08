@@ -2294,3 +2294,32 @@ def test_without_require_clean_git_a_dirty_checkout_still_runs(tmp_path: Path) -
     proc, out = _run_suite_in(checkout, tmp_path)
     assert proc.returncode == 0, proc.stderr
     assert len(out.read_text(encoding="utf-8").splitlines()) == 2
+
+
+# --- keep_workspace_copy ----------------------------------------------------
+
+
+def test_failed_workspace_copy_leaves_nothing_behind(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "answer.py").write_text("print(1)\n", encoding="utf-8")
+    os.mkfifo(workspace / "pipe")  # copying a named pipe raises an OSError
+    keep = tmp_path / "keep"
+    with pytest.raises(OSError, match="pipe"):
+        trial_driver.keep_workspace_copy(workspace, keep / "treatment")
+    assert list(keep.iterdir()) == []
+
+
+def test_workspace_copy_leaves_only_the_destination(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    (workspace / "src").mkdir(parents=True)
+    (workspace / "src" / "answer.py").write_text("print(1)\n", encoding="utf-8")
+    (workspace / "latest").symlink_to("src/answer.py")
+    keep = tmp_path / "keep"
+    trial_driver.keep_workspace_copy(workspace, keep / "treatment")
+    assert [path.name for path in keep.iterdir()] == ["treatment"]
+    assert (keep / "treatment" / "latest").is_symlink()
+    assert (keep / "treatment" / "latest").read_text(encoding="utf-8") == "print(1)\n"
+    assert (keep / "treatment").stat().st_mode == workspace.stat().st_mode
+    with pytest.raises(FileExistsError):
+        trial_driver.keep_workspace_copy(workspace, keep / "treatment")

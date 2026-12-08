@@ -229,6 +229,9 @@ remediation PRD.
 - Tasks `01` to `10b` now declare `"split": "core"`, and
   `validate-language-guidance.py` fails on a `task.json` split that is missing or
   differs from `evals/task-inventory.json`, or a split list naming an unknown task.
+- A kept trial workspace is now copied to a temporary sibling and renamed, so a
+  failed copy leaves nothing behind. Links in the bundled protocol text are
+  resolved as text, never against the host's files; the bundle is unchanged.
 
 ## Unreleased: protocol uplift benchmark
 
