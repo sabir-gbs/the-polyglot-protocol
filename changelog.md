@@ -16,9 +16,11 @@ task noted under known limits, and adds eight eval tasks.
 - A determined submission can still cheat the hidden tests, most simply on the
   C and C++ tasks, where a load-time hook the pattern checks miss can run before
   the nonce is read ([details](docs/evals/small-model-benchmarks.md)). The last
-  review of the grader stopped before it finished.
-- Zig has no eval task. The Bash, PHP and Ruby tasks have no type-check gate, and
-  the eval image's PHP and Ruby are older than their cards' baselines.
+  review of the grader stopped before it finished. Accepted for this release
+  candidate.
+- Zig has no eval task. Accepted for this release candidate.
+- The Bash, PHP and Ruby tasks have no type-check gate, and the eval image's PHP
+  and Ruby are older than their cards' baselines.
 - The harness has run on Linux only, and the grading jail exposes no GPU.
 - A measured program that ignores `SIGCHLD` hides its children's CPU time and
   memory from the figures.
