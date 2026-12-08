@@ -2694,6 +2694,9 @@ def main(argv: list[str] | None = None, *, blind_pair_fn: BlindFn | None = None)
     """
     args = build_parser().parse_args(argv)
     try:
+        # Code-only blinding grades each stripped copy before any review.
+        if args.strip_mode == "code-only" and not args.dry_run:
+            _load_sibling("jail.py").require_jail()
         ctx = _build_context(args, blind_pair_fn)
         pairs = _select_pairs(args)
         if not args.dry_run:

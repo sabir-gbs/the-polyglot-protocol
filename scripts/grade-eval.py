@@ -1828,6 +1828,7 @@ def grade_submission(
         msg = f"missing submission directory: {submission_dir}"
         raise FileNotFoundError(msg)
 
+    _jail.require_jail()
     manifest: dict[str, object] = json.loads(task_json.read_text(encoding="utf-8"))
     nonce = secrets.token_hex(8)
     env = _build_env(root)
@@ -2300,21 +2301,30 @@ def _load_context(parser: argparse.ArgumentParser, path: Path) -> dict[str, obje
     return context
 
 
-def main(argv: list[str] | None = None) -> int:
-    """CLI entry point for ``grade-eval.py``."""
-    parser = build_parser()
-    args = parser.parse_args(argv)
-
+def _run_verification(args: argparse.Namespace) -> int:
+    """Run ``--verify-bench``, or else ``--verify-self``; return the exit code."""
     if args.verify_bench:
         # Measured code must not read this process's environment through /proc.
         _jail.hide_this_process()
         return run_verify_bench(EVALS_DIR, strict=args.strict)
+    code, _ = run_verify_self(
+        EVALS_DIR, strict=args.strict, out_path=args.out, root=ROOT
+    )
+    return code
 
-    if args.verify_self:
-        code, _ = run_verify_self(
-            EVALS_DIR, strict=args.strict, out_path=args.out, root=ROOT
-        )
-        return code
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point for ``grade-eval.py``."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        _jail.require_jail()
+    except _jail.JailUnavailableError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+
+    if args.verify_bench or args.verify_self:
+        return _run_verification(args)
 
     if not args.task or args.submission is None:
         parser.error(

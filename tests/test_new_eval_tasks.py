@@ -134,6 +134,7 @@ def _attacked_ruby(tmp_path: Path, head: str) -> Path:
 def unjailed(monkeypatch: pytest.MonkeyPatch) -> None:
     """Act like a host without bubblewrap, so probes reach the test."""
     monkeypatch.setattr(grader._jail, "bwrap_path", lambda: None)
+    monkeypatch.setenv("POLYGLOT_ALLOW_UNJAILED", "1")
 
 
 @pytest.mark.usefixtures("unjailed")

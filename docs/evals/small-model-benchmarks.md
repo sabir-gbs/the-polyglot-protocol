@@ -171,9 +171,11 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   cache. It stops 32-bit programs and covers x86-64 and AArch64 only. Runs
   still share the machine, so timing can pass information between them.
   Records carry `grading_jail`.
-  Where `bwrap` cannot start (for example inside the eval Docker image),
-  commands run unjailed, the harness warns, and the field is `false`: rely on
-  the container itself, and treat the host's files as readable by submissions.
+  Where `bwrap` cannot start, the grader, the measure step, trials, suites and
+  the stripped-copy check stop before running anything. Setting
+  `POLYGLOT_ALLOW_UNJAILED=1` lets them run unjailed (the harness warns and the
+  field is `false`); do that only in a disposable container or VM, as the eval
+  Docker image does, because submissions can then read its files and processes.
 - **Credential scrubbing**: gate subprocesses receive the host environment
   minus credential-like variables (names containing `KEY`, `TOKEN`, `SECRET`,
   `PASSWORD`, `CREDENTIAL`, `AUTH`, `COOKIE`, or prefixed `ANTHROPIC_`,

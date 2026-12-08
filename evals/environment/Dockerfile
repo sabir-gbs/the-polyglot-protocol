@@ -17,6 +17,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     DOTNET_ROOT=/opt/dotnet \
     DOTNET_CLI_TELEMETRY_OPTOUT=1 \
     UV_PYTHON_INSTALL_DIR=/opt/uv-python \
+    POLYGLOT_ALLOW_UNJAILED=1 \
     PATH="/opt/venv/bin:/opt/cargo/bin:/opt/dotnet:/usr/local/go/bin:${PATH}"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

@@ -9,6 +9,13 @@ First release candidate. It closes the 30 findings of a repository-wide gap
 review (the `CRIT`, `HIGH`, `MED` and `LOW` IDs below), apart from the Zig eval
 task noted under known limits, and adds eight eval tasks.
 
+### Security fixes from the pre-release review
+
+- Submitted code is no longer run unjailed when bubblewrap cannot start. The
+  grader, measure step, trials, suites and stripped-copy check now stop unless
+  `POLYGLOT_ALLOW_UNJAILED=1`; the eval Docker image sets it. On a host without
+  bubblewrap, including macOS, set it only inside a disposable container or VM.
+
 ### Known limits
 
 - No model uplift is established: the one pilot of the benchmark tasks passed

@@ -1271,6 +1271,11 @@ def main(argv: list[str] | None = None) -> int:
     # Measured code must not read this process's environment through /proc.
     _jail.hide_this_process()
     args = parser.parse_args(argv)
+    try:
+        _jail.require_jail()
+    except _jail.JailUnavailableError as exc:
+        print(exc, file=sys.stderr)
+        return 2
     tasks_dir: Path = args.tasks_dir
     if args.overwrite and args.run_dir is None:
         print("--overwrite needs --run-dir", file=sys.stderr)

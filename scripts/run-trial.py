@@ -1504,12 +1504,15 @@ def _sandbox_for(isolation: str, docker_image: str | None) -> str | None:
     """Validate ``isolation``; return the ``bwrap`` path when it is used.
 
     Raises:
-        ValueError: If ``isolation`` is not a known mode.
+        ValueError: If ``isolation`` is not a known mode, or the submission
+            could not be graded in a jail (checked before any builder runs).
         SandboxUnavailableError: If ``sandbox`` cannot run on this host.
     """
     if isolation not in ISOLATION_CHOICES:
         msg = f"isolation must be one of {', '.join(ISOLATION_CHOICES)}: {isolation}"
         raise ValueError(msg)
+    # Refuse builders whose code could not then be graded in a jail.
+    _load_sibling("jail.py").require_jail()
     if isolation == SANDBOX_ISOLATION and not docker_image:
         return require_sandbox()
     return None

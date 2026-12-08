@@ -340,6 +340,7 @@ def test_the_syscall_filter_refuses_only_what_it_should(
 def unjailed(monkeypatch: pytest.MonkeyPatch) -> None:
     """Act like a host without bubblewrap, so probes reach the test."""
     monkeypatch.setattr(grader._jail, "bwrap_path", lambda: None)
+    monkeypatch.setenv("POLYGLOT_ALLOW_UNJAILED", "1")
 
 
 @pytest.mark.usefixtures("unjailed")

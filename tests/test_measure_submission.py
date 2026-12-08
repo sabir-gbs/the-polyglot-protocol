@@ -29,6 +29,7 @@ def unjailed(monkeypatch: pytest.MonkeyPatch) -> None:
     the guards under test must hold on their own where no jail can start.
     """
     monkeypatch.setattr(ms._jail, "bwrap_path", lambda: None)
+    monkeypatch.setenv("POLYGLOT_ALLOW_UNJAILED", "1")
 
 
 def make_task(

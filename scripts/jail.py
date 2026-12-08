@@ -9,8 +9,9 @@ keyrings are not namespaced and would carry data from one run to the next (and
 show the caller's own keys). ``cachestat`` is refused too: it reports what an
 earlier run left in the shared page cache.
 
-Where bubblewrap cannot start (for example inside the eval Docker image),
-callers run the command as is and record that it was not jailed.
+Where bubblewrap cannot start, nothing runs unless ``ALLOW_UNJAILED_ENV`` is
+``1``, which a disposable container (the eval Docker image sets it) or VM may
+do; callers then run the command as is and record that it was not jailed.
 """
 
 from __future__ import annotations
@@ -30,6 +31,8 @@ from pathlib import Path
 
 PROBE_TIMEOUT_S = 30
 PR_SET_DUMPABLE = 4
+# Set to ``1`` only where the whole machine or container is the boundary.
+ALLOW_UNJAILED_ENV = "POLYGLOT_ALLOW_UNJAILED"
 # Folders tools write inside a shared ``node_modules`` (Vite fails without them).
 DEPS_CACHE_DIRS: tuple[str, ...] = (".cache", ".vite", ".vite-temp")
 # Toolchain folders under ``HOME`` that hold programs and packages, no secrets.
@@ -207,7 +210,8 @@ def masked_paths(root: Path) -> list[Path]:
 def bwrap_path() -> str | None:
     """Return ``bwrap`` if it can build a jail on this host, else None.
 
-    The first failure prints a warning to standard error.
+    Where running unjailed was allowed, the first failure prints a warning to
+    standard error.
     """
     bwrap = shutil.which("bwrap")
     if bwrap is not None:
@@ -223,12 +227,47 @@ def bwrap_path() -> str | None:
             probe = None
         if probe is not None and probe.returncode == 0:
             return bwrap
-    print(
-        "warning: bubblewrap cannot start here, so submitted code is NOT jailed; "
-        "records say so",
-        file=sys.stderr,
-    )
+    if os.environ.get(ALLOW_UNJAILED_ENV) == "1":
+        print(
+            "warning: bubblewrap cannot start here, so submitted code is NOT "
+            "jailed; records say so",
+            file=sys.stderr,
+        )
     return None
+
+
+class JailUnavailableError(ValueError):
+    """Submitted code would run unjailed and the operator did not allow that."""
+
+
+def require_jail() -> str | None:
+    """Return ``bwrap``, or None where running unjailed was allowed.
+
+    Call this before doing any work that ends in running submitted code.
+
+    Returns:
+        The path of ``bwrap``, or None when no jail can start and
+        ``ALLOW_UNJAILED_ENV`` is ``1``.
+
+    Raises:
+        JailUnavailableError: If no jail can start and that was not allowed.
+
+    Time complexity:
+        O(1) after the first probe.
+
+    Space complexity:
+        O(1).
+    """
+    bwrap = bwrap_path()
+    if bwrap is None and os.environ.get(ALLOW_UNJAILED_ENV) != "1":
+        msg = (
+            "error: bubblewrap cannot start here, so submitted code would run "
+            "with your files, network and processes in reach. Install or enable "
+            f"bubblewrap, or set {ALLOW_UNJAILED_ENV}=1 inside a disposable "
+            "container or VM."
+        )
+        raise JailUnavailableError(msg)
+    return bwrap
 
 
 def _toolchain_dirs(env: dict[str, str]) -> list[Path]:
@@ -330,10 +369,11 @@ def wrap(
             jail's ``/dev`` otherwise has none.
 
     Returns:
-        The full argument list, or ``argv`` unchanged when no jail can start.
+        The full argument list, or ``argv`` unchanged when no jail can start
+        and running unjailed was allowed.
 
     Raises:
-        None.
+        JailUnavailableError: If no jail can start and that was not allowed.
 
     Time complexity:
         O(P), where P is the number of ``PATH`` entries.
@@ -341,7 +381,7 @@ def wrap(
     Space complexity:
         O(P).
     """
-    bwrap = bwrap_path()
+    bwrap = require_jail()
     if bwrap is None:
         return argv
     masked = masked_paths(root)
