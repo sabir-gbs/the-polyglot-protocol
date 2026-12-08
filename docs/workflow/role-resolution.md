@@ -92,7 +92,7 @@ Re-probe before relying on a row.
 
 | Harness | Headless | Model per run | Read-only mechanism observed | Notes |
 |---|---|---|---|---|
-| Codex | `exec` | `-m` | `--sandbox read-only` (OS level) | |
+| Codex | `exec` | `-m` | `--sandbox read-only` (OS level) | Stops writes only: it reads every host file. Profiles use a `-c default_permissions` profile scoped to the work folder instead (checked 2026-12-08) |
 | Claude Code | `-p` | `--model` | `--tools` allowlist (re-checked 2026-12-07); `--allowedTools`, `--disallowedTools` | Profiles use `--tools` with `--strict-mcp-config` so no MCP server loads |
 | OpenCode | `run` | `-m provider/model` | per-agent `permission` config | Scripted auditors need `mode: "all"`: with `mode: "subagent"`, `opencode run --agent` silently falls back to the default agent and loses its read-only permissions. Subagent depth defaults to 1 |
 | Grok | `-p/--single`, `--prompt-file` | `-m` | `--allowedTools`, `--disallowed-tools` | Single family |

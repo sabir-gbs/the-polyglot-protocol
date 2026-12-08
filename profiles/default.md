@@ -13,7 +13,7 @@ this file.
       "roles": ["orchestrator", "auditor_b", "worker"]
     },
     "codex": {
-      "command": "codex exec --ignore-user-config --ephemeral --sandbox read-only --skip-git-repo-check -m {model} --output-last-message {output_file} \"$(cat {prompt_file})\"",
+      "command": "codex exec --ignore-user-config --ephemeral -c 'default_permissions=\"review\"' -c 'permissions.review.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"read\"}}' -c 'shell_environment_policy.inherit=\"core\"' --skip-git-repo-check -m {model} --output-last-message {output_file} \"$(cat {prompt_file})\"",
       "roles": ["auditor_a"]
     }
   },
@@ -45,8 +45,11 @@ this profile runs the gate in `full` independence.
 Every role here is read-only and isolated. Claude Code gets an allowlist of
 read tools (`--tools Read,Glob,Grep`), no MCP servers (`--strict-mcp-config`),
 project settings only, no skills or slash commands, and no saved session; the
-worker returns its answer as text. Codex runs in its read-only sandbox without
-the user's `config.toml` (so without user MCP servers) and saves no session.
+worker returns its answer as text. Codex runs without the user's `config.toml`
+(so without user MCP servers), saves no session, and uses a `review` permission
+profile: it can read the folder it runs in and the system's own files, writes
+nothing, and passes only core environment variables to its commands. Do not
+swap this for `--sandbox read-only`, which can read every file on the host.
 `scripts/validate-workspace.py` rejects a `claude -p` command that drops any of
 these flags.
 

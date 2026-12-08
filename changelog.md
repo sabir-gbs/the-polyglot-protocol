@@ -30,6 +30,10 @@ task noted under known limits, and adds eight eval tasks.
 - Sandboxed code and builders are limited to 4096 processes, 4 GiB files and no
   core dumps, are first in line when memory runs out, and a gate or benchmark
   that floods its output now fails instead of filling the harness's memory.
+- Codex reviewers in the shipped profiles can read only their work folder and
+  system files, and their commands no longer see the caller's environment.
+  `--sandbox read-only` stopped writes but let them read any file on the host.
+  Copy the new `-c` flags into your own profiles.
 
 ### Known limits
 

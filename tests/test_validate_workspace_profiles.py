@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import importlib.util
+import itertools
+import shlex
 import sys
 import tempfile
 from datetime import date
@@ -358,3 +360,30 @@ def test_hidden_directories_are_skipped() -> None:
     filename_errors = [e for e in errors if any(rule in e for rule in rules)]
     assert not any(".hidden/Bad_File1.md" in e for e in filename_errors)
     assert any("visible/Bad_File2.md" in e for e in filename_errors)
+
+
+# Codex's --sandbox read-only still reads every host file and passes the
+# caller's environment on, so shipped reviewers use a scoped permission profile.
+CODEX_CONFINEMENT = (
+    'default_permissions="review"',
+    'permissions.review.filesystem={":minimal"="read",":workspace_roots"={"."="read"}}',
+    'shell_environment_policy.inherit="core"',
+)
+
+
+def test_shipped_codex_reviewers_only_read_their_work_folder() -> None:
+    commands = []
+    for path in sorted((ROOT / "profiles").glob("*.md")):
+        data = VW.extract_profile_json(path.read_text(encoding="utf-8"))
+        commands += [
+            (path.name, entry["command"])
+            for entry in data["harnesses"].values()
+            if entry["command"].startswith("codex ")
+        ]
+    assert {name for name, _ in commands} == {"default.md", "uplift-benchmark.md"}
+    for name, command in commands:
+        words = shlex.split(command)
+        settings = [value for flag, value in itertools.pairwise(words) if flag == "-c"]
+        assert set(CODEX_CONFINEMENT) <= set(settings), name
+        # A sandbox flag would replace the permission profile.
+        assert not {"-s", "--sandbox"} & set(words), name
