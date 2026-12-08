@@ -508,24 +508,25 @@ def _run_shell_gate(
         stdin=subprocess.DEVNULL if stdin_text is None else subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        errors="replace",
         env=env,
         start_new_session=True,
     )
     try:
-        stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout_seconds)
+        output = _jail.communicate_capped(proc, stdin_text, timeout_seconds)
+        stopped = f"output passed {_jail.OUTPUT_LIMIT} characters"
     except subprocess.TimeoutExpired:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGKILL)
-        proc.communicate()
+        output, stopped = None, f"timed out after {timeout_seconds}s"
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    if output is None:
         return GateResult(
             status="FAIL",
             command=command,
             exit_code=None,
-            evidence=f"timed out after {timeout_seconds}s (process group killed)",
+            evidence=f"{stopped} (process group killed)",
         )
-
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(proc.pid, signal.SIGKILL)
+    stdout, stderr = output
     if stdout_sink is not None:
         stdout_sink.append(stdout)
     combined = "\n".join(part for part in (stdout.strip(), stderr.strip()) if part)

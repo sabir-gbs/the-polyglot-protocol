@@ -22,15 +22,27 @@ import errno
 import functools
 import os
 import platform
+import resource
 import shutil
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
+from typing import IO
 
 PROBE_TIMEOUT_S = 30
 PR_SET_DUMPABLE = 4
+# Limits for each sandbox. Processes are counted per user namespace, so a fork
+# bomb stops inside it (the kernel does not limit root). Memory has no cap of
+# its own; the launcher makes sandboxed processes the first the kernel kills.
+PROCESS_LIMIT = 4096
+FILE_LIMIT_BYTES = 4 * 1024**3
+# Most characters of one output stream the harness keeps from submitted code.
+OUTPUT_LIMIT = 16 * 1024**2
 # Set to ``1`` only where the whole machine or container is the boundary.
 ALLOW_UNJAILED_ENV = "POLYGLOT_ALLOW_UNJAILED"
 # Folders tools write inside a shared ``node_modules`` (Vite fails without them).
@@ -83,6 +95,11 @@ if ruleset >= 0:
         libc.prctl(38, 1, 0, 0, 0)
         libc.syscall(446, ruleset, 0)
     os.close(ruleset)
+try:
+    with open("/proc/self/oom_score_adj", "w") as score:
+        score.write("1000")
+except OSError:
+    pass
 reader, writer = os.pipe()
 os.write(writer, bytes.fromhex(sys.argv[1]))
 os.close(writer)
@@ -169,6 +186,93 @@ def landlock_abi() -> int:
     """Return the kernel's Landlock ABI version, or 0 or less where it has none."""
     # landlock_create_ruleset with LANDLOCK_CREATE_RULESET_VERSION.
     return int(ctypes.CDLL(None).syscall(444, None, 0, 1))
+
+
+def limit_command() -> list[str]:
+    """Return the ``prlimit`` prefix that caps a command run inside a sandbox."""
+    wanted = (
+        ("nproc", resource.RLIMIT_NPROC, PROCESS_LIMIT),
+        ("fsize", resource.RLIMIT_FSIZE, FILE_LIMIT_BYTES),
+    )
+    flags = []
+    for name, kind, value in wanted:
+        # A limit above the one this process already has cannot be set.
+        hard = resource.getrlimit(kind)[1]
+        flags.append(
+            f"--{name}={value if hard == resource.RLIM_INFINITY else min(value, hard)}"
+        )
+    return [shutil.which("prlimit") or "prlimit", *flags, "--core=0", "--"]
+
+
+def _kill_group(pid: int) -> None:
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pid, signal.SIGKILL)
+
+
+def _drain(group: int, stream: IO[str], into: list[str], over: threading.Event) -> None:
+    """Read ``stream`` into ``into``; past ``OUTPUT_LIMIT``, kill ``group``."""
+    size = 0
+    with stream:
+        while chunk := stream.read(65536):
+            size += len(chunk)
+            if size > OUTPUT_LIMIT:
+                over.set()
+                _kill_group(group)
+                return
+            into.append(chunk)
+
+
+def communicate_capped(
+    proc: subprocess.Popen[str], text: str | None, timeout: float
+) -> tuple[str, str] | None:
+    """Do ``proc.communicate`` for untrusted code, keeping a bounded output.
+
+    Args:
+        proc: Process with piped output, leading its own process group.
+        text: Text for its standard input, when that is a pipe.
+        timeout: Wall-clock limit in seconds.
+
+    Returns:
+        ``(stdout, stderr)``, or None when a stream passed ``OUTPUT_LIMIT``;
+        the process group is then killed.
+
+    Raises:
+        subprocess.TimeoutExpired: After killing the process group.
+
+    Time complexity:
+        O(T) for the run time T.
+
+    Space complexity:
+        O(OUTPUT_LIMIT).
+    """
+    over = threading.Event()
+    kept: list[list[str]] = []
+    readers = []
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            kept.append([])
+            args = (proc.pid, stream, kept[-1], over)
+            readers.append(threading.Thread(target=_drain, args=args, daemon=True))
+            readers[-1].start()
+    deadline = time.monotonic() + timeout
+    if proc.stdin is not None:
+        with contextlib.suppress(BrokenPipeError):
+            proc.stdin.write(text or "")
+        with contextlib.suppress(BrokenPipeError):
+            proc.stdin.close()
+    for reader in readers:
+        reader.join(max(0.0, deadline - time.monotonic()))
+    try:
+        if any(reader.is_alive() for reader in readers):
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        proc.wait(max(0.0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        _kill_group(proc.pid)
+        proc.wait()
+        raise
+    if over.is_set():
+        return None
+    return "".join(kept[0]), "".join(kept[1])
 
 
 def blank_key_listings() -> list[str]:
@@ -423,7 +527,7 @@ def wrap(
         cmd += ["--bind", str(path.resolve()), str(path.resolve())]
     for device in devices or []:
         cmd += ["--dev-bind", str(device), str(device)]
-    cmd += ["--chdir", str(writable[0].resolve()), "--", *argv]
+    cmd += ["--chdir", str(writable[0].resolve()), "--", *limit_command(), *argv]
     return sandbox_command(bwrap, cmd)
 
 

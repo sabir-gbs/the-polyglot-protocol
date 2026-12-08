@@ -170,7 +170,11 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   also refuses `cachestat`, which reports what another run left in the page
   cache. It stops 32-bit programs and covers x86-64 and AArch64 only. Runs
   still share the machine, so timing can pass information between them.
-  Records carry `grading_jail`.
+  Records carry `grading_jail`. Each jailed command and sandboxed builder may
+  run 4096 processes (not enforced for root), write files up to 4 GiB each and
+  dump no core, and the kernel kills it first when memory runs out; there is no
+  memory cap. A gate or benchmark that prints more than 16 million characters
+  fails.
   Where `bwrap` cannot start, the grader, the measure step, trials, suites and
   the stripped-copy check stop before running anything. Setting
   `POLYGLOT_ALLOW_UNJAILED=1` lets them run unjailed (the harness warns and the

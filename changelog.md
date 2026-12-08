@@ -27,6 +27,9 @@ task noted under known limits, and adds eight eval tasks.
 - Builders can no longer connect to the host's abstract Unix sockets, such as
   the X server's, on Linux 6.12 or newer (Landlock). TCP services on localhost
   stay reachable.
+- Sandboxed code and builders are limited to 4096 processes, 4 GiB files and no
+  core dumps, are first in line when memory runs out, and a gate or benchmark
+  that floods its output now fails instead of filling the harness's memory.
 
 ### Known limits
 

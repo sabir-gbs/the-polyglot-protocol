@@ -699,7 +699,8 @@ def build_bwrap_sandbox_cmd(
     for path in [workspace, sandbox_home, *writable_files]:
         resolved = str(path.resolve())
         cmd += ["--bind", resolved, resolved]
-    cmd += ["--chdir", str(workspace.resolve()), "--", *inner_cmd]
+    cmd += ["--chdir", str(workspace.resolve()), "--"]
+    cmd += [*jail.limit_command(), *inner_cmd]
     command: list[str] = jail.sandbox_command(bwrap, cmd)
     return command
 

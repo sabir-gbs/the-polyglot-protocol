@@ -503,3 +503,95 @@ def test_a_kernel_that_cannot_scope_sockets_is_reported(
     trial_driver.require_sandbox()
 
     assert ("abstract sockets" in capsys.readouterr().err) is warned
+
+
+def _gate(command: str, folder: Path, timeout: int = 60) -> dict[str, object]:
+    return dict(
+        grader._run_shell_gate(
+            command, folder, grader._build_env(REPO_ROOT), timeout_seconds=timeout
+        )
+    )
+
+
+def test_jailed_code_cannot_start_unlimited_processes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(grader._jail, "PROCESS_LIMIT", 64)
+    (tmp_path / "fork.py").write_text(
+        "import os, time\n"
+        "for made in range(200):\n"
+        "    if os.fork() == 0:\n"
+        "        time.sleep(5)\n"
+        "        os._exit(0)\n"
+        "print('made them all')\n",
+        encoding="utf-8",
+    )
+
+    result = _gate("python3 fork.py", tmp_path)
+
+    # The kernel does not limit root's processes.
+    if os.getuid() != 0:
+        assert result["status"] == "FAIL", result["evidence"]
+        assert "Resource temporarily unavailable" in str(result["evidence"])
+
+
+def test_jailed_code_is_limited_and_first_to_be_killed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(grader._jail, "FILE_LIMIT_BYTES", 1024 * 1024)
+
+    settings = _gate("cat /proc/self/oom_score_adj; ulimit -c", tmp_path)
+    large = _gate("head -c 2000000 /dev/zero > large", tmp_path)
+
+    assert str(settings["evidence"]).split() == ["1000", "0"]
+    assert large["status"] == "FAIL", large["evidence"]
+    assert (tmp_path / "large").stat().st_size <= 1024 * 1024
+
+
+def test_a_builder_is_limited_too(tmp_path: Path) -> None:
+    done = _builder_run(
+        tmp_path, "probe.sh", "cat /proc/self/oom_score_adj; ulimit -c; ulimit -p", "sh"
+    )
+
+    assert done.stdout.split()[:2] == ["1000", "0"], done.stderr
+
+
+@pytest.mark.parametrize("stream", ["", " >&2"], ids=["stdout", "stderr"])
+def test_a_gate_that_floods_its_output_is_stopped(
+    stream: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(grader._jail, "OUTPUT_LIMIT", 100_000)
+
+    result = _gate(f"yes{stream}", tmp_path, timeout=30)
+
+    assert result["status"] == "FAIL"
+    assert "output passed 100000 characters" in str(result["evidence"])
+
+
+def test_output_under_the_limit_is_kept_whole(tmp_path: Path) -> None:
+    result = _gate("echo out; echo err >&2; printf '\\377\\n'", tmp_path)
+
+    assert result["status"] == "PASS", result["evidence"]
+    assert str(result["evidence"]).split() == ["out", "�", "err"]
+
+
+def test_a_gate_that_never_ends_still_times_out(tmp_path: Path) -> None:
+    result = _gate("echo started; sleep 30", tmp_path, timeout=2)
+
+    assert result["status"] == "FAIL"
+    assert "timed out after 2s" in str(result["evidence"])
+
+
+def test_a_benchmark_that_floods_its_output_is_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    measure = load_script("measure-submission.py")
+    monkeypatch.setattr(measure._jail, "OUTPUT_LIMIT", 100_000)
+
+    flood = measure.run_once(
+        "head -c 200000 /dev/zero | tr '\\0' x", tmp_path, 60, sample_gpu=False
+    )
+    quiet = measure.run_once("echo fine", tmp_path, 60, sample_gpu=False)
+
+    assert flood == {"error": "output passed 100000 characters"}
+    assert quiet["stdout"] == "fine\n"

@@ -118,7 +118,7 @@ GPU_UTIL_QUERY = ["nvidia-smi", "pmon", "-c", "1", "-s", "u"]
 # standard input, so the command can neither read nor fake the report.
 HELPER_CODE = """
 import ctypes, json, os, resource, signal, subprocess, sys, time
-cmd, cwd = sys.argv[1], sys.argv[2]
+cmd, cwd, limit = sys.argv[1], sys.argv[2], int(sys.argv[3])
 token = sys.stdin.read()
 if sys.platform == "linux":
     libc = ctypes.CDLL(None)
@@ -158,7 +158,8 @@ ru = resource.getrusage(resource.RUSAGE_CHILDREN)
 rss = ru.ru_maxrss / 1024.0 if sys.platform == "darwin" else float(ru.ru_maxrss)
 print(json.dumps({"token": token, "exit": proc.returncode, "wall": wall,
                   "cpu": ru.ru_utime + ru.ru_stime, "rss": rss,
-                  "stdout": proc.stdout, "stderr": proc.stderr[-2000:]}))
+                  "stdout": proc.stdout if len(proc.stdout) <= limit else None,
+                  "stderr": proc.stderr[-2000:]}))
 """
 
 
@@ -441,8 +442,9 @@ def run_once(
     command_env = dict(os.environ) if env is None else env
     # The private HOME and TMPDIR sit next to the work folder.
     private = [Path(env[n]) for n in ("HOME", "TMPDIR") if env and n in env]
+    helper = [sys.executable, "-I", "-c", HELPER_CODE, command, str(workdir)]
     argv = _jail.wrap(
-        [sys.executable, "-I", "-c", HELPER_CODE, command, str(workdir)],
+        [*helper, str(_jail.OUTPUT_LIMIT)],
         root=ROOT,
         env=command_env,
         writable=[workdir, *private],
@@ -487,6 +489,8 @@ def run_once(
     if info["exit"] != 0:
         tail = str(info["stderr"]).strip()[-300:]
         return {"error": f"exit code {info['exit']}: {tail}"}
+    if info["stdout"] is None:
+        return {"error": f"output passed {_jail.OUTPUT_LIMIT} characters"}
     info["error"] = None
     info["gpu"] = usage.memory()
     info["gpu_time_ms"] = usage.time_ms()
