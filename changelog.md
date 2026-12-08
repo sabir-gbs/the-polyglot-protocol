@@ -154,6 +154,13 @@ remediation PRD.
   defect-severity audit, defines the three audit criteria sets the group audit
   cites, and the group audit table points to them. The Python deep guide says
   the fast path overrides its ten rounds.
+- `HIGH-08`: lean installs and the validator agree. The validator's dev-only
+  script list and fallback task list match the installer and the task
+  inventory, `bench/` is an eval fixture folder, and lean installs leave out
+  `profiles/uplift-benchmark.md`. Backticked paths are checked in all five
+  installed workflow docs. Profile checks now cover `pins`, role-to-harness
+  membership and constraint types. The model-neutral check covers two more
+  workflow docs and more model names, and the execution loop names no model.
 
 ## Unreleased: protocol uplift benchmark
 

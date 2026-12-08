@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 
@@ -212,3 +213,10 @@ def test_misspelled_banned_pattern_scope_is_rejected(
     errors: list[str] = vlg._validate_banned_patterns("08-go-worker-pool", [rule])
 
     assert any(message in err for err in errors), errors
+
+
+def test_default_eval_tasks_match_the_task_inventory() -> None:
+    inventory = json.loads(
+        (REPO_ROOT / "evals" / "task-inventory.json").read_text(encoding="utf-8")
+    )
+    assert sorted(vlg.DEFAULT_EVAL_TASKS) == sorted(inventory["tasks"])

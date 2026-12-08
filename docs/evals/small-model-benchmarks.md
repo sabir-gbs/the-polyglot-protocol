@@ -322,7 +322,8 @@ hidden tests and runtime measurements grade both; two blind auditors from
 different model families review each pair as sides `A` and `B`; and a judge
 merges their findings. The design, its pre-registered metrics and the pilot
 deviation are in the repository's `protocol-uplift-benchmark-design.md`
-workflow doc (a lean install leaves it out); the model stack is in [`uplift-benchmark.md`](../../profiles/uplift-benchmark.md).
+workflow doc; the model stack is in the `uplift-benchmark.md` profile. A lean
+install leaves both out.
 
 ### Commands
 

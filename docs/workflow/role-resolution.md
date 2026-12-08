@@ -2,15 +2,14 @@
 
 How the audit gate's four roles are filled by models, and how harnesses are
 treated. The role contract itself lives in `artifact-group-audit-workflow.md`.
-The design rationale is in `model-agnostic-roles-design.md`.
+The design rationale stays in the source repository; installs leave it out.
 
 ## Status
 
 The profile format and the harness reference below are in force. The automatic
-resolver (`scripts/resolve-roles.py`), the dispatcher
-(`scripts/dispatch-role.py`), and the qualification fixture are a later plan and
-are not implemented yet. Until they exist, role-to-model mapping comes from the
-selected profile's `fallback` block.
+resolver, the dispatcher, and the qualification fixture are a later plan and are
+not implemented yet. Until they exist, role-to-model mapping comes from the
+selected profile's `pins` block, then its `fallback` block.
 
 ## Profile Selection
 
@@ -21,7 +20,9 @@ selected profile's `fallback` block.
 A profile is Markdown with one ` ```json ` block. Required keys: `name`,
 `harnesses`, `constraints`, `pins`, `fallback`, `verified_on`, `sources`.
 `scripts/validate-workspace.py` validates the shipped files in `profiles/` and
-warns when `verified_on` is older than 30 days. A `claude -p` harness command
+warns when `verified_on` is older than 30 days. Each `pins` and `fallback` entry
+must name a declared harness that lists the role, and the two auditors must
+resolve to different models. A `claude -p` harness command
 must run isolated: `--tools` listing only `Read`, `Glob`, `Grep` (or `""`),
 `--strict-mcp-config`, `--setting-sources project`, `--disable-slash-commands`,
 and `--no-session-persistence`, and never `--disallowedTools`, `--mcp-config`,

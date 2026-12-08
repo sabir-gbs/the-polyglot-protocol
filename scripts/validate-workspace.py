@@ -48,7 +48,7 @@ REQUIRED_WORKSPACE_FILES: tuple[Path, ...] = (
     Path("adapters/opencode/readme.md"),
 )
 EVAL_FIXTURE_SUBDIRS: frozenset[str] = frozenset(
-    {"scaffold", "hidden-tests", "reference", "faulty"}
+    {"scaffold", "hidden-tests", "reference", "faulty", "bench"}
 )
 DATE_STEM_PATTERN = re.compile(
     r"(?:19|20)\d{2}[-_]?(?:0[1-9]|1[0-2])(?:[-_]?(?:0[1-9]|[12]\d|3[01]))?"
@@ -120,8 +120,8 @@ def is_eval_fixture_file(rel_path: Path) -> bool:
         rel_path: Path relative to repository root.
 
     Returns:
-        True when the path lives under an eval scaffold/hidden-tests/reference/faulty
-        directory where target-language naming conventions apply.
+        True when the path lives under an eval scaffold/hidden-tests/reference/faulty/
+        bench directory where target-language naming conventions apply.
 
     Raises:
         None.
@@ -498,14 +498,34 @@ def _check_markdown_links_in_line(
     return errors
 
 
+# Both lists mirror install-skill.py (DEV_ONLY_SCRIPTS, KEEP_WORKFLOW_FILES);
+# tests/test_validate_workspace.py fails when they drift.
 LEAN_EXCLUDED_SCRIPTS: frozenset[str] = frozenset(
     {
         "scripts/analyze-results.py",
+        "scripts/blind-pair.py",
+        "scripts/build-uplift-report.py",
         "scripts/claude-trial-agent.py",
         "scripts/grade-eval.py",
+        "scripts/jail.py",
+        "scripts/measure-submission.py",
+        "scripts/review-pairs.py",
         "scripts/run-ab-suite.py",
         "scripts/run-eval.py",
         "scripts/run-trial.py",
+        "scripts/uplift-paths.py",
+        "scripts/uplift-spend.py",
+    }
+)
+# Workflow docs an install ships. The rest of docs/workflow/ is historical, so
+# its backticked paths are not checked.
+INSTALLED_WORKFLOW_DOCS: frozenset[str] = frozenset(
+    {
+        "artifact-group-audit-workflow.md",
+        "dev-workflow.md",
+        "edge-case-protocol.md",
+        "role-resolution.md",
+        "small-model-execution-loop.md",
     }
 )
 
@@ -559,10 +579,10 @@ def check_markdown_links(root: Path = ROOT) -> list[str]:
         rel = path.relative_to(root)
         if is_ignored_rel_path(rel) or is_eval_fixture_file(rel):
             continue
-        is_historical_log = rel.parts[:2] == ("docs", "workflow") and rel.name not in {
-            "dev-workflow.md",
-            "small-model-execution-loop.md",
-        }
+        is_historical_log = (
+            rel.parts[:2] == ("docs", "workflow")
+            and rel.name not in INSTALLED_WORKFLOW_DOCS
+        )
         lines = path.read_text(encoding="utf-8").splitlines()
         for line_no, line in _strip_fenced_code_blocks(lines):
             errors.extend(
@@ -674,6 +694,7 @@ def check_files(root: Path = ROOT) -> list[str]:
 
 
 ROLES: tuple[str, ...] = ("orchestrator", "auditor_a", "auditor_b", "worker")
+AUDITOR_ROLES: tuple[str, str] = ("auditor_a", "auditor_b")
 LICENCE_POLICIES: tuple[str, ...] = ("any", "permissive", "commercial-ok")
 PROFILE_KEYS: tuple[str, ...] = (
     "name",
@@ -691,10 +712,17 @@ CONSTRAINT_KEYS: tuple[str, ...] = (
     "local_only",
 )
 PROFILE_STALE_DAYS = 30
-MODEL_NAME_RE = re.compile(r"Sonnet|Opus|Haiku|gpt-|Gemini|Kimi|GLM|DeepSeek|Qwen|MiMo")
+# "Claude Code" and `claude-code` name a harness, not a model.
+MODEL_NAME_RE = re.compile(
+    r"Sonnet|Opus|Haiku|Fable|Inkling|MiniMax|Llama|Mistral|Gemini|Kimi|GLM|"
+    r"DeepSeek|Qwen|MiMo|GPT[- ]|gpt-|Claude(?![\s-]+Code)|"
+    r"claude-(?:fable|opus|sonnet|haiku|\d)"
+)
 MODEL_NEUTRAL_DOCS: tuple[str, ...] = (
     "docs/workflow/artifact-group-audit-workflow.md",
     "docs/workflow/dev-workflow.md",
+    "docs/workflow/small-model-execution-loop.md",
+    "docs/workflow/edge-case-protocol.md",
     "SKILL.md",
 )
 AUDIT_WORKFLOW_DOC = Path("docs/workflow/artifact-group-audit-workflow.md")
@@ -852,37 +880,78 @@ def _check_harnesses(harnesses: dict[str, object]) -> list[str]:
     return errors
 
 
+def _check_role_entry(
+    where: str, role: str, entry: object, harnesses: object
+) -> list[str]:
+    """Check one ``pins`` or ``fallback`` entry against the declared harnesses."""
+    if not isinstance(entry, dict):
+        return [f"{where} needs harness and model"]
+    errors = [
+        f"{where} {field_name} must be a non-empty string"
+        for field_name in ("harness", "model")
+        if not _is_name(entry.get(field_name))
+    ]
+    harness = entry.get("harness")
+    if not isinstance(harness, str) or not _is_name(harness):
+        return errors
+    if not isinstance(harnesses, dict):
+        return errors
+    if harness not in harnesses:
+        errors.append(f"{where} uses undeclared harness {harness!r}")
+        return errors
+    declared = harnesses[harness]
+    roles = declared.get("roles") if isinstance(declared, dict) else None
+    if isinstance(roles, list) and role not in roles:
+        errors.append(f"{where}: harness {harness!r} does not list role {role}")
+    return errors
+
+
+def _share_a_model(entries: list[object]) -> bool:
+    """Return True when both auditor entries name the same model."""
+    models = [entry.get("model") for entry in entries if isinstance(entry, dict)]
+    return len(models) == 2 and _is_name(models[0]) and models[0] == models[1]
+
+
 def _check_fallback(fallback: dict[str, object], harnesses: object) -> list[str]:
     """Check every role has a fallback and the two auditors use different models."""
     errors: list[str] = []
     for role in ROLES:
-        entry = fallback.get(role)
-        if not isinstance(entry, dict):
-            errors.append(f"fallback.{role} needs harness and model")
-            continue
-        for field_name in ("harness", "model"):
-            if not _is_name(entry.get(field_name)):
-                errors.append(
-                    f"fallback.{role} {field_name} must be a non-empty string"
-                )
-        harness = entry.get("harness")
-        if (
-            _is_name(harness)
-            and isinstance(harnesses, dict)
-            and harness not in harnesses
-        ):
-            errors.append(f"fallback.{role} uses undeclared harness {harness!r}")
-    models = [
-        entry.get("model")
-        for entry in (fallback.get("auditor_a"), fallback.get("auditor_b"))
-        if isinstance(entry, dict)
-    ]
-    if len(models) == 2 and all(_is_name(m) for m in models) and models[0] == models[1]:
+        errors.extend(
+            _check_role_entry(f"fallback.{role}", role, fallback.get(role), harnesses)
+        )
+    if _share_a_model([fallback.get(role) for role in AUDITOR_ROLES]):
         errors.append(
             "fallback uses the same model for auditor_a and auditor_b; "
             "the gate needs two models"
         )
     return errors
+
+
+def _check_pins(
+    pins: dict[str, object], fallback: object, harnesses: object
+) -> list[str]:
+    """Check pinned roles, and the auditor models once pins override fallback."""
+    errors: list[str] = []
+    for role, entry in pins.items():
+        if role not in ROLES:
+            errors.append(f"pins.{role} is not a role; use one of {list(ROLES)}")
+            continue
+        errors.extend(_check_role_entry(f"pins.{role}", role, entry, harnesses))
+    base = fallback if isinstance(fallback, dict) else {}
+    resolved = [pins.get(role, base.get(role)) for role in AUDITOR_ROLES]
+    if any(role in pins for role in AUDITOR_ROLES) and _share_a_model(resolved):
+        errors.append(
+            "pins and fallback resolve auditor_a and auditor_b to the same model; "
+            "the gate needs two models"
+        )
+    return errors
+
+
+def _is_price(value: object) -> bool:
+    """Return True for a finite, non-negative number that is not a bool."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return False
+    return value >= 0 and value != float("inf")
 
 
 def _check_constraints(constraints: dict[str, object]) -> list[str]:
@@ -898,6 +967,13 @@ def _check_constraints(constraints: dict[str, object]) -> list[str]:
         errors.append("constraints.allowed_providers must be a list")
     if constraints.get("licence_policy") not in LICENCE_POLICIES:
         errors.append(f"licence_policy must be one of {list(LICENCE_POLICIES)}")
+    if "local_only" in constraints and not isinstance(constraints["local_only"], bool):
+        errors.append("constraints.local_only must be true or false")
+    cost = constraints.get("max_cost_per_mtok")
+    if cost is not None and not _is_price(cost):
+        errors.append(
+            "constraints.max_cost_per_mtok must be null or a finite number >= 0"
+        )
     return errors
 
 
@@ -964,6 +1040,9 @@ def validate_profile(data: object, today: date) -> tuple[list[str], list[str]]:
     fallback = data.get("fallback")
     if isinstance(fallback, dict):
         errors.extend(_check_fallback(fallback, harnesses))
+    pins = data.get("pins")
+    if isinstance(pins, dict):
+        errors.extend(_check_pins(pins, fallback, harnesses))
     date_errors, warnings = _check_verified_on(data, today)
     errors.extend(date_errors)
     return errors, warnings

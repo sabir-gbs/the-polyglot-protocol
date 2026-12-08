@@ -111,6 +111,15 @@ class InstallSkillTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("workspace validation: PASS", result.stdout)
 
+    def test_dev_only_profiles_ship_only_in_a_full_install(self) -> None:
+        lean = self.tmp / "lean" / NAME
+        full = self.tmp / "full" / NAME
+        INSTALL.copy_project(lean, force=False)
+        INSTALL.copy_project(full, force=False, include_dev=True)
+        self.assertFalse((lean / "profiles" / "uplift-benchmark.md").exists())
+        self.assertTrue((lean / "profiles" / "default.md").is_file())
+        self.assertTrue((full / "profiles" / "uplift-benchmark.md").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

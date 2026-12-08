@@ -83,6 +83,9 @@ DEV_ONLY_SCRIPTS: frozenset[str] = frozenset(
     }
 )
 
+# Profiles that drive dev-only scripts.
+DEV_ONLY_PROFILES: frozenset[str] = frozenset({"uplift-benchmark.md"})
+
 KEEP_WORKFLOW_FILES: frozenset[str] = frozenset(
     {
         "artifact-group-audit-workflow.md",
@@ -231,6 +234,7 @@ def build_ignore_filter(
     resolved_source = source.resolve()
     workflow_dir = (resolved_source / "docs" / "workflow").resolve()
     scripts_dir = (resolved_source / "scripts").resolve()
+    profiles_dir = (resolved_source / "profiles").resolve()
 
     def _ignore(directory: str, names: list[str]) -> set[str]:
         current = Path(directory).resolve()
@@ -249,6 +253,8 @@ def build_ignore_filter(
             ignored.update(name for name in names if name not in KEEP_WORKFLOW_FILES)
         elif current == scripts_dir:
             ignored.update(name for name in names if name in DEV_ONLY_SCRIPTS)
+        elif current == profiles_dir:
+            ignored.update(name for name in names if name in DEV_ONLY_PROFILES)
         return ignored
 
     return _ignore

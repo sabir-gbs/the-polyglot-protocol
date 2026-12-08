@@ -345,3 +345,53 @@ def test_python_deep_guide_says_the_fast_path_overrides_its_audit() -> None:
     flat = " ".join(section.replace(">", " ").split())
 
     assert "small-model-execution-loop.md` overrides this section" in flat
+
+
+def test_validator_exclusion_lists_match_the_installer() -> None:
+    assert {
+        f"scripts/{name}" for name in install_skill.DEV_ONLY_SCRIPTS
+    } == vw.LEAN_EXCLUDED_SCRIPTS
+    assert vw.is_eval_fixture_file(Path("evals/tasks/14-x/bench/Bad_Name.py"))
+
+
+@pytest.mark.parametrize("doc", sorted(install_skill.KEEP_WORKFLOW_FILES))
+def test_backtick_paths_are_checked_in_every_installed_workflow_doc(
+    tmp_path: Path, doc: str
+) -> None:
+    target = tmp_path / "docs" / "workflow" / doc
+    target.parent.mkdir(parents=True)
+    target.write_text("# Doc\n\nRun `scripts/no-such-tool.py`.\n", encoding="utf-8")
+
+    assert vw.check_markdown_links(tmp_path) == [
+        f"broken backtick repo path: docs/workflow/{doc}:3 -> scripts/no-such-tool.py"
+    ]
+
+
+def test_model_neutral_check_covers_workflow_docs_and_every_family(
+    tmp_path: Path,
+) -> None:
+    names = [
+        "Fable",
+        "Inkling",
+        "MiniMax",
+        "Claude",
+        "Llama",
+        "Mistral",
+        "GPT-6",
+        "claude-sonnet-5-5",
+    ]
+    for name in names:
+        assert vw.find_model_names(f"use {name} here"), name
+    harness_only = "Claude Code, `adapters/claude-code/CLAUDE.md`, `claude -p`"
+    assert vw.find_model_names(harness_only) == []
+
+    for doc in ("small-model-execution-loop.md", "edge-case-protocol.md"):
+        target = tmp_path / "docs" / "workflow" / doc
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("# Doc\n\nRun it on Mistral.\n", encoding="utf-8")
+    errors = vw.check_core_docs_model_neutral(tmp_path)
+    assert [error.split()[0] for error in errors] == [
+        "docs/workflow/small-model-execution-loop.md",
+        "docs/workflow/edge-case-protocol.md",
+    ]
+    assert vw.check_core_docs_model_neutral(REPO_ROOT) == []

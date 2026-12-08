@@ -24,7 +24,7 @@ def good_profile() -> dict[str, Any]:
     return {
         "name": "example",
         "harnesses": {
-            "h1": {"command": "tool -m {model} {prompt_file}", "roles": ["auditor_a"]}
+            "h1": {"command": "tool -m {model} {prompt_file}", "roles": list(VW.ROLES)}
         },
         "constraints": {
             "allowed_providers": [],
@@ -179,6 +179,51 @@ class ValidateProfileTest(unittest.TestCase):
         data["fallback"]["auditor_a"]["model"] = "one"
         data["fallback"]["auditor_b"]["model"] = "two"
         self.assertEqual(VW.validate_profile(data, TODAY), ([], []))
+
+    def test_pins_role_membership_and_constraint_types_are_validated(self) -> None:
+        def pinned(role: str, **entry: object) -> dict[str, Any]:
+            data = good_profile()
+            data["pins"] = {role: entry}
+            return data
+
+        cases: list[tuple[dict[str, Any], str]] = [
+            (pinned("boss", harness="h1", model="m"), "pins.boss is not a role"),
+            (pinned("worker", model="m"), "pins.worker harness"),
+            (pinned("worker", harness="h1", model=""), "pins.worker model"),
+            (pinned("worker", harness="h2", model="m"), "undeclared harness 'h2'"),
+            (
+                pinned("auditor_b", harness="h1", model="model-auditor_a"),
+                "pins and fallback resolve auditor_a and auditor_b",
+            ),
+        ]
+        not_an_object = good_profile()
+        not_an_object["pins"] = {"worker": "m"}
+        cases.append((not_an_object, "pins.worker needs harness and model"))
+        for section in ("pins", "fallback"):
+            data = good_profile()
+            data["harnesses"]["h2"] = {"command": "t {model}", "roles": ["worker"]}
+            data[section]["auditor_a"] = {"harness": "h2", "model": "other"}
+            cases.append((data, f"{section}.auditor_a: harness 'h2' does not list"))
+        for key, bad in (
+            ("local_only", "false"),
+            ("local_only", 0),
+            ("max_cost_per_mtok", -1),
+            ("max_cost_per_mtok", "5"),
+            ("max_cost_per_mtok", True),
+            ("max_cost_per_mtok", float("nan")),
+            ("max_cost_per_mtok", float("inf")),
+        ):
+            data = good_profile()
+            data["constraints"][key] = bad
+            cases.append((data, f"constraints.{key}"))
+        for data, expected in cases:
+            with self.subTest(expected=expected, data=data):
+                self.assert_error_mentioning(data, expected)
+
+        valid = pinned("auditor_b", harness="h1", model="pinned-model")
+        for cost in (0, 2.5, 10**400):
+            valid["constraints"]["max_cost_per_mtok"] = cost
+            self.assertEqual(VW.validate_profile(valid, TODAY)[0], [])
 
     def test_claude_print_command_must_use_the_isolation_allowlist(self) -> None:
         strict = (
