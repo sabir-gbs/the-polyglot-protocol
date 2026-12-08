@@ -136,6 +136,30 @@ def test_the_sandbox_leaves_the_locale_alone(
     assert str(result["evidence"]).strip() == f"got {locale or 'unset'}"
 
 
+@pytest.mark.parametrize("on_path", [False, True], ids=["by-name", "on-path"])
+def test_dotnet_may_write_its_first_run_markers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_path: bool
+) -> None:
+    # The CLI writes them into ``~/.dotnet``, which may also hold the SDK.
+    dotnet = tmp_path / "home" / ".dotnet"
+    (dotnet / "sdk").mkdir(parents=True)
+    (dotnet / "sdk" / "version").write_text("sdk-10\n", encoding="utf-8")
+    (dotnet / "dotnet").write_text("program\n", encoding="utf-8")
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    monkeypatch.setenv("HOME", str(dotnet.parent))
+    if on_path:
+        monkeypatch.setenv("PATH", f"{dotnet}{os.pathsep}{os.environ['PATH']}")
+    command = (
+        'cd "$HOME/.dotnet" && touch 11.toolpath.sentinel && cat sdk/version dotnet'
+        " && ! touch sdk/version && ! touch dotnet"
+    )
+    result = grader._run_shell_gate(command, stage, grader._build_env(REPO_ROOT))
+    assert result["status"] == "PASS", result["evidence"]
+    assert "sdk-10\nprogram" in str(result["evidence"])
+    assert sorted(path.name for path in dotnet.iterdir()) == ["dotnet", "sdk"]
+
+
 def test_the_sandbox_launcher_needs_no_memfd_create() -> None:
     # ``os.memfd_create`` is missing from a Python built against glibc < 2.27,
     # which would switch the jail off without a failing command to show why.

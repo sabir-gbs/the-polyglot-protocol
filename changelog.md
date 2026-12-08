@@ -294,6 +294,10 @@ task noted under known limits, and adds eight eval tasks.
   virtual-function thunks, `thread_local` variables and reference temporaries),
   accepted a function outside it that returned a type from it, and listed an
   outside variable twice.
+- The first CI run on GitHub showed that every C# gate failed where the .NET
+  CLI had not yet run for that SDK: the jail mounted `~/.dotnet` read-only and
+  the CLI writes first-run files there. The folder is now writable inside the
+  jail, its contents are not, and what is written is thrown away.
 
 ## Unreleased: protocol uplift benchmark
 

@@ -228,7 +228,12 @@ def bwrap_path() -> str | None:
 
 
 def _toolchain_dirs(env: dict[str, str]) -> list[Path]:
-    """Return folders under ``HOME`` that ``env``'s toolchains need to read."""
+    """Return paths under ``HOME`` that ``env``'s toolchains need to read.
+
+    ``~/.dotnet`` is returned entry by entry. The .NET CLI creates first-run
+    files in it, so the folder itself must stay writable inside the jail (what
+    is written there is thrown away) while what it holds stays read-only.
+    """
     home = Path.home()
     found = [home / name for name in HOME_TOOLCHAIN_DIRS]
     for entry in env.get("PATH", "").split(os.pathsep):
@@ -238,6 +243,9 @@ def _toolchain_dirs(env: dict[str, str]) -> list[Path]:
         # A versioned install (``.../node/26/bin``) also needs its ``lib``.
         deep = path.name == "bin" and len(path.parent.relative_to(home).parts) >= 3
         found.append(path.parent if deep else path)
+    dotnet = home / ".dotnet"
+    if dotnet in found and dotnet.is_dir():
+        found = [path for path in found if path != dotnet] + list(dotnet.iterdir())
     return found
 
 
@@ -307,7 +315,7 @@ def wrap(
         *read_only,
     ]
     # Outer folders first, so a later bind never hides an earlier one.
-    for path in sorted({p.absolute() for p in shared if p.is_dir()}):
+    for path in sorted({p.absolute() for p in shared if p.exists()}):
         if any(path.is_relative_to(m) for m in masked) and path not in masked:
             cmd += ["--ro-bind", str(path.resolve()), str(path)]
     cmd += _scratch_caches(read_only)
