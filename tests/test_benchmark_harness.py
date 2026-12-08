@@ -1210,6 +1210,37 @@ def test_a_deeply_nested_login_does_not_stop_the_harness(tmp_path: Path) -> None
     assert _copy_back(tmp_path, written) == CODEX_LOGIN
 
 
+@pytest.mark.parametrize("isolation", ["home", "cli-native"])
+def test_uncontained_builders_get_only_their_providers_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolation: str
+) -> None:
+    keys = ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY")
+    for name in (*keys, "GEMINI_API_KEY"):
+        monkeypatch.setenv(name, "fake")
+    seen = tmp_path / "env.json"
+    agent = tmp_path / "agent.py"
+    agent.write_text(
+        "import json, os\nfrom pathlib import Path\n"
+        f"Path({str(seen)!r}).write_text(json.dumps(sorted(os.environ)))\n",
+        encoding="utf-8",
+    )
+    trial_driver.run_single_trial(
+        SQL_TASK,
+        "baseline",
+        f"{sys.executable} {agent}",
+        model_id="mock-model",
+        provider="openai",
+        max_repairs=0,
+        isolation=isolation,
+        root=REPO_ROOT,
+    )
+    names = set(json.loads(seen.read_text()))
+    assert {"OPENAI_API_KEY", "PATH"} <= names
+    assert (
+        not {"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "GEMINI_API_KEY"} & names
+    )
+
+
 def _probe_trial(
     tmp_path: Path,
     body: str,

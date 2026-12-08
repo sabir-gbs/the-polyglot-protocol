@@ -37,6 +37,8 @@ task noted under known limits, and adds eight eval tasks.
 - A sandboxed builder's login file is no longer copied back if any account
   field changed or appeared, so a builder cannot move your Codex login to
   another account. Claude logins carry no such field and stay swappable.
+- `home` and `cli-native` builders no longer get other providers' API keys.
+  They still get the rest of the host environment.
 
 ### Known limits
 

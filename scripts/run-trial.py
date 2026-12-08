@@ -897,7 +897,9 @@ def _build_agent_env(
         stay out and a warning explains why API-backed agents will fail.
     """
     agent_env = PROVIDER_ENV.get(provider.lower(), ())
-    env = dict(os.environ)
+    others = {name for names in PROVIDER_ENV.values() for name in names}
+    others -= set(agent_env)
+    env = {name: value for name, value in os.environ.items() if name not in others}
     if sandboxed:
         env = {
             name: value

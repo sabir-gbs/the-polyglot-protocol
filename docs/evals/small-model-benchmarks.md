@@ -220,7 +220,9 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   unless `--allow-host-repo-access` is passed, and the report then flags those
   trials as uncontained. The sandbox needs `bwrap` and unprivileged user
   namespaces; without them the suite exits `2` before any trial.
-- **Residual risk**: host-mode trials can modify files outside the guarded
+- **Residual risk**: `home` and `cli-native` builders get the host's whole
+  environment except other providers' credential variables, and can read the
+  user's files. Host-mode trials can modify files outside the guarded
   paths (for example toolchains), so treat `home` and `cli-native` results as
   evidence against non-adversarial agents only and use `--isolation sandbox` or
   the `--docker-image` sandbox for adversarial or published runs. The sandbox path is covered by unit tests
