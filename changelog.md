@@ -22,6 +22,8 @@ task noted under known limits, and adds eight eval tasks.
 - Gate commands get only listed host variables. The old filter dropped names
   that looked like keys, so `DATABASE_URL`, `DOCKER_HOST` and the like reached
   submitted code, and from there gate evidence, the builder and saved records.
+- Gate evidence now writes the repository and home paths as `<repo>` and `~`,
+  and a committed pilot record that named a home folder was cleaned.
 
 ### Known limits
 

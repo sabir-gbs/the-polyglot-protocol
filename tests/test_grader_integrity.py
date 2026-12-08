@@ -220,6 +220,26 @@ def test_gate_commands_keep_toolchain_settings(
     assert grader._build_env(REPO_ROOT)[name] == "kept-value"
 
 
+def test_gate_evidence_names_no_local_paths(tmp_path: Path) -> None:
+    command = f'echo "{REPO_ROOT}/scripts"; echo "$HOME/.config"; exit 1'
+
+    result = grader._run_shell_gate(command, tmp_path, grader._build_env(REPO_ROOT))
+
+    assert result["status"] == "FAIL"
+    assert result["evidence"] == "<repo>/scripts\n~/.config"
+
+
+def test_committed_eval_results_name_no_home_folder() -> None:
+    found = [
+        path.name
+        for path in (REPO_ROOT / "evals" / "results").rglob("*.jsonl")
+        if re.search(r"/(home|Users)/(?!runner/|evaluser/)\w", path.read_text("utf-8"))
+        and "workspaces" not in path.parts
+    ]
+
+    assert found == []
+
+
 FLOAT_RULE = [{"pattern": r"\bfloat\s*\(", "reason": "no float"}]
 STRCPY_RULE = [{"pattern": r"\bstrcpy\s*\(", "reason": "no strcpy"}]
 EVAL_RULE = [{"pattern": r"\beval\s*\(", "reason": "no eval"}]

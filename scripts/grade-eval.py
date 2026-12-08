@@ -392,9 +392,20 @@ def check_tool_available(tool: str, workdir: Path, env: dict[str, str]) -> str |
     return None
 
 
+def _hide_local_paths(text: str) -> str:
+    """Replace this machine's repository and home paths, which records keep."""
+    for path, name in ((ROOT, "<repo>"), (Path.home(), "~")):
+        if len(path.parts) > 1:
+            text = text.replace(str(path), name)
+    return text
+
+
 def _clip_evidence(text: str, limit: int = 2400) -> str:
-    """Keep both head (first actionable error) and tail of gate output."""
-    clean = text.strip()
+    """Keep both head (first actionable error) and tail of gate output.
+
+    This machine's paths are replaced, because evidence is saved and shared.
+    """
+    clean = _hide_local_paths(text.strip())
     if len(clean) <= limit:
         return clean
     half = limit // 2
