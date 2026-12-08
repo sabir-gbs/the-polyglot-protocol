@@ -152,6 +152,22 @@ Async/await handles I/O concurrency, not CPU parallelism. Keep the event loop
 unblocked; move measured CPU-heavy tasks to Worker Threads or Web Workers with
 timeouts and cancellation.
 
+## Phones, Tablets, And Desktop
+
+These apply to browser code.
+
+- Handle input with `click` or Pointer Events (`pointerdown`, `pointerup`,
+  `pointercancel`), not separate mouse and touch paths. Set CSS `touch-action`
+  on anything a script drags or swipes.
+- Detect features, not devices: use `matchMedia` and capability checks. Do not
+  read the user agent; iPad Safari can report itself as a Mac.
+- Pass `{ passive: true }` to `touchstart`, `touchmove`, and `wheel` listeners
+  that never call `preventDefault()`.
+- Save state on `visibilitychange`, not `unload`: phones close background tabs
+  without firing it.
+- The on-screen keyboard can cover fixed controls. Read `window.visualViewport`
+  to find the part of the page still visible.
+
 ## Edge-Case Checklist
 
 Add these rows to the edge-case matrix in
@@ -169,6 +185,8 @@ runtime bug it catches.
 - `2 ** 53 + 1` and `"😀".length === 2`: integer precision and UTF-16 length.
 - Unhandled promise rejection and a rejected `await` inside a loop: the error
   must reach the caller.
+- A touch that turns into a scroll (`pointercancel`) and a double tap on
+  submit: no stuck state and no double action.
 
 ## Verification Gate
 
@@ -180,6 +198,9 @@ npm run typecheck
 npm run lint
 npm test
 ```
+
+If the change runs in a browser page, also run the
+[device check](html.md#device-check).
 
 ## Universal Guardrails
 
