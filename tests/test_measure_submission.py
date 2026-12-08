@@ -832,3 +832,74 @@ def test_flagged_submission_is_not_measured(tmp_path: Path) -> None:
     assert rec["status"] == "FAILED", rec
     assert "integrity" in str(rec["error"])
     assert rec["kpis"] == {}
+
+
+def _single_args(task_dir: Path, sub: Path, out: Path) -> list[str]:
+    return [
+        "--tasks-dir", str(task_dir.parent), "--task", task_dir.name,
+        "--submission", str(sub), "--arm", "baseline", "--pair-id", "p1",
+        "--seed", "1", "--model-id", "m", "--out", str(out),
+    ]  # fmt: skip
+
+
+def test_repeats_override_replaces_the_manifest_repeats(tmp_path: Path) -> None:
+    task_dir, sub = make_task(tmp_path, [cmd("print('KPI a 1 s')")])
+    out = tmp_path / "measurements.jsonl"
+    assert ms.main([*_single_args(task_dir, sub, out), "--repeats-override", "2"]) == 0
+    assert [(r["status"], r["repeats"]) for r in _read_rows(out)] == [("OK", 2)]
+
+    out.unlink()
+    assert ms.main([*_single_args(task_dir, sub, out), "--repeats-override", "0"]) == 2
+    run_dir_args = ["--run-dir", str(tmp_path), "--repeats-override", "1"]
+    (tmp_path / "records.jsonl").write_text("", encoding="utf-8")
+    assert ms.main(run_dir_args) == 2  # smoke numbers never enter a run's rows
+    assert not out.exists()
+    assert not (tmp_path / "measurements.jsonl").exists()
+
+
+def _bench_task(evals: Path, name: str, bench: str, *, tool: str = "python3") -> None:
+    task = evals / name
+    (task / "bench").mkdir(parents=True)
+    (task / "reference").mkdir()
+    (task / "bench" / "b.py").write_text(bench, encoding="utf-8")
+    manifest = {
+        "id": name,
+        "gates": {"G1_build": {"required_tools": [tool]}},
+        "measure": {
+            "commands": [
+                {"name": "c", "command": f"{PY} bench/b.py", "timeout_seconds": 30}
+            ],
+            "repeats": 5,
+        },
+    }
+    (task / "task.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("bench", "tool", "strict", "code", "line"),
+    [
+        ("print('KPI a 1 s')", "python3", True, 0, "t: c OK"),
+        ("raise SystemExit(3)", "python3", False, 1, "t: c FAIL"),
+        ("print('no figures')", "python3", False, 1, "t: c FAIL"),
+        ("print('KPI a 1 s')", "no-such-tool", False, 0, "t: BLOCKED"),
+        ("print('KPI a 1 s')", "no-such-tool", True, 1, "t: BLOCKED"),
+    ],
+)
+def test_verify_bench_smoke_runs_every_reference(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    bench: str,
+    tool: str,
+    strict: bool,
+    code: int,
+    line: str,
+) -> None:
+    _bench_task(tmp_path, "t", bench, tool=tool)
+    grader = load_script("grade-eval.py")
+    assert grader.run_verify_bench(tmp_path, strict=strict) == code
+    assert line in capsys.readouterr().out
+
+
+def test_verify_bench_fails_when_nothing_is_measured(tmp_path: Path) -> None:
+    grader = load_script("grade-eval.py")
+    assert grader.run_verify_bench(tmp_path) == 1

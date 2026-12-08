@@ -16,7 +16,7 @@ other host secret reaches the code under test.
 
 Usage:
     python3 scripts/measure-submission.py --task ID --submission DIR --arm ARM \\
-        --pair-id P --seed N --model-id M --out FILE
+        --pair-id P --seed N --model-id M --out FILE [--repeats-override N]
     python3 scripts/measure-submission.py --run-dir evals/results/<run-name>
 
 A crash while measuring one submission (or a kept workspace that is missing)
@@ -680,6 +680,7 @@ def measure_submission(
     pair_id: str,
     seed: int,
     model_id: str,
+    repeats_override: int | None = None,
 ) -> list[dict[str, object]]:
     """Measure every ``measure.commands`` entry of a task against a submission.
 
@@ -690,6 +691,8 @@ def measure_submission(
         pair_id: Pair identifier.
         seed: Pair seed.
         model_id: Builder model identifier.
+        repeats_override: Repeat count that replaces ``measure.repeats`` for a
+            smoke run.
 
     Returns:
         One measurement record per command; empty when the task has no
@@ -716,7 +719,7 @@ def measure_submission(
         "model_id": model_id,
     }
     commands: list[dict[str, object]] = measure["commands"]
-    repeats = int(measure["repeats"])
+    repeats = repeats_override or int(measure["repeats"])
     uses_gpu = bool(measure.get("uses_gpu", False))
     flagged = integrity_issues(manifest, submission)
     if flagged:
@@ -806,6 +809,7 @@ def measure_or_fail(
     pair_id: str,
     seed: int,
     model_id: str,
+    repeats_override: int | None = None,
 ) -> list[dict[str, object]]:
     """Measure one submission; a crash becomes ``FAILED`` records, not an abort.
 
@@ -816,6 +820,7 @@ def measure_or_fail(
         pair_id: Pair identifier.
         seed: Pair seed.
         model_id: Builder model identifier.
+        repeats_override: Passed to ``measure_submission``.
 
     Returns:
         The records from ``measure_submission``, or ``FAILED`` records naming
@@ -847,6 +852,7 @@ def measure_or_fail(
             pair_id=pair_id,
             seed=seed,
             model_id=model_id,
+            repeats_override=repeats_override,
         )
     except Exception as err:
         # Any crash must become a record, so the run loop never loses a row.
@@ -986,6 +992,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model-id")
     parser.add_argument("--out", type=Path)
     parser.add_argument(
+        "--repeats-override",
+        type=int,
+        default=None,
+        help="smoke run: use this repeat count instead of measure.repeats "
+        "(single submission only)",
+    )
+    parser.add_argument(
         "--overwrite",
         action="store_true",
         help="with --run-dir: measure every trial again and replace the "
@@ -1028,7 +1041,8 @@ def main(argv: list[str] | None = None) -> int:
 
     Returns:
         Process exit code: ``0`` on success, ``2`` for bad arguments
-        (``--overwrite`` without ``--run-dir``) or an unknown task.
+        (``--overwrite`` without ``--run-dir``, or a bad ``--repeats-override``)
+        or an unknown task.
 
     Raises:
         None.
@@ -1046,6 +1060,13 @@ def main(argv: list[str] | None = None) -> int:
     tasks_dir: Path = args.tasks_dir
     if args.overwrite and args.run_dir is None:
         print("--overwrite needs --run-dir", file=sys.stderr)
+        return 2
+    override: int | None = args.repeats_override
+    if override is not None and (override < 1 or args.run_dir is not None):
+        print(
+            "--repeats-override needs a value >= 1 and cannot be used with --run-dir",
+            file=sys.stderr,
+        )
         return 2
     if args.run_dir is not None:
         if not (args.run_dir / "records.jsonl").is_file():
@@ -1073,6 +1094,7 @@ def main(argv: list[str] | None = None) -> int:
             pair_id=args.pair_id,
             seed=args.seed,
             model_id=args.model_id,
+            repeats_override=override,
         )
     _write_rows(out, records, replace=args.overwrite)
     return 0

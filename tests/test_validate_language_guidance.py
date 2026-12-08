@@ -220,3 +220,15 @@ def test_default_eval_tasks_match_the_task_inventory() -> None:
         (REPO_ROOT / "evals" / "task-inventory.json").read_text(encoding="utf-8")
     )
     assert sorted(vlg.DEFAULT_EVAL_TASKS) == sorted(inventory["tasks"])
+
+
+def test_measure_task_without_bench_files_is_reported(tmp_path: Path) -> None:
+    name = "14-python-log-query"
+    task = tmp_path / name
+    shutil.copytree(REPO_ROOT / "evals" / "tasks" / name, task)
+    expected = [f"eval task {name}: measure needs a non-empty bench/"]
+
+    shutil.rmtree(task / "bench")
+    assert vlg._validate_eval_task_package(REPO_ROOT, name, task)[0] == expected
+    (task / "bench" / "empty").mkdir(parents=True)
+    assert vlg._validate_eval_task_package(REPO_ROOT, name, task)[0] == expected

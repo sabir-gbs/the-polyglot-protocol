@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -395,3 +397,89 @@ def test_model_neutral_check_covers_workflow_docs_and_every_family(
         "docs/workflow/edge-case-protocol.md",
     ]
     assert vw.check_core_docs_model_neutral(REPO_ROOT) == []
+
+
+CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+DOCKERFILE = REPO_ROOT / "evals" / "environment" / "Dockerfile"
+GIT = shutil.which("git") or "git"
+BASH = shutil.which("bash") or "bash"
+
+
+def test_ci_has_read_only_token_concurrency_and_bench_smoke() -> None:
+    ci = CI_WORKFLOW.read_text(encoding="utf-8")
+    assert "\npermissions:\n  contents: read\n" in ci
+    assert "\nconcurrency:\n  group: ${{ github.workflow }}-${{ github.ref }}\n" in ci
+    assert "cancel-in-progress: ${{ github.event_name == 'pull_request' }}" in ci
+    assert "(02, 03, 04,\n      # 13, 18)" in ci
+    assert "python scripts/grade-eval.py --verify-bench\n" in ci
+    assert "grade-eval.py --verify-bench --strict" in ci
+    assert "needs: changes\n    if: needs.changes.outputs.docker == 'true'\n" in ci
+
+
+def _docker_scope_script() -> str:
+    ci = CI_WORKFLOW.read_text(encoding="utf-8")
+    block = re.search(r"id: scope\n.*?run: \|\n((?: {10}[^\n]*\n)+)", ci, re.DOTALL)
+    assert block is not None, "ci.yml has no 'scope' step"
+    return textwrap.dedent(block.group(1))
+
+
+@pytest.mark.parametrize(
+    ("event", "changed", "expected"),
+    [
+        ("pull_request", "evals/tasks/x/task.json", "true"),
+        ("pull_request", "scripts/grade-eval.py", "true"),
+        ("pull_request", "requirements-dev.txt", "true"),
+        ("pull_request", ".dockerignore", "true"),
+        ("pull_request", ".github/workflows/ci.yml", "true"),
+        ("pull_request", "docs/languages/go.md", "false"),
+        ("push", "readme.md", "true"),
+        ("workflow_dispatch", "readme.md", "true"),
+    ],
+)
+def test_docker_matrix_runs_for_changes_that_can_break_it(
+    tmp_path: Path, event: str, changed: str, expected: str
+) -> None:
+    def git(*args: str) -> None:
+        identity = ["-c", "user.name=t", "-c", "user.email=t@example.org"]
+        subprocess.run([GIT, *identity, *args], cwd=tmp_path, check=True)
+
+    git("init", "-q")
+    git("commit", "-q", "--allow-empty", "-m", "base")
+    target = tmp_path / changed
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("x\n", encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-q", "-m", "change")
+    output = tmp_path / ".github-output"
+    env = {**os.environ, "EVENT_NAME": event, "GITHUB_OUTPUT": str(output)}
+    script = _docker_scope_script()
+    subprocess.run([BASH, "-e", "-c", script], cwd=tmp_path, env=env, check=True)
+    assert output.read_text(encoding="utf-8") == f"docker={expected}\n"
+
+
+def test_dockerfile_verifies_every_download() -> None:
+    text = DOCKERFILE.read_text(encoding="utf-8").replace("\\\n", " ")
+    runs = [line for line in text.splitlines() if line.startswith("RUN ")]
+    downloads = [run for run in runs if "https://" in run]
+    assert len(downloads) == 5  # uv, Node.js, rustup, Go, .NET
+    for run in downloads:
+        assert re.search(r"sha(256|512)sum -c", run), run[:80]
+        assert not re.search(r"curl[^&;]*\|", run), run[:80]
+    assert not re.search(r"^ADD +https?:", text, re.MULTILINE)
+
+
+def test_container_toolchains_match_the_documented_baselines() -> None:
+    table = (REPO_ROOT / "docs" / "language-guidelines.md").read_text(encoding="utf-8")
+    docker = DOCKERFILE.read_text(encoding="utf-8")
+    versions = {}
+    for row, arg in (
+        ("Node.js", "NODE_VERSION"),
+        ("Go", "GO_VERSION"),
+        ("Rust", "RUST_VERSION"),
+    ):
+        found = re.search(rf"^\| {re.escape(row)} \|[^|]*?`([0-9.]+)`", table, re.M)
+        assert found is not None, row
+        versions[row] = found.group(1)
+        assert f"ARG {arg}={versions[row]}\n" in docker
+    major = versions["Node.js"].split(".")[0]
+    assert f'node-version: "{major}"' in CI_WORKFLOW.read_text(encoding="utf-8")

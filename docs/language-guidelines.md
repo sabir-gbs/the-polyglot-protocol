@@ -85,16 +85,17 @@ Use `docs/languages/` for language-specific instructions:
 
 ## Current Stable Baselines
 
-These baselines were verified from official or primary sources on 2026-05-23.
+These baselines were verified from official or primary sources on 2026-05-23
+(Node.js, Go, and Rust on 2026-12-07).
 Re-check before each upgrade or new project.
 
 | Area | Baseline | Verification source |
 |---|---:|---|
 | Python | `3.14.5+` target; follow `docs/languages/python/python.md` | python.org and `docs/languages/python/python.md` |
-| Node.js | Active LTS `24.21.0` | `https://nodejs.org/dist/index.json` |
+| Node.js | Active LTS `26.14.0` | `https://nodejs.org/dist/index.json` |
 | TypeScript | `6.0.3` | npm registry `typescript/latest` |
-| Go | `1.26.3` | `https://go.dev/dl/?mode=json` |
-| Rust | `1.95.0` stable | Rust stable channel metadata |
+| Go | `1.27.4` | `https://go.dev/dl/?mode=json` |
+| Rust | `1.100.1` stable | Rust stable channel metadata |
 | Zig | `0.16.0` stable | Zig download index |
 | PHP | `8.5.6` | php.net releases |
 | Ruby | `3.4.9` | ruby-lang.org release/cache |

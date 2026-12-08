@@ -2072,6 +2072,73 @@ def run_verify_self(
     return 0, records
 
 
+def _bench_outcome(task_dir: Path, manifest: dict[str, object]) -> list[str]:
+    """Smoke-run one task's benches; return ``BLOCKED``, ``OK``, or ``FAIL`` lines."""
+    reference = task_dir / "reference"
+    gates = manifest.get("gates")
+    build = gates.get("G1_build") if isinstance(gates, dict) else None
+    tools = build.get("required_tools", []) if isinstance(build, dict) else []
+    for tool in tools:
+        blocker = check_tool_available(str(tool), reference, dict(os.environ))
+        if blocker is not None:
+            return [f"{task_dir.name}: BLOCKED ({blocker})"]
+    measure = _load_sibling("measure-submission.py", "polyglot_measure")
+    records = measure.measure_or_fail(
+        task_dir,
+        reference,
+        arm="reference",
+        pair_id="verify-bench",
+        seed=0,
+        model_id="reference",
+        repeats_override=1,
+    )
+    lines: list[str] = []
+    for record in records:
+        ok = record["status"] == "OK" and bool(record["kpis"])
+        detail = "" if ok else f" ({record['error'] or 'no KPI line printed'})"
+        status = "OK" if ok else "FAIL"
+        lines.append(f"{task_dir.name}: {record['name']} {status}{detail}")
+    return lines
+
+
+def run_verify_bench(evals_dir: Path = EVALS_DIR, *, strict: bool = False) -> int:
+    """Run every ``measure`` bench once against its task's ``reference/``.
+
+    Args:
+        evals_dir: Directory containing ``<task_id>/`` subdirectories.
+        strict: When True, a task with a missing toolchain fails the check.
+
+    Returns:
+        ``0`` when at least one task was checked, every bench run succeeded and
+        printed a KPI, and (in strict mode) no task was ``BLOCKED``; else ``1``.
+
+    Raises:
+        OSError: If a manifest cannot be read.
+        ValueError: If a manifest is not valid JSON.
+
+    Time complexity:
+        O(K * T) for K measured tasks and bench run time T.
+
+    Space complexity:
+        O(K) report lines.
+    """
+    lines: list[str] = []
+    for path in sorted(evals_dir.glob("*/task.json")):
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        if "measure" in manifest:
+            task_lines = _bench_outcome(path.parent, manifest)
+            print("\n".join(task_lines), flush=True)
+            lines += task_lines
+    failed = not lines or any(" FAIL" in line for line in lines)
+    blocked = any(": BLOCKED" in line for line in lines)
+    if failed or (strict and blocked):
+        print("eval bench self-check: FAIL")
+        return 1
+    note = " (some host toolchains missing)" if blocked else ""
+    print(f"eval bench self-check: PASS{note}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build CLI argument parser for ``grade-eval.py``."""
     parser = argparse.ArgumentParser(
@@ -2112,9 +2179,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="verify every inventoried task passes on reference/ and fails on faulty/",
     )
     parser.add_argument(
+        "--verify-bench",
+        action="store_true",
+        help="run every measure bench once against reference/",
+    )
+    parser.add_argument(
         "--strict",
         action="store_true",
-        help="with --verify-self, fail if ANY reference task is BLOCKED",
+        help="with --verify-self or --verify-bench, fail if ANY task is BLOCKED",
     )
     return parser
 
@@ -2124,6 +2196,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if args.verify_bench:
+        # Measured code must not read this process's environment through /proc.
+        _jail.hide_this_process()
+        return run_verify_bench(EVALS_DIR, strict=args.strict)
+
     if args.verify_self:
         code, _ = run_verify_self(
             EVALS_DIR, strict=args.strict, out_path=args.out, root=ROOT
@@ -2131,7 +2208,9 @@ def main(argv: list[str] | None = None) -> int:
         return code
 
     if not args.task or args.submission is None:
-        parser.error("provide either --verify-self or both --task and --submission")
+        parser.error(
+            "provide --verify-self, --verify-bench, or both --task and --submission"
+        )
     if not TASK_ID_PATTERN.match(args.task):
         parser.error(f"invalid task id: {args.task!r}")
 

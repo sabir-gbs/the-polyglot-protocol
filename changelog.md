@@ -161,6 +161,14 @@ remediation PRD.
   installed workflow docs. Profile checks now cover `pins`, role-to-harness
   membership and constraint types. The model-neutral check covers two more
   workflow docs and more model names, and the execution loop names no model.
+- `HIGH-09`: CI checks what it ships. The workflow token is read-only, a new
+  push to a pull request cancels its older run, and the eval container now runs
+  on pull requests that touch evals, scripts or its inputs. New
+  `grade-eval.py --verify-bench` runs every measure bench once against its
+  reference (`measure-submission.py --repeats-override` for a single
+  submission), and a `measure` task needs a `bench/`. The container pins
+  Node.js 26.14.0, Go 1.27.4 and Rust 1.100.1 to match the language baselines,
+  and checks a published checksum for every download.
 
 ## Unreleased: protocol uplift benchmark
 

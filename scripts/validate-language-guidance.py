@@ -840,6 +840,9 @@ def _validate_eval_task_package(
 
     manifest_errors, covered = _validate_eval_manifest(root, task_id, parsed)
     errors.extend(manifest_errors)
+    bench_files = (path for path in (task_dir / "bench").rglob("*") if path.is_file())
+    if "measure" in parsed and not any(bench_files):
+        errors.append(f"eval task {task_id}: measure needs a non-empty bench/")
     return errors, covered
 
 
