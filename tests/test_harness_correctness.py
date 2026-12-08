@@ -259,12 +259,41 @@ def test_real_cargo_build_errors_do_not_leak_hidden_tests(tmp_path: Path) -> Non
         instructions_sha256="0" * 64,
         root=REPO_ROOT,
     )
-    raw = json.dumps(record["gates"])
-    assert "hidden_wal" in raw, "fixture should reference the hidden test"
+    # G1-G3 run without the hidden tests, so none of them can quote one.
+    for name in ("G1_build", "G2_lint", "G3_types_sanitizers"):
+        assert "hidden_wal" not in record["gates"][name]["evidence"], name
+    assert record["gates"]["G4_tests"]["status"] == "FAIL"
     feedback = trial_driver._format_gate_feedback(
         record, trial_driver.hidden_test_tokens(task_dir)
     )
     assert "hidden_wal" not in feedback
+
+
+def test_real_javac_errors_do_not_leak_hidden_tests(tmp_path: Path) -> None:
+    # 09a G3 compiles the hidden test, so a wrong API puts errors inside it.
+    task_dir = REPO_ROOT / "evals/tasks/09a-java-money-service"
+    submission = tmp_path / "sub"
+    shutil.copytree(task_dir / "scaffold", submission)
+    shutil.copytree(task_dir / "reference", submission, dirs_exist_ok=True)
+    converter = submission / "src/main/java/money/CurrencyConverter.java"
+    source = converter.read_text(encoding="utf-8")
+    assert "static Money convert(" in source
+    converter.write_text(
+        source.replace("static Money convert(", "static Money convertAll("),
+        encoding="utf-8",
+    )
+    record = grader.grade_submission(
+        task_dir, submission, arm="reference", root=REPO_ROOT
+    )
+    gate = record["gates"]["G3_types_sanitizers"]
+    if shutil.which("javac") is None:
+        assert gate["status"] == "BLOCKED", gate
+        return
+    assert "HiddenMoneyTest" in gate["evidence"], gate["evidence"]
+    feedback = trial_driver._format_gate_feedback(
+        record, trial_driver.hidden_test_tokens(task_dir)
+    )
+    assert "HiddenMoneyTest.java" not in feedback.replace(gate["command"], "")
     assert trial_driver.HIDDEN_REDACTION_NOTE in feedback
 
 

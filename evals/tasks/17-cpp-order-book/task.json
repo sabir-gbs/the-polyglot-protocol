@@ -69,7 +69,7 @@
         "python3"
       ],
       "builder_command": "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude src/order_book.cpp tests/test_order_book.cpp -o test_ob_san && ./test_ob_san && { g++ -std=c++23 -Iinclude -E tests/test_order_book.cpp | grep -q 'CHECK FAILED at' || { echo 'builder tests call no CHECK' >&2; exit 1; }; }",
-      "hidden_build_command": "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Iinclude -c src/order_book.cpp -o hidden_symbols.o && python3 -I hidden_tests/check_native.py symbols --api ob:: hidden_symbols.o && g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude hidden_tests/test_hidden_order_book.cpp src/order_book.cpp -o test_ob_hidden",
+      "hidden_build_command": "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude -c src/order_book.cpp -o hidden_symbols.o && python3 -I hidden_tests/check_native.py symbols --api ob:: hidden_symbols.o && g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude hidden_tests/test_hidden_order_book.cpp hidden_symbols.o -o test_ob_hidden",
       "command": "exec ./test_ob_hidden",
       "expected_edge_cases": 47,
       "timeout_seconds": 300

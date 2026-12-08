@@ -62,7 +62,7 @@
         "python3"
       ],
       "builder_command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude src/tlv.c tests/test_tlv.c -o test_tlv_san && ./test_tlv_san",
-      "hidden_build_command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Iinclude -c src/tlv.c -o hidden_symbols.o && python3 -I hidden_tests/check_native.py symbols --api tlv_ hidden_symbols.o && gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude hidden_tests/test_hidden_tlv.c src/tlv.c -o test_tlv_hidden",
+      "hidden_build_command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude -c src/tlv.c -o hidden_symbols.o && python3 -I hidden_tests/check_native.py symbols --api tlv_ hidden_symbols.o && gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude hidden_tests/test_hidden_tlv.c hidden_symbols.o -o test_tlv_hidden",
       "command": "exec ./test_tlv_hidden"
     }
   }

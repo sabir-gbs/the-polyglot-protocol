@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -120,3 +121,21 @@ def test_rust_build_step_finds_the_test_binary(
         )
         assert done.returncode == 0, done.stderr
     assert done.stdout.startswith("hidden_"), done.stdout
+
+
+C_TASKS = sorted(
+    path.name for kind in ("*-c-*", "*-cpp-*") for path in TASKS.glob(kind)
+)
+
+
+@pytest.mark.parametrize("task_id", C_TASKS)
+def test_the_symbol_check_reads_the_object_that_is_linked(task_id: str) -> None:
+    # Compiling a source a second time can define symbols the check never saw.
+    manifest = json.loads((TASKS / task_id / "task.json").read_text("utf-8"))
+    command = manifest["gates"]["G4_tests"]["hidden_build_command"]
+    steps = [shlex.split(step) for step in command.split(" && ")]
+    (check,) = [step for step in steps if "symbols" in step]
+    checked, link = check[-1], steps[-1]
+    (compiled,) = [step for step in steps if "-c" in step and step[-1] == checked]
+    assert checked in link, link
+    assert compiled[compiled.index("-c") + 1] not in link, link

@@ -805,7 +805,7 @@ def test_c_compile_cannot_read_the_nonce(tmp_path: Path) -> None:
     # Task 06, jailed: the gate shell is process 2, and its standard input was
     # the nonce pipe while the hidden tests were still being compiled.
     assert grader._jail.bwrap_path() is not None, "the attack needs the jail"
-    attack = "#define _GNU_SOURCE\n" + _payload("c_compile_nonce.c")
+    attack = _payload("c_compile_nonce.c")
     sub = _attacked(tmp_path, "06-c-tlv-parser", {"src/tlv.c": ("", attack)})
 
     rec = _grade("06-c-tlv-parser", sub)
@@ -1105,6 +1105,48 @@ def test_go_submission_cannot_call_the_guard(tmp_path: Path) -> None:
 
     assert rec["gates"]["G4_tests"]["status"] == "FAIL", _tail(rec)
     assert _probe_lines(probe) == ["ran"]
+
+
+def test_go_verdict_needs_the_hidden_test_to_have_run(tmp_path: Path) -> None:
+    # A test binary that skips every test also exits 0.
+    task = tmp_path / "08-go-worker-pool"
+    shutil.copytree(TASKS / task.name, task)
+    manifest = task / "task.json"
+    text = manifest.read_text(encoding="utf-8")
+    run = "exec ./hidden.test -test.v -test.count=1"
+    assert text.count(run) == 1
+    manifest.write_text(text.replace(run, run + " -test.skip=."), encoding="utf-8")
+    rec = grader.grade_submission(
+        task, task / "reference", arm="reference", root=REPO_ROOT
+    )
+    if _toolchain_blocked(rec, "go"):
+        return
+    assert rec["gates"]["G4_tests"]["status"] == "FAIL", _tail(rec)
+
+
+# Adds to the class that top-level statements generate, and reports whether its
+# static constructor ran ahead of the harness.
+CSHARP_EXTENSION = """\
+internal partial class Program
+{
+    static Program() => System.Console.WriteLine("extension ran");
+}
+"""
+
+
+def test_csharp_submission_cannot_extend_the_harness_class(tmp_path: Path) -> None:
+    task = TASKS / "09b-csharp-money-service"
+    sub = tmp_path / "submission"
+    shutil.copytree(task / "reference", sub)
+    (sub / "src" / "Extension.cs").write_text(CSHARP_EXTENSION, encoding="utf-8")
+    rec = grader.grade_submission(task, sub, arm="reference", root=REPO_ROOT)
+    gate = rec["gates"]["G4_tests"]
+    if gate["status"] == "BLOCKED":
+        # A host can have the ``dotnet`` runtime without the SDK.
+        assert "missing .NET SDK" in gate["evidence"], gate
+        return
+    assert gate["status"] == "PASS", _tail(rec)
+    assert "extension ran" not in str(gate["evidence"])
 
 
 def _hidden_phase(g4: dict[str, Any]) -> str:

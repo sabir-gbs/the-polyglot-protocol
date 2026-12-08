@@ -66,7 +66,7 @@
         "python3"
       ],
       "builder_command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude src/b64.c tests/test_b64.c -o test_b64_san && ./test_b64_san && { gcc -std=c23 -Iinclude -E tests/test_b64.c | grep -q 'CHECK FAILED at' || { echo 'builder tests call no CHECK' >&2; exit 1; }; }",
-      "hidden_build_command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Iinclude -c src/b64.c -o hidden_symbols.o && python3 -I hidden_tests/check_native.py symbols --api b64_ hidden_symbols.o && gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude hidden_tests/test_hidden_b64.c src/b64.c -o test_b64_hidden",
+      "hidden_build_command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude -c src/b64.c -o hidden_symbols.o && python3 -I hidden_tests/check_native.py symbols --api b64_ hidden_symbols.o && gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude hidden_tests/test_hidden_b64.c hidden_symbols.o -o test_b64_hidden",
       "command": "exec ./test_b64_hidden",
       "expected_edge_cases": 30
     }

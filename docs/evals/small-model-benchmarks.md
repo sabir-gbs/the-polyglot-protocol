@@ -150,8 +150,9 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   is ignored, and `G6` evidence reports how many files were ignored.
 - **Staging**: `G1`–`G3` can run the submission's own code, so they get a copy
   without `hidden-tests/` unless the gate sets `needs_hidden_tests` (`08` `G3`,
-  `09a` `G3`, and the SQL verifier gates). `G5` and `G6` read a copy that
-  nothing has run in, so no gate can rewrite what they scan.
+  `09a` `G3`, and the SQL verifier gates). So a submission whose API does not
+  fit the hidden tests normally fails at `G4`, not at `G1`. `G5` and `G6` read a
+  copy that nothing has run in, so no gate can rewrite what they scan.
 - **Nonce exposure**: the nonce goes only to the hidden phase of `G4`, on
   standard input; no gate gets it in an environment variable, and the
   grader drops any `POLYGLOT_HIDDEN_NONCE` it inherits. See "Hidden-test
@@ -257,9 +258,10 @@ only XOR-masked with random bytes, and points standard input at `/dev/null`:
   nonce in a priority-101 constructor. Forked test children must send a
   per-run cookie over a private pipe after the test body returns, so a
   test that ends its process early fails; the harness leaves with `_exit`.
-  `check_native.py symbols` rejects a submission object that defines a
-  global symbol outside the task API (so it cannot replace `write` or
-  `_exit`), and `check_native.py macros` rejects a header-only submission
+  The build step compiles the submission once, and `check_native.py symbols`
+  rejects that object if it defines a global symbol outside the task API (so it
+  cannot replace `write` or `_exit`) before the same object is linked.
+  `check_native.py macros` rejects a header-only submission
   (`07`) that leaves a macro the standard library does not define.
 - **Rust** (`05`, `12`, `15`, `20`): a guard module reads the nonce once
   and the hidden test leaves with `_exit`. The build step copies the test
@@ -268,11 +270,13 @@ only XOR-masked with random bytes, and points standard input at `/dev/null`:
 - **Go** (`08`): a grader-owned guard package reads the nonce in its `init`
   (which runs before the submission package's), and its `Emit` accepts only
   the hidden `TestMain` as caller. The hidden phase deletes builder test
-  files, builds the test binary with `go test -c`, and runs it directly.
+  files, builds the test binary with `go test -c`, and runs it directly. There
+  is no verdict unless the hidden test ran to its end.
 - **Java** (`09a`) and **C#** (`09b`): the nonce lives in local variables
   of `main`; the emit helper checks that `main` is its direct caller, and
   the run ends with `Runtime.halt` or `Environment.Exit`. Java runs with
-  `-XX:+DisableAttachMechanism`.
+  `-XX:+DisableAttachMechanism`. The C# harness is a class of its own, not
+  partial, so submitted files cannot add members that run before `Main`.
 - **SQL** (`10a`, `10b`): the Python verifiers read the nonce; no
   submission code runs in their process.
 
@@ -299,7 +303,8 @@ submission, the build can embed their source (`include_str!`, `.incbin`,
 process with the driver that reports what it observed. The `G6` integrity checks block the tricks
 reproduced against this harness; they are a pattern list, not a proof. The
 jail protects the host and the grader's files, not the verdict from the code
-being judged. The authentication stops test-runner gaming by a builder model;
+being judged. In C and C++, a load-time hook written so that the `G6` patterns
+miss it can run before the guard has read the nonce. The authentication stops test-runner gaming by a builder model;
 for adversarial or published results, also review the submitted code.
 
 ## Task-By-Gate Coverage Matrix (31 Concrete Tasks: 12 Core + 16 Held-Out Unseen-Domain + 3 Edge-Case)

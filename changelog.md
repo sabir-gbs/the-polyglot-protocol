@@ -13,9 +13,10 @@ task noted under known limits, and adds eight eval tasks.
 
 - No model uplift is established: the one pilot of the benchmark tasks passed
   every build in both arms, so pass rate could not separate them.
-- The hidden tests block the forgery tricks that have been reproduced, but a
-  determined submission can still cheat
-  ([details](docs/evals/small-model-benchmarks.md)).
+- A determined submission can still cheat the hidden tests, most simply on the
+  C and C++ tasks, where a load-time hook the pattern checks miss can run before
+  the nonce is read ([details](docs/evals/small-model-benchmarks.md)). The last
+  review of the grader stopped before it finished.
 - Zig has no eval task. The Bash, PHP and Ruby tasks have no type-check gate, and
   the eval image's PHP and Ruby are older than their cards' baselines.
 - The harness has run on Linux only, and the grading jail exposes no GPU.
@@ -279,6 +280,10 @@ task noted under known limits, and adds eight eval tasks.
   key listings and refuse `cachestat`. `G1`–`G3` run without `hidden-tests/`
   unless they need them, `G5` and `G6` scan an unexecuted copy, and task `15`'s
   benchmark times output that a child writes after the binary exits.
+- Fourth release review: the C and C++ symbol check read a different object
+  from the one linked; the Go task reported success when its test was skipped;
+  and submitted C# could add a static constructor that ran before the harness.
+  All three are fixed.
 
 ## Unreleased: protocol uplift benchmark
 
