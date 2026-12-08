@@ -123,6 +123,11 @@ remediation PRD.
   `--mcp-config`, or `--dangerously-skip-permissions`. The three stale
   profiles were re-verified against the CLIs and model catalogs on
   2026-12-07.
+- `HIGH-02` follow-up (deep scan, 2026-12-07): the builder could still read its
+  usage file's path from the adapter through `/proc`, and a repair attempt
+  could erase earlier spend; the adapter now hides itself and each attempt
+  writes its own file. The validator also rejects write tools in `--tools`,
+  permission bypass and `--add-dir`, however `claude` is started.
 
 ## Unreleased: protocol uplift benchmark
 

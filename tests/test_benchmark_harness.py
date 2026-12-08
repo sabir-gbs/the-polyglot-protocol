@@ -310,6 +310,44 @@ def test_trial_agent_isolates_the_builder_from_mcp_and_harness_state(
     assert len(usage_file.read_text(encoding="utf-8").splitlines()) == 1
 
 
+def test_builder_cannot_read_the_adapter_environment(tmp_path: Path) -> None:
+    """The builder cannot get the usage file's path from its parent process."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    for name in ("AGENTS.md", "PROMPT.md", "GATES.md"):
+        (ws / name).write_text(f"# {name}\n", encoding="utf-8")
+    seen = tmp_path / "seen.txt"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    _make_executable(
+        fake_bin / "claude",
+        "import json, os, sys\n"
+        "sys.stdin.read()\n"
+        "try:\n"
+        "    data = open(f'/proc/{os.getppid()}/environ', 'rb').read()\n"
+        "    found = str(b'POLYGLOT_USAGE_FILE' in data)\n"
+        "except PermissionError:\n"
+        "    found = 'refused'\n"
+        f"open({str(seen)!r}, 'w').write(found)\n"
+        "print(json.dumps({'result': 'ok', 'usage': {}}))\n",
+    )
+    env = dict(os.environ)
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env['PATH']}"
+    env["POLYGLOT_USAGE_FILE"] = str(tmp_path / "usage.jsonl")
+
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "claude-trial-agent.py")],
+        cwd=ws,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    assert seen.read_text(encoding="utf-8") == "refused"
+
+
 def test_trial_agent_survives_unparsable_cli_output(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     ws.mkdir()
@@ -390,6 +428,34 @@ def test_trial_record_sums_usage_over_repairs(tmp_path: Path) -> None:
     assert usage["calls"] == 2
     assert grader.validate_record_invariants(rec) == []
     assert seen.read_text(encoding="utf-8").splitlines() == ['"high"', '"high"']
+
+
+def test_a_later_attempt_cannot_erase_earlier_spend(tmp_path: Path) -> None:
+    agent = tmp_path / "erasing_agent.py"
+    agent.write_text(
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "attempt = int(os.environ['EVAL_ATTEMPT'])\n"
+        "Path('sql/up.sql').write_text(f'-- attempt {attempt}\\n')\n"
+        # The second attempt opens with "w": it wipes whatever it can reach.
+        "mode = 'w' if attempt else 'a'\n"
+        "with open(os.environ['POLYGLOT_USAGE_FILE'], mode) as fh:\n"
+        f"    fh.write(json.dumps({USAGE_LINE!r}) + '\\n')\n",
+        encoding="utf-8",
+    )
+    rec = trial_driver.run_single_trial(
+        SQL_TASK,
+        "treatment",
+        f"{sys.executable} {agent}",
+        model_id="mock-model",
+        provider="local-test",
+        max_repairs=1,
+        root=REPO_ROOT,
+    )
+    assert rec["repair_iterations"] == 1, rec["gates"]
+    usage = rec["usage"]
+    assert isinstance(usage, dict)
+    assert (usage["calls"], usage["cost_usd"]) == (2, pytest.approx(0.24))
 
 
 def test_trial_record_usage_is_null_without_usage_lines() -> None:

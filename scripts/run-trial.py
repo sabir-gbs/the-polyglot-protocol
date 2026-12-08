@@ -987,6 +987,21 @@ def summarize_usage(
     return summary
 
 
+def _collect_usage(agent_usage: Path, usage_file: Path) -> None:
+    """Move one attempt's usage lines into the file no builder can reach.
+
+    The builder runs beside its adapter and can rewrite the file the adapter
+    writes, so each attempt gets that file empty and the totals live here.
+    """
+    if not agent_usage.is_file():
+        return
+    text = agent_usage.read_text(encoding="utf-8", errors="replace")
+    if text:
+        with usage_file.open("a", encoding="utf-8") as handle:
+            handle.write(text if text.endswith("\n") else f"{text}\n")
+    agent_usage.write_text("", encoding="utf-8")
+
+
 def record_timed_out_call(usage_file: Path, timeout_seconds: int) -> None:
     """Append an unknown-cost line for a call killed by timeout or Ctrl-C.
 
@@ -1261,6 +1276,7 @@ def _run_agent_attempt(
     timeout_seconds: int,
     container_name: str | None,
     usage_file: Path,
+    agent_usage: Path,
     staged: list[StagedCredential],
 ) -> None:
     """Run one agent attempt and stop the trial if it never reached a model.
@@ -1274,7 +1290,8 @@ def _run_agent_attempt(
         env: Agent environment.
         timeout_seconds: Wall-clock limit for the attempt.
         container_name: Docker container to kill on timeout, or None.
-        usage_file: Trial usage JSONL file.
+        usage_file: Trial usage JSONL file, out of the agent's reach.
+        agent_usage: Empty usage file the agent writes this attempt.
         staged: Credentials staged into the sandbox home.
 
     Returns:
@@ -1295,13 +1312,16 @@ def _run_agent_attempt(
     before = workspace_snapshot(workspace)
     earlier_lines = len(_usage_lines(usage_file))
     try:
-        exit_code, timed_out = _invoke_agent(
-            cmd,
-            workspace=workspace,
-            env=env,
-            timeout_seconds=timeout_seconds,
-            container_name=container_name,
-        )
+        try:
+            exit_code, timed_out = _invoke_agent(
+                cmd,
+                workspace=workspace,
+                env=env,
+                timeout_seconds=timeout_seconds,
+                container_name=container_name,
+            )
+        finally:
+            _collect_usage(agent_usage, usage_file)
     except AgentLaunchError as exc:
         raise _launch_crash(label, program, str(exc), usage_file, found=found) from exc
     except KeyboardInterrupt:
@@ -1543,6 +1563,9 @@ def run_single_trial(
         # Outside the workspace, so usage lines are never graded or blinded.
         usage_file = tmp_root / "usage.jsonl"
         usage_file.write_text("", encoding="utf-8")
+        # The only usage file the agent gets; emptied after every attempt.
+        agent_usage = tmp_root / "agent-usage.jsonl"
+        agent_usage.write_text("", encoding="utf-8")
         # Entered last so it exits first: it reads the usage file before the
         # temporary directory, and the spend it holds, is deleted.
         stack.enter_context(_carry_usage_on_crash(usage_file))
@@ -1584,7 +1607,7 @@ def run_single_trial(
             provider=provider,
             sandboxed=bwrap is not None,
         )
-        env[USAGE_FILE_ENV] = str(usage_file)
+        env[USAGE_FILE_ENV] = str(agent_usage)
         staged = _prepare_sandbox_home(
             env, isolated_home, provider=provider, enabled=bwrap is not None
         )
@@ -1630,7 +1653,7 @@ def run_single_trial(
                     container_name=container_name,
                     read_only_mounts=shared_mounts,
                     forward_env=docker_forward,
-                    usage_file=usage_file,
+                    usage_file=agent_usage,
                 )
             elif bwrap is not None:
                 cmd = build_bwrap_sandbox_cmd(
@@ -1639,7 +1662,7 @@ def run_single_trial(
                     root=root,
                     workspace=workspace,
                     sandbox_home=isolated_home,
-                    writable_files=[usage_file],
+                    writable_files=[agent_usage],
                     read_only_files=[feedback_file],
                     read_only_mounts=shared_mounts,
                 )
@@ -1653,6 +1676,7 @@ def run_single_trial(
                 timeout_seconds=agent_timeout_seconds,
                 container_name=container_name,
                 usage_file=usage_file,
+                agent_usage=agent_usage,
                 staged=staged,
             )
             _assert_grader_files_unchanged(

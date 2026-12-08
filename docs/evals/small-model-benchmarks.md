@@ -346,8 +346,10 @@ scripts as `{repo_root}/scripts/...`; `{model}` is the `--model-id` value.
 `claude-trial-agent.py` starts the builder with `--strict-mcp-config` (no MCP
 server loads, the user's included) and project settings only, and hands it none
 of the harness's own variables: `POLYGLOT_USAGE_FILE` and `EVAL_*` stay with the
-adapter, so the builder cannot find or rewrite its spend record or the feedback
-file through them.
+adapter, which on Linux also hides them from `/proc`. The harness gives the agent
+an empty usage file for each attempt and keeps the totals out of its reach, so an
+attempt cannot erase earlier spend. A determined builder could still misreport
+its own attempt, for example by killing the adapter before it writes the line.
 A builder that fails before reaching a model on any attempt (it cannot start,
 or exits non-zero with no edit, no output tokens and no spend in that attempt,
 as when it is not logged in) stops the suite with exit 4 instead of being graded

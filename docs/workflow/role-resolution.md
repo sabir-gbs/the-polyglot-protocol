@@ -22,10 +22,10 @@ A profile is Markdown with one ` ```json ` block. Required keys: `name`,
 `harnesses`, `constraints`, `pins`, `fallback`, `verified_on`, `sources`.
 `scripts/validate-workspace.py` validates the shipped files in `profiles/` and
 warns when `verified_on` is older than 30 days. A `claude -p` harness command
-must run isolated: `--tools` (an allowlist), `--strict-mcp-config`,
-`--setting-sources project`, `--disable-slash-commands`, and
-`--no-session-persistence`, and never `--disallowedTools`, `--mcp-config`, or
-`--dangerously-skip-permissions`; the validator reports any gap as an error.
+must run isolated: `--tools` listing only `Read`, `Glob`, `Grep` (or `""`),
+`--strict-mcp-config`, `--setting-sources project`, `--disable-slash-commands`,
+and `--no-session-persistence`, and never `--disallowedTools`, `--mcp-config`,
+`--add-dir`, or any permission bypass; the validator reports a gap as an error.
 A project profile at
 `.polyglot/profile.md` is not validated yet.
 

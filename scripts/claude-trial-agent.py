@@ -4,8 +4,8 @@ Invokes ``claude -p`` in strict project-only mode (``--setting-sources project
 --strict-mcp-config --disable-slash-commands --no-session-persistence``) so
 user-global skills, settings, and MCP servers never contaminate Baseline or
 Treatment arms. The builder process gets none of the harness's own variables
-(``POLYGLOT_USAGE_FILE`` and ``EVAL_*``): it cannot find or edit the spend
-record, the feedback file, or other paths outside its workspace through them.
+(``POLYGLOT_USAGE_FILE`` and ``EVAL_*``), and on Linux it cannot read them
+from this adapter through ``/proc`` either.
 
 The CLI runs with ``--output-format json``. The adapter prints the model's
 final ``result`` text and, when ``POLYGLOT_USAGE_FILE`` is set, appends one
@@ -18,6 +18,7 @@ driver can sum builder spend. ``input_tokens`` is the CLI's uncached input;
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import math
 import os
@@ -30,6 +31,19 @@ USAGE_FILE_ENV = "POLYGLOT_USAGE_FILE"
 EFFORT_ENV = "EVAL_EFFORT"
 DEFAULT_EFFORT = "medium"
 HARNESS_ENV_PREFIX = "EVAL_"
+PR_SET_DUMPABLE = 4  # Linux prctl option
+
+
+def hide_from_builder() -> None:
+    """Stop the builder from reading this process through ``/proc``.
+
+    Clearing the dumpable flag blocks ``/proc/<pid>/environ``, ``/proc/<pid>/fd``
+    and ``ptrace``. Linux only; elsewhere it does nothing. This is a copy of
+    ``jail.hide_this_process``: the sandbox shows this file but not its
+    siblings.
+    """
+    if sys.platform == "linux":
+        ctypes.CDLL(None).prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
 
 
 def builder_env(environ: dict[str, str]) -> dict[str, str]:
@@ -201,6 +215,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     """Execute one non-interactive Claude CLI turn inside the workspace."""
     args = build_parser().parse_args(argv)
+    hide_from_builder()
     workspace = Path.cwd()
     attempt = int(os.environ.get("EVAL_ATTEMPT", "0"))
     fb_env = os.environ.get("EVAL_FEEDBACK_FILE")

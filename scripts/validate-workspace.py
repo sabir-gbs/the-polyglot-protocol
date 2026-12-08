@@ -770,8 +770,8 @@ def _is_name(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-# A ``claude -p`` role runs read-only and isolated: an allowlist of tools, no
-# MCP servers, project settings only, no skills or slash commands, no saved
+# A ``claude -p`` role runs read-only and isolated: an allowlist of read tools,
+# no MCP servers, project settings only, no skills or slash commands, no saved
 # session. ``--flag=value`` counts the same as ``--flag value``.
 CLAUDE_REQUIRED_FLAGS: tuple[str, ...] = (
     "--tools",
@@ -784,27 +784,50 @@ CLAUDE_FORBIDDEN_FLAGS: tuple[str, ...] = (
     "--disallowedTools",
     "--disallowed-tools",
     "--dangerously-skip-permissions",
+    "--allow-dangerously-skip-permissions",
+    "bypassPermissions",
+    "--add-dir",
     "--mcp-config",
 )
+CLAUDE_READ_TOOLS: frozenset[str] = frozenset({"Read", "Glob", "Grep"})
+
+
+def _claude_tools(words: list[str]) -> set[str]:
+    """Return every tool name given to ``--tools``, however it is listed."""
+    names: set[str] = set()
+    listing = False
+    for word in words:
+        if word.startswith(("-", "<", ">", "|", ";", "&")):
+            listing = word == "--tools"
+        elif listing:
+            names.update(word.strip("\"'").split(","))
+    return names - {""}
 
 
 def _check_claude_command(name: str, command: str) -> list[str]:
     """Return errors for a ``claude -p`` command that is not fully isolated."""
     words = command.replace("=", " ").split()
-    if not words or words[0] != "claude" or not {"-p", "--print"} & set(words):
+    programs = {word.strip("\"'(").rsplit("/", 1)[-1] for word in words}
+    if "claude" not in programs or not {"-p", "--print"} & set(words):
         return []
     padded = f" {' '.join(words)} "
-    missing = [
+    errors = [
         f"harnesses.{name}: claude -p needs {flag}"
         for flag in CLAUDE_REQUIRED_FLAGS
         if f" {flag} " not in padded
     ]
-    forbidden = [
+    errors += [
         f"harnesses.{name}: claude -p must not use {flag}"
         for flag in CLAUDE_FORBIDDEN_FLAGS
         if flag in words
     ]
-    return missing + forbidden
+    extra = sorted(_claude_tools(words) - CLAUDE_READ_TOOLS)
+    if extra:
+        errors.append(
+            f"harnesses.{name}: claude -p --tools may only list "
+            f"{', '.join(sorted(CLAUDE_READ_TOOLS))}, not {', '.join(extra)}"
+        )
+    return errors
 
 
 def _check_harnesses(harnesses: dict[str, object]) -> list[str]:

@@ -213,6 +213,18 @@ class ValidateProfileTest(unittest.TestCase):
                 "--dangerously-skip-permissions"
             ],
             strict + " --mcp-config m.json": ["--mcp-config"],
+            # Deep scan: the allowlist must stay read-only.
+            strict.replace("Read,Glob,Grep", "default"): ["--tools"],
+            strict.replace("Read,Glob,Grep", "Read,Bash"): ["--tools"],
+            strict.replace("Read,Glob,Grep", "Read Glob Write"): ["--tools"],
+            strict.replace("Read,Glob,Grep", "Read Glob Grep"): [],
+            strict.replace("Read,Glob,Grep", '""'): [],
+            strict + " --permission-mode bypassPermissions": ["bypassPermissions"],
+            strict + " --add-dir /": ["--add-dir"],
+            # Deep scan: claude is checked however it is started.
+            "env A=1 claude -p": list(VW.CLAUDE_REQUIRED_FLAGS),
+            "/usr/bin/claude -p": list(VW.CLAUDE_REQUIRED_FLAGS),
+            "cat {prompt_file} | claude -p": list(VW.CLAUDE_REQUIRED_FLAGS),
         }
         for command, flags in cases.items():
             with self.subTest(command=command):
