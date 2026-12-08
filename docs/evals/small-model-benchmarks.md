@@ -448,6 +448,17 @@ report with the command in its Rerun kit. The builder `workspaces/`, the
 blinded `blind/` copies, and the raw `reviews/` answers stay local: git and
 `validate-workspace.py` ignore them.
 
+One run directory may hold several builder models on the same tasks and seeds.
+Every per-pair folder therefore names the model:
+`workspaces/<model>/<task>/<pair>/<arm>/`, `blind/<model>/<pair>/` and
+`reviews/<model>/<pair>/`, with any character outside `[A-Za-z0-9._-]` (such as
+the `:` in a `pair_id`, which `docker -v` would mis-split) written as `__`.
+Reviews name their builder (`builder_model_id`; `model_id` is the reviewer), and
+with several models the report shows each section per model. Folders and rows
+from before this layout are read only for the one model that can own them: if
+two models could, the pair is skipped rather than guessed. `measure-submission.py
+--run-dir` skips trials it already measured; `--overwrite` measures all again.
+
 ### Pilot result (2026-12-06, protocol `00600d8`)
 
 [`evals/results/uplift-pilot/report.md`](../../evals/results/uplift-pilot/report.md):

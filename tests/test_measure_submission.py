@@ -6,6 +6,7 @@ import json
 import os
 import shlex
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -467,6 +468,102 @@ def test_run_dir_rerun_measures_only_new_trials(tmp_path: Path) -> None:
         ("p1", "baseline"),
         ("p1", "treatment"),
     ]
+
+
+def _two_model_run(tmp_path: Path) -> tuple[Path, Path, list[dict[str, Any]]]:
+    """Return ``(tasks_dir, run_dir, records)`` for two models on one pair id.
+
+    Workspaces use the slugged layout ``workspaces/<model>/<task>/<pair>/<arm>``
+    that ``run-ab-suite.py`` writes, so no path holds a ``:``.
+    """
+    made, _ = make_task(tmp_path, [cmd("print('KPI ops 5 ops/s')", name="c")])
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    made.rename(tasks_dir / "t")
+    run_dir = tmp_path / "run"
+    records: list[dict[str, Any]] = []
+    for model, model_dir in (("m:a", "m__a"), ("m-b", "m-b")):
+        for arm in ("baseline", "treatment"):
+            (run_dir / "workspaces" / model_dir / "t" / "t__seed-0" / arm).mkdir(
+                parents=True
+            )
+            records.append(
+                {
+                    "task_id": "t",
+                    "pair_id": "t:seed-0",
+                    "arm": arm,
+                    "seed": 0,
+                    "model_id": model,
+                }
+            )
+    return tasks_dir, run_dir, records
+
+
+def test_overwrite_remeasures_a_run_dir_cleanly_as_a_real_process(
+    tmp_path: Path,
+) -> None:
+    tasks_dir, run_dir, records = _two_model_run(tmp_path)
+    _write_records(run_dir, records)
+    out = run_dir / "measurements.jsonl"
+    stale = {**records[0], "name": "c", "status": "FAILED", "error": "stale"}
+    out.write_text(json.dumps(stale) + "\n" + json.dumps(stale) + "\n")
+    script = str(REPO_ROOT / "scripts" / "measure-submission.py")
+    base = [sys.executable, script, "--run-dir", str(run_dir)]
+    argv = [*base, "--tasks-dir", str(tasks_dir), "--overwrite"]
+    proc = subprocess.run(argv, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    rows = _read_rows(out)
+    keys = sorted((r["model_id"], r["pair_id"], r["arm"]) for r in rows)
+    # Exactly one row per submission: the stale rows are gone, and the two
+    # models on the same pair id are both measured from their own workspace.
+    assert keys == [
+        ("m-b", "t:seed-0", "baseline"),
+        ("m-b", "t:seed-0", "treatment"),
+        ("m:a", "t:seed-0", "baseline"),
+        ("m:a", "t:seed-0", "treatment"),
+    ]
+    assert {r["status"] for r in rows} == {"OK"}
+    # A second --overwrite run replaces the rows instead of adding to them.
+    again = subprocess.run(argv, capture_output=True, text=True, check=False)
+    assert again.returncode == 0, again.stderr
+    assert len(_read_rows(out)) == 4
+    # Without --overwrite, every trial is skipped as already measured.
+    resume = [*base, "--tasks-dir", str(tasks_dir)]
+    skip = subprocess.run(resume, capture_output=True, text=True, check=False)
+    assert skip.returncode == 0, skip.stderr
+    assert len(_read_rows(out)) == 4
+    assert skip.stderr.count("SKIP") == 4
+    # --overwrite only makes sense for a run directory.
+    single = [sys.executable, script, "--overwrite", "--task", "t"]
+    bad = subprocess.run(single, capture_output=True, text=True, check=False)
+    assert bad.returncode == 2
+    assert "--overwrite" in bad.stderr
+
+
+def test_old_workspace_is_never_shared_by_two_models(tmp_path: Path) -> None:
+    # One model-less folder cannot be both models' code: measure neither.
+    tasks_dir, run_dir, records = _two_model_run(tmp_path)
+    shutil.rmtree(run_dir / "workspaces")
+    for arm in ("baseline", "treatment"):
+        (run_dir / "workspaces" / "t" / "t:seed-0" / arm).mkdir(parents=True)
+    _write_records(run_dir, records)
+    argv = ["--run-dir", str(run_dir), "--tasks-dir", str(tasks_dir)]
+    assert ms.main(argv) == 0
+    rows = _read_rows(run_dir / "measurements.jsonl")
+    assert {r["status"] for r in rows} == {"FAILED"}
+
+
+def test_old_workspace_belongs_to_the_model_without_its_own(tmp_path: Path) -> None:
+    tasks_dir, run_dir, records = _two_model_run(tmp_path)
+    shutil.rmtree(run_dir / "workspaces" / "m__a")
+    for arm in ("baseline", "treatment"):
+        (run_dir / "workspaces" / "t" / "t:seed-0" / arm).mkdir(parents=True)
+    _write_records(run_dir, records)
+    argv = ["--run-dir", str(run_dir), "--tasks-dir", str(tasks_dir)]
+    assert ms.main(argv) == 0
+    rows = _read_rows(run_dir / "measurements.jsonl")
+    assert len(rows) == 4
+    assert {r["status"] for r in rows} == {"OK"}
 
 
 # --------------------------------------------------------------------------- #

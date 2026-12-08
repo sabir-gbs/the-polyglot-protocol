@@ -85,6 +85,7 @@ def test_custom_target_install_output_and_lean_contents(
         "blind-pair.py",
         "review-pairs.py",
         "build-uplift-report.py",
+        "uplift-paths.py",
         "uplift-spend.py",
     ):
         assert not (target / "scripts" / dev_script).exists(), dev_script

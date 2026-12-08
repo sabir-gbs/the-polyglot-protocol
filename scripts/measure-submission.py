@@ -23,8 +23,11 @@ A crash while measuring one submission (or a kept workspace that is missing)
 is written as ``FAILED`` records, so a run-directory loop never stops early
 and never drops a submission. A ``--run-dir`` rerun skips every trial (model,
 pair, arm) that already has a row in the output file, so it never duplicates
-rows and only measures trials added since; delete a trial's rows to measure
-it again.
+rows and only measures trials added since. ``--run-dir --overwrite`` measures
+every trial again and replaces the output file with the new rows, written in
+one atomic step once all trials are measured. Kept workspaces are read from
+``workspaces/<model>/<task>/<pair>/<arm>/`` (``scripts/uplift-paths.py``), or
+the older ``workspaces/<task>/<pair>/<arm>/`` when only that exists.
 """
 
 from __future__ import annotations
@@ -881,6 +884,22 @@ def measured_trials(path: Path) -> set[tuple[str, str, str]]:
     return {_trial_key(json.loads(line)) for line in lines if line.strip()}
 
 
+def _load_paths() -> ModuleType:
+    """Load the sibling ``uplift-paths.py`` (run-directory path helpers)."""
+    spec = importlib.util.spec_from_file_location(
+        "uplift_paths", Path(__file__).with_name("uplift-paths.py")
+    )
+    if spec is None or spec.loader is None:
+        msg = "cannot load uplift-paths.py"
+        raise ImportError(msg)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_paths = _load_paths()
+
+
 def measure_run_dir(
     run_dir: Path,
     tasks_dir: Path,
@@ -888,7 +907,9 @@ def measure_run_dir(
 ) -> list[dict[str, object]]:
     """Measure every kept workspace listed in ``<run_dir>/records.jsonl``.
 
-    Each record's workspace is ``workspaces/<task_id>/<pair_id>/<arm>/``. A
+    Each record's workspace is ``workspaces/<model>/<task>/<pair>/<arm>/``,
+    or the older ``workspaces/<task_id>/<pair_id>/<arm>/`` when only that
+    exists. A
     missing workspace or a crash for one submission is recorded as ``FAILED``
     and the loop goes on. A trial in ``done`` (or listed twice) is skipped
     with a ``SKIP`` line on stderr, so a rerun never duplicates rows.
@@ -914,10 +935,8 @@ def measure_run_dir(
     rows: list[dict[str, object]] = []
     seen = set(done or ())
     text = (run_dir / "records.jsonl").read_text(encoding="utf-8")
-    for line in text.splitlines():
-        if not line.strip():
-            continue
-        record = json.loads(line)
+    records = [json.loads(line) for line in text.splitlines() if line.strip()]
+    for record in records:
         key = _trial_key(record)
         if key in seen:
             print(
@@ -926,17 +945,30 @@ def measure_run_dir(
             )
             continue
         seen.add(key)
+        model_id, pair_id, arm = key
         task_id = str(record.get("task_id"))
-        pair_id = str(record.get("pair_id"))
-        arm = str(record.get("arm"))
         seed = record.get("seed")
+        models = {
+            str(other.get("model_id"))
+            for other in records
+            if str(other.get("pair_id")) == pair_id
+        }
+        owner = _paths.legacy_owner(run_dir, task_id, pair_id, models)
+        workspace: Path = _paths.find_workspace(
+            run_dir,
+            model_id,
+            task_id,
+            pair_id,
+            arm,
+            legacy_allowed=owner == model_id,
+        )
         rows += measure_or_fail(
             tasks_dir / task_id,
-            run_dir / "workspaces" / task_id / pair_id / arm,
+            workspace,
             arm=arm,
             pair_id=pair_id,
             seed=seed if isinstance(seed, int) else -1,
-            model_id=str(record.get("model_id")),
+            model_id=model_id,
         )
     return rows
 
@@ -953,7 +985,31 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int)
     parser.add_argument("--model-id")
     parser.add_argument("--out", type=Path)
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="with --run-dir: measure every trial again and replace the "
+        "output file instead of skipping trials it already holds",
+    )
     return parser
+
+
+def _write_rows(out: Path, records: list[dict[str, object]], *, replace: bool) -> None:
+    """Append ``records`` to ``out``, or replace its contents atomically."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    text = "".join(json.dumps(record, sort_keys=True) + "\n" for record in records)
+    if not replace:
+        with out.open("a", encoding="utf-8") as handle:
+            handle.write(text)
+        return
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", dir=out.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        Path(tmp_name).replace(out)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -961,7 +1017,8 @@ def main(argv: list[str] | None = None) -> int:
 
     With ``--run-dir`` every kept workspace of the run is measured into
     ``<run-dir>/measurements.jsonl`` (or ``--out``), skipping trials that
-    already have a row there. Otherwise one submission
+    already have a row there; with ``--overwrite`` every trial is measured
+    again and the file is replaced. Otherwise one submission
     is measured and ``--task``, ``--submission``, ``--arm``, ``--pair-id``,
     ``--seed``, ``--model-id``, and ``--out`` are required. A crash while
     measuring a submission is written as ``FAILED`` records.
@@ -970,8 +1027,8 @@ def main(argv: list[str] | None = None) -> int:
         argv: Optional argument list (defaults to ``sys.argv[1:]``).
 
     Returns:
-        Process exit code: ``0`` on success, ``2`` for bad arguments or an
-        unknown task.
+        Process exit code: ``0`` on success, ``2`` for bad arguments
+        (``--overwrite`` without ``--run-dir``) or an unknown task.
 
     Raises:
         None.
@@ -987,12 +1044,16 @@ def main(argv: list[str] | None = None) -> int:
     _jail.hide_this_process()
     args = parser.parse_args(argv)
     tasks_dir: Path = args.tasks_dir
+    if args.overwrite and args.run_dir is None:
+        print("--overwrite needs --run-dir", file=sys.stderr)
+        return 2
     if args.run_dir is not None:
         if not (args.run_dir / "records.jsonl").is_file():
             print(f"missing records.jsonl in {args.run_dir}", file=sys.stderr)
             return 2
         out: Path = args.out or args.run_dir / "measurements.jsonl"
-        records = measure_run_dir(args.run_dir, tasks_dir, measured_trials(out))
+        done = set() if args.overwrite else measured_trials(out)
+        records = measure_run_dir(args.run_dir, tasks_dir, done)
     else:
         needed = ("task", "submission", "arm", "pair_id", "seed", "model_id", "out")
         missing = [name for name in needed if getattr(args, name) is None]
@@ -1013,10 +1074,7 @@ def main(argv: list[str] | None = None) -> int:
             seed=args.seed,
             model_id=args.model_id,
         )
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with out.open("a", encoding="utf-8") as handle:
-        for record in records:
-            handle.write(json.dumps(record, sort_keys=True) + "\n")
+    _write_rows(out, records, replace=args.overwrite)
     return 0
 
 

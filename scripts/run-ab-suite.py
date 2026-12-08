@@ -239,17 +239,33 @@ def _append_crashed_trial(path: Path, entry: dict[str, object]) -> None:
 
 
 def _keep_dirs(
-    schedule: list[tuple[str, str, int, str]], keep_root: Path | None
+    schedule: list[tuple[str, str, int, str]],
+    keep_root: Path | None,
+    model_id: str,
+    paths_mod: ModuleType,
 ) -> list[Path | None]:
     """Return each scheduled trial's kept-workspace folder (or None).
 
+    Folders are ``<keep_root>/<model>/<task>/<pair>/<arm>`` with every part
+    slugged (``uplift-paths.py``), so two models share a keep directory
+    without colliding and no folder holds a ``:``.
+
     Raises:
-        FileExistsError: If any folder already exists, so a rerun never mixes
-            new workspaces with old ones.
+        FileExistsError: If any folder already exists, or two trials map to
+            one folder, so a rerun never mixes new workspaces with old ones.
     """
     if keep_root is None:
         return [None] * len(schedule)
-    dirs = [keep_root / task / pair / arm for task, arm, _seed, pair in schedule]
+    dirs: list[Path] = [
+        paths_mod.workspace_dir(keep_root, model_id, task, pair, arm)
+        for task, arm, _seed, pair in schedule
+    ]
+    if len(set(dirs)) != len(dirs):
+        msg = (
+            "error: two trials map to the same --keep-workspaces folder; "
+            "task or pair ids differ only in characters a folder name drops"
+        )
+        raise FileExistsError(msg)
     existing = [str(d) for d in dirs if d.exists()]
     if existing:
         msg = (
@@ -346,7 +362,8 @@ def run_ab_suite(
         agent_timeout_seconds: Wall-clock limit for each agent attempt.
         effort: Builder reasoning effort passed to every trial.
         keep_workspaces: Optional directory; each finished workspace is copied
-            to ``<keep_workspaces>/<task_id>/<pair_id>/<arm>/``.
+            to ``<keep_workspaces>/<model>/<task_id>/<pair_id>/<arm>/``, each
+            part slugged so no folder holds a ``:``.
         budget_usd: Optional campaign cap in USD. Before each trial the
             campaign total (``scripts/uplift-spend.py`` over this run's
             directory and ``budget_run_dirs``) plus ``unknown_trial_usd`` must
@@ -421,7 +438,9 @@ def run_ab_suite(
         spend_mod, out_path, budget_usd, list(budget_run_dirs or [])
     )
     schedule = build_schedule(tasks, arms, seeds, shuffle_seed=shuffle_seed)
-    keep_dirs = _keep_dirs(schedule, keep_workspaces)
+    keep_dirs = _keep_dirs(
+        schedule, keep_workspaces, model_id, _load_sibling("uplift-paths.py", root)
+    )
     records: list[dict[str, object]] = []
     crashed = 0
 
@@ -584,7 +603,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         metavar="DIR",
-        help="copy each finished workspace to DIR/<task>/<pair_id>/<arm>/",
+        help="copy each finished workspace to DIR/<model>/<task>/<pair_id>/<arm>/ "
+        "(each part with ':' and other unsafe characters replaced by '__')",
     )
     parser.add_argument(
         "--budget-usd",

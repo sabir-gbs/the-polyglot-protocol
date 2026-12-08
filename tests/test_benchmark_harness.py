@@ -666,7 +666,9 @@ def test_keep_workspaces_copies_each_arm(tmp_path: Path) -> None:
         ]
     )
     assert code == 0
-    pair_dir = keep / SQL_TASK / f"{SQL_TASK}:seed-0"
+    # Kept workspaces live at <model>/<task>/<pair>/<arm> with every part
+    # slugged, so no path holds a ":" that docker -v would mis-split.
+    pair_dir = keep / "mock-model" / SQL_TASK / f"{SQL_TASK}__seed-0"
     for arm in ("baseline", "treatment"):
         kept_query = pair_dir / arm / "sql" / "query.sql"
         assert (
@@ -676,6 +678,39 @@ def test_keep_workspaces_copies_each_arm(tmp_path: Path) -> None:
     assert (pair_dir / "treatment" / ".polyglot-context").is_dir()
     assert not (pair_dir / "baseline" / ".polyglot-context").exists()
     assert seen.read_text(encoding="utf-8").splitlines() == ["low", "low"]
+
+    # A second model in the same keep directory gets its own folders.
+    second = ab_suite.main(
+        [
+            "--tasks",
+            SQL_TASK,
+            "--seeds",
+            "0",
+            "--agent-cmd",
+            f"{sys.executable} {agent}",
+            "--model-id",
+            "mock:model/b",
+            "--provider",
+            "local-test",
+            "--out",
+            str(tmp_path / "records-b.jsonl"),
+            "--keep-workspaces",
+            str(keep),
+            "--agent-timeout-seconds",
+            "120",
+            "--isolation",
+            "home",
+            "--allow-host-repo-access",
+        ]
+    )
+    assert second == 0
+    other = keep / "mock__model__b" / SQL_TASK / f"{SQL_TASK}__seed-0"
+    assert (other / "baseline" / "sql" / "query.sql").is_file()
+    kept = [path.relative_to(keep) for path in keep.rglob("*")]
+    assert kept
+    assert [path for path in kept if ":" in str(path)] == []
+    for arm_dir in (*(pair_dir / a for a in ("baseline", "treatment")), other):
+        assert trial_driver._bind(arm_dir, "/work", read_only=False)[0] == "-v"
 
     # A rerun into the same keep directory is refused before any trial runs.
     with pytest.raises(FileExistsError, match="keep"):

@@ -301,6 +301,14 @@ class Pair:
     seed: int | None
     records: dict[str, Record]
     workspaces: dict[str, Path]
+    model_id: str = ""  # the builder, not a reviewer
+    # True when this model's old, model-less folders and rows are its own.
+    owns_legacy: bool = True
+
+    @property
+    def label(self) -> str:
+        """Name the pair in messages: ``pair_id [builder model]``."""
+        return f"{self.pair_id} [{self.model_id}]"
 
 
 # --------------------------------------------------------------------------- #
@@ -515,6 +523,9 @@ def _load_sibling(script_name: str, root: Path = ROOT) -> ModuleType:
     return mod
 
 
+_paths = _load_sibling("uplift-paths.py")
+
+
 def load_profile(path: Path) -> dict[str, RoleSpec]:
     """Load the review roles (auditors and judge) from a model profile.
 
@@ -597,8 +608,8 @@ def read_jsonl(path: Path) -> list[Record]:
     return rows
 
 
-def _pair_problem(pair_id: str, records: dict[str, Record], run_dir: Path) -> str:
-    """Return why a pair cannot be reviewed, or an empty string."""
+def _pair_problem(pair_id: str, records: dict[str, Record]) -> str:
+    """Return why a pair's records cannot be reviewed, or an empty string."""
     if not SAFE_PAIR_RE.match(pair_id) or ".." in pair_id:
         return "unsafe pair_id"
     missing = [arm for arm in ARMS if arm not in records]
@@ -611,27 +622,47 @@ def _pair_problem(pair_id: str, records: dict[str, Record], run_dir: Path) -> st
         values = [records[arm].get(key) for arm in ARMS]
         if values[0] != values[1]:
             return f"{key} differs between arms ({values[0]!r} vs {values[1]!r})"
-    task_id = str(records[ARMS[0]].get("task_id"))
-    for arm in ARMS:
-        if not (run_dir / "workspaces" / task_id / pair_id / arm).is_dir():
-            return f"no kept workspace for arm {arm}"
     return ""
 
 
-def find_pairs(run_dir: Path) -> tuple[list[Pair], list[str]]:
-    """Group ``records.jsonl`` into reviewable pairs.
+def _split_models(
+    models: dict[str, dict[str, Record]],
+) -> list[tuple[str, tuple[str, ...], dict[str, Record]]]:
+    """Return ``(label models, record models, records)`` for each candidate pair.
 
-    A pair needs a record and a kept workspace
-    (``workspaces/<task_id>/<pair_id>/<arm>/``) for both ``baseline`` and
+    Models that each hold only part of a pair, and together hold both arms,
+    are one mismatched pair, so the reason given is the differing model.
+    """
+    partial = {m: arms for m, arms in models.items() if set(arms) != set(ARMS)}
+    merged = {arm: row for arms in partial.values() for arm, row in arms.items()}
+    mixed = len(partial) > 1 and set(merged) == set(ARMS)
+    found: list[tuple[str, tuple[str, ...], dict[str, Record]]] = [
+        (model, (model,), arms)
+        for model, arms in sorted(models.items())
+        if not (mixed and model in partial)
+    ]
+    if mixed:
+        names = tuple(sorted(partial))
+        found.append((", ".join(names), names, merged))
+    return found
+
+
+def find_pairs(run_dir: Path) -> tuple[list[Pair], list[str]]:
+    """Group ``records.jsonl`` into reviewable pairs, keyed by model and pair.
+
+    A pair needs a record and a kept workspace for both ``baseline`` and
     ``treatment``, neither record ``BLOCKED``, and the same ``task_id`` and
-    ``model_id`` in both. When an arm has several records, the last one wins.
+    ``model_id`` in both. Several builder models may share a ``pair_id``; each
+    is its own pair. When an arm has several records, the last one wins.
+    Workspaces are ``workspaces/<model>/<task>/<pair>/<arm>/``, or the old
+    model-less folder for the one model that can own it.
 
     Args:
         run_dir: Run directory holding ``records.jsonl`` and ``workspaces/``.
 
     Returns:
-        ``(pairs, skipped)``: reviewable pairs sorted by ``pair_id``, and one
-        note per pair that cannot be reviewed, with the reason.
+        ``(pairs, skipped)``: reviewable pairs sorted by ``pair_id`` and
+        model, and one note per pair that cannot be reviewed, with the reason.
 
     Raises:
         ValueError: If ``records.jsonl`` holds a malformed line.
@@ -642,34 +673,52 @@ def find_pairs(run_dir: Path) -> tuple[list[Pair], list[str]]:
     Space complexity:
         O(R).
     """
-    grouped: dict[str, dict[str, Record]] = {}
+    grouped: dict[str, dict[str, dict[str, Record]]] = {}
     for record in read_jsonl(run_dir / "records.jsonl"):
         pair_id = record.get("pair_id")
         arm = record.get("arm")
         if isinstance(pair_id, str) and arm in ARMS:
-            grouped.setdefault(pair_id, {})[str(arm)] = record
+            models = grouped.setdefault(pair_id, {})
+            models.setdefault(str(record.get("model_id")), {})[str(arm)] = record
     pairs: list[Pair] = []
     skipped: list[str] = []
     for pair_id in sorted(grouped):
-        records = grouped[pair_id]
-        problem = _pair_problem(pair_id, records, run_dir)
-        if problem:
-            skipped.append(f"{pair_id}: {problem}")
-            continue
-        task_id = str(records[ARMS[0]]["task_id"])
-        seed = records[ARMS[0]].get("seed")
-        pairs.append(
-            Pair(
-                task_id=task_id,
-                pair_id=pair_id,
-                seed=seed if isinstance(seed, int) else None,
-                records=records,
-                workspaces={
-                    arm: run_dir / "workspaces" / task_id / pair_id / arm
-                    for arm in ARMS
-                },
+        for label, names, records in _split_models(grouped[pair_id]):
+            note = f"{pair_id} [{label}]"
+            problem = _pair_problem(pair_id, records)
+            if problem:
+                skipped.append(f"{note}: {problem}")
+                continue
+            model_id = names[0]
+            task_id = str(records[ARMS[0]]["task_id"])
+            owner = _paths.legacy_owner(run_dir, task_id, pair_id, grouped[pair_id])
+            workspaces = {
+                arm: _paths.find_workspace(
+                    run_dir,
+                    model_id,
+                    task_id,
+                    pair_id,
+                    arm,
+                    legacy_allowed=owner == model_id,
+                )
+                for arm in ARMS
+            }
+            lost = [arm for arm in ARMS if not workspaces[arm].is_dir()]
+            if lost:
+                skipped.append(f"{note}: no kept workspace for arm {lost[0]}")
+                continue
+            seed = records[ARMS[0]].get("seed")
+            pairs.append(
+                Pair(
+                    task_id=task_id,
+                    pair_id=pair_id,
+                    seed=seed if isinstance(seed, int) else None,
+                    records=records,
+                    workspaces=workspaces,
+                    model_id=model_id,
+                    owns_legacy=owner == model_id,
+                )
             )
-        )
     return pairs, skipped
 
 
@@ -767,6 +816,13 @@ def _format_gates(record: Record) -> list[str]:
     return lines
 
 
+def _is_builder(pair: Pair, model_id: object) -> bool:
+    """Whether a row naming ``model_id`` (None for old rows) is this pair's."""
+    if model_id is None:
+        return pair.owns_legacy
+    return model_id == pair.model_id
+
+
 def render_side(side: str, record: Record, measurements: list[Record]) -> str:
     """Render one version's gate results, edge-case count, and measurements.
 
@@ -838,7 +894,9 @@ def render_evidence(
         rows = [
             row
             for row in measurements
-            if row.get("pair_id") == pair.pair_id and row.get("arm") == arm
+            if row.get("pair_id") == pair.pair_id
+            and row.get("arm") == arm
+            and _is_builder(pair, row.get("model_id"))
         ]
         sections.append(render_side(side, pair.records[arm], rows))
     return redact_arms("\n\n".join(sections))
@@ -1503,6 +1561,7 @@ def build_record(pair: Pair, spec: RoleSpec, outcome: ReviewOutcome) -> Record:
     judge = parsed if isinstance(parsed, JudgeResult) else None
     return {
         "pair_id": pair.pair_id,
+        "builder_model_id": pair.model_id,
         "task_id": pair.task_id,
         "seed": pair.seed,
         "model_id": spec.model,
@@ -1535,25 +1594,27 @@ class ReviewContext:
     blind_fn: BlindFn
     templates: dict[str, str]
     measurements: list[Record]
-    existing: dict[tuple[str, str], Record]
+    existing: dict[tuple[str, str, str], Record]  # (builder, pair_id, role)
     budget: Budget | None = None
     rates: tuple[float, ...] | None = None
     timeout_seconds: int = 1800
     strip_mode: str = DEFAULT_STRIP_MODE
     verify_fn: VerifyFn | None = None
-    blind_ids: dict[str, object] = field(default_factory=dict)
+    blind_ids: dict[tuple[str, str], object] = field(default_factory=dict)
     lock: Lock = field(default_factory=Lock)
     running: RunningCalls = field(default_factory=RunningCalls)
 
     def pair_dir(self, pair: Pair) -> Path:
-        """Return (and create) ``reviews/<pair_id>/`` for raw outputs."""
-        path = self.run_dir / "reviews" / pair.pair_id
+        """Return (and create) ``reviews/<model>/<pair>/`` for raw outputs."""
+        root = self.run_dir / "reviews"
+        path = Path(_paths.pair_dir(root, pair.model_id, pair.pair_id))
         path.mkdir(parents=True, exist_ok=True)
         return path
 
     def save(self, record: Record) -> None:
         """Append one record to ``reviews.jsonl``, tied to what was reviewed."""
-        blind_id = self.blind_ids.get(str(record.get("pair_id")))
+        key = (str(record.get("builder_model_id")), str(record.get("pair_id")))
+        blind_id = self.blind_ids.get(key)
         if blind_id is not None:
             record["blind_id"] = blind_id
         with (
@@ -1711,6 +1772,7 @@ def _blind(ctx: ReviewContext, pair: Pair, blind_dir: Path) -> None:
             pair.workspaces["baseline"],
             pair.workspaces["treatment"],
             pair_id=pair.pair_id,
+            model_id=pair.model_id,
             seed=pair.seed if pair.seed is not None else 0,
             out_dir=blind_dir,
             strip_mode=strip_mode,
@@ -1736,8 +1798,17 @@ def _blind(ctx: ReviewContext, pair: Pair, blind_dir: Path) -> None:
     pending.replace(sealed)
 
 
+def _blind_dir(ctx: ReviewContext, pair: Pair) -> Path:
+    """Return the pair's blinded folder, old layout only for its owner."""
+    if pair.owns_legacy:
+        found: Path = _paths.find_blind_dir(ctx.run_dir, pair.model_id, pair.pair_id)
+        return found
+    root = ctx.run_dir / "blind"
+    return Path(_paths.pair_dir(root, pair.model_id, pair.pair_id))
+
+
 def ensure_blinded(ctx: ReviewContext, pair: Pair) -> tuple[Path, dict[str, object]]:
-    """Blind a pair into ``blind/<pair_id>/`` unless that was already done.
+    """Blind a pair into ``blind/<model>/<pair>/`` unless that was already done.
 
     Args:
         ctx: Review context with the ``blind_pair`` function.
@@ -1758,11 +1829,17 @@ def ensure_blinded(ctx: ReviewContext, pair: Pair) -> tuple[Path, dict[str, obje
     Space complexity:
         O(S) on disk.
     """
-    blind_dir = ctx.run_dir / "blind" / pair.pair_id
+    blind_dir = _blind_dir(ctx, pair)
     sealed = blind_dir / MAPPING_NAME
     if not sealed.is_file():
         _blind(ctx, pair, blind_dir)
     mapping = _read_mapping(sealed, pair.pair_id)
+    if not _is_builder(pair, mapping.get("model_id", pair.model_id)):
+        msg = (
+            f"{pair.label}: {blind_dir} holds a pair of model "
+            f"{mapping.get('model_id')!r}"
+        )
+        raise RuntimeError(msg)
     if not all((blind_dir / side).is_dir() for side in SIDES):
         msg = f"{pair.pair_id}: blinding did not create A/ and B/"
         raise RuntimeError(msg)
@@ -1776,14 +1853,24 @@ def ensure_blinded(ctx: ReviewContext, pair: Pair) -> tuple[Path, dict[str, obje
             f"it again with --strip-mode {ctx.strip_mode}"
         )
         raise RuntimeError(msg)
-    ctx.blind_ids[pair.pair_id] = mapping.get("blind_id")
+    ctx.blind_ids[(pair.model_id, pair.pair_id)] = mapping.get("blind_id")
     return blind_dir, mapping
+
+
+def _saved(ctx: ReviewContext, pair: Pair, role: str) -> Record | None:
+    """Return the last saved review of this model's pair for ``role``."""
+    row = ctx.existing.get((pair.model_id, pair.pair_id, role))
+    if row is None and pair.owns_legacy:
+        # Rows written before reviews named their builder have no model.
+        row = ctx.existing.get(("", pair.pair_id, role))
+    return row
 
 
 def _reusable(ctx: ReviewContext, pair: Pair, role: str) -> Record | None:
     """Return a saved review only if it saw the same blinded files."""
-    row = ctx.existing.get((pair.pair_id, role))
-    if row is None or row.get("blind_id") != ctx.blind_ids.get(pair.pair_id):
+    row = _saved(ctx, pair, role)
+    key = (pair.model_id, pair.pair_id)
+    if row is None or row.get("blind_id") != ctx.blind_ids.get(key):
         return None
     return row
 
@@ -2242,13 +2329,12 @@ def review_pair(ctx: ReviewContext, pair: Pair) -> list[Record]:
     Space complexity:
         O(S) on disk.
     """
-    if (pair.pair_id, JUDGE_ROLE) in ctx.existing:
+    if _saved(ctx, pair, JUDGE_ROLE) is not None:
         # A judged pair that is still sealed needs no new blinding.
-        sealed = ctx.run_dir / "blind" / pair.pair_id / MAPPING_NAME
+        sealed = _blind_dir(ctx, pair) / MAPPING_NAME
         if sealed.is_file():
-            ctx.blind_ids[pair.pair_id] = _read_mapping(sealed, pair.pair_id).get(
-                "blind_id"
-            )
+            mapping = _read_mapping(sealed, pair.pair_id)
+            ctx.blind_ids[(pair.model_id, pair.pair_id)] = mapping.get("blind_id")
         else:
             ensure_blinded(ctx, pair)
         if _reusable(ctx, pair, JUDGE_ROLE) is not None:
@@ -2293,7 +2379,7 @@ def dry_run_pair(ctx: ReviewContext, pair: Pair) -> None:
     blind_dir, mapping = ensure_blinded(ctx, pair)
     leaks = find_leaks(blind_dir, mapping)
     if any(leaks.values()):
-        print(f"DRY-RUN {pair.pair_id}: LEAK, would not be reviewed: {leaks}")
+        print(f"DRY-RUN {pair.label}: LEAK, would not be reviewed: {leaks}")
         return
     values = _prompt_values(ctx, pair, mapping)
     pair_dir = ctx.pair_dir(pair)
@@ -2314,7 +2400,7 @@ def dry_run_pair(ctx: ReviewContext, pair: Pair) -> None:
             prompt_file=pair_dir / f"{role}-prompt.md",
             output_file=pair_dir / f"{role}-attempt-1.txt",
         )
-        print(f"DRY-RUN {pair.pair_id} {role}: {command}")
+        print(f"DRY-RUN {pair.label} {role}: {command}")
 
 
 # --------------------------------------------------------------------------- #
@@ -2474,7 +2560,11 @@ def _build_context(args: argparse.Namespace, blind_fn: BlindFn | None) -> Review
     """Load the profile, templates, measurements, and earlier reviews."""
     # A LAUNCH_ERROR review never reached a model: leave it out so it is retried.
     existing = {
-        (str(row.get("pair_id")), str(row.get("role"))): row
+        (
+            str(row.get("builder_model_id") or ""),
+            str(row.get("pair_id")),
+            str(row.get("role")),
+        ): row
         for row in read_jsonl(args.run_dir / "reviews.jsonl")
         if row.get("status") != LAUNCH_ERROR
     }
@@ -2510,14 +2600,14 @@ def _review_all(ctx: ReviewContext, pairs: list[Pair]) -> int:
             print(f"STOP launch failure: {error}", file=sys.stderr)
             return 4
         except (RuntimeError, OSError) as error:
-            print(f"ERROR {pair.pair_id}: {error}", file=sys.stderr)
+            print(f"ERROR {pair.pair_id} [{pair.model_id}]: {error}", file=sys.stderr)
             failed = True
             continue
         bad = [r for r in records if r.get("status") != "OK"]
         failed = failed or bool(bad)
         # Flushed so a redirected log shows each pair as it finishes.
         print(
-            f"{pair.pair_id}: "
+            f"{pair.pair_id} [{pair.model_id}]: "
             + ", ".join(f"{r.get('role')}={r.get('status')}" for r in records),
             flush=True,
         )

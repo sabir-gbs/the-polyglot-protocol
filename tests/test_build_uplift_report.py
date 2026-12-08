@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -1060,10 +1061,13 @@ def test_strip_mode_is_reported_and_code_only_drops_test_scores(
 # --- deep scan: which reviews and records count ---------------------------------
 
 
-def test_pair_blocked_for_another_model_keeps_its_reviews_out(tmp_path: Path) -> None:
+def test_pair_id_blocked_under_another_task_keeps_its_reviews_out(
+    tmp_path: Path,
+) -> None:
     rows = _base_records()
+    # Reviews name only the pair id, so a blocked namesake makes it unusable.
     other = _record("t1", 1, "baseline", status="BLOCKED")
-    other["model_id"] = "model-y"
+    other["task_id"] = "t9"
     run = _make_run(tmp_path, [*rows, other])
     _write_jsonl(
         run / "reviews.jsonl",
@@ -1126,3 +1130,196 @@ def test_fallback_to_standard_stripping_is_reported(tmp_path: Path) -> None:
     text = _build(run)
     assert "code-only was asked for but 1 pair(s) fell back to standard" in text
     assert "- t1-s1: treatment G4_tests: PASS became FAIL" in text
+
+
+def _section(text: str, title: str) -> str:
+    """Return the report section that starts at ``## title``."""
+    start = text.index(f"\n## {title}")
+    end = text.find("\n## ", start + 1)
+    return text[start : end if end > 0 else len(text)]
+
+
+def _model_block(section: str, model: str) -> str:
+    """Return the ``### model`` block of a section."""
+    start = section.index(f"\n### {model}\n")
+    end = section.find("\n### model-", start + 1)
+    return section[start : end if end > 0 else len(section)]
+
+
+def _two_model_run(tmp_path: Path) -> Path:
+    """Two builder models on the same tasks, seeds, and pair ids.
+
+    ``model-x`` puts the treatment on side A, ``model-y`` the baseline, so a
+    mapping or review keyed by pair id alone would unblind the wrong arm.
+    """
+    run = tmp_path / "run"
+    records: list[dict[str, object]] = []
+    measurements: list[dict[str, object]] = []
+    reviews: list[dict[str, object]] = []
+    for model, treat_side in (("model-x", "A"), ("model-y", "B")):
+        rows = (
+            _base_records()
+            if model == "model-x"
+            else [
+                _record(task, seed, arm)
+                for task in TASKS
+                for seed in SEEDS
+                for arm in ("baseline", "treatment")
+            ]
+        )
+        for row in rows:
+            row["model_id"] = model
+            base = row["arm"] == "baseline"
+            row["edge_cases"] = (
+                {"passed": 5 if base else 9, "total": 10}
+                if model == "model-x"
+                else {"passed": 2 if base else 3, "total": 10}
+            )
+            usage = row["usage"]
+            assert isinstance(usage, dict)
+            row["usage"] = {
+                **usage,
+                "cost_usd": 0.5 if model == "model-x" else 2.0,
+            }
+            row["gates"] = {"G4_tests": {"status": "PASS", "evidence": "ok"}}
+        records += rows
+        cpus = {"model-x": (10.0, 8.0), "model-y": (100.0, 50.0)}[model]
+        for seed in SEEDS:
+            for arm, cpu in zip(("baseline", "treatment"), cpus, strict=True):
+                row = _measurement("t1", seed, arm, cpu * seed, 1000, 1.0)
+                measurements.append({**row, "model_id": model})
+        for task in TASKS:
+            for seed in SEEDS:
+                pair = f"{task}-s{seed}"
+                base_side = "B" if treat_side == "A" else "A"
+                mapping = {
+                    "pair_id": pair,
+                    "model_id": model,
+                    "seed": seed,
+                    treat_side: "treatment",
+                    base_side: "baseline",
+                    "leaks": {"A": [], "B": []},
+                }
+                blind = run / "blind" / model / pair
+                blind.mkdir(parents=True)
+                (blind / "sealed-mapping.json").write_text(json.dumps(mapping))
+        # Every review scores and guesses side A, and finds a defect in it.
+        severity = "HIGH" if model == "model-x" else "CRITICAL"
+        scores = {"A": dict.fromkeys(CRITERIA, 4), "B": dict.fromkeys(CRITERIA, 2)}
+        finding = {
+            "side": "A",
+            "severity": severity,
+            "location": "a.py:1",
+            "description": f"{model} defect",
+        }
+        for role in ("auditor_a", "auditor_b"):
+            row = _review(
+                "t1-s1",
+                role,
+                scores,
+                guess={"side": "A", "confidence": 60},
+                findings=[finding],
+            )
+            reviews.append({**row, "builder_model_id": model})
+        judge = _review("t1-s1", "judge", None, judged=[finding])
+        reviews.append({**judge, "builder_model_id": model})
+    _write_jsonl(run / "records.jsonl", records)
+    _write_jsonl(run / "measurements.jsonl", measurements)
+    _write_jsonl(run / "reviews.jsonl", reviews)
+    return run
+
+
+def test_two_models_in_one_run_are_reported_apart_in_every_section(
+    tmp_path: Path,
+) -> None:
+    text = _build(_two_model_run(tmp_path))
+    head = _section(text, "Headline")
+    assert "| baseline | 25.0% (1/4) |" in _model_block(head, "model-x")
+    assert "| baseline | 100.0% (4/4) |" in _model_block(head, "model-y")
+    edge = _section(text, "Edge cases")
+    assert "| baseline | 50.0% (20/40) | 4 |" in _model_block(edge, "model-x")
+    assert "| treatment | 90.0% (36/40) | 4 |" in _model_block(edge, "model-x")
+    assert "| baseline | 20.0% (8/40) | 4 |" in _model_block(edge, "model-y")
+    assert "| treatment | 30.0% (12/40) | 4 |" in _model_block(edge, "model-y")
+    runtime = _section(text, "Runtime")
+    # model-x: baseline 10, 20 -> 15.00; treatment 8, 16 -> 12.00.
+    assert "| t1 | bench | cpu_s | 2 | 15.00 | 12.00 | -3.00 |" in _model_block(
+        runtime, "model-x"
+    )
+    # model-y: baseline 100, 200 -> 150.00; treatment 50, 100 -> 75.00.
+    assert "| t1 | bench | cpu_s | 2 | 150.00 | 75.00 | -75.00 |" in _model_block(
+        runtime, "model-y"
+    )
+    scores = _section(text, "Review scores")
+    # Side A is the treatment for model-x and the baseline for model-y.
+    assert "| auditor_a | correctness | 2.00 | 4.00 |" in _model_block(
+        scores, "model-x"
+    )
+    assert "| auditor_a | correctness | 4.00 | 2.00 |" in _model_block(
+        scores, "model-y"
+    )
+    assert "- all: 100.0% (2/2)" in _model_block(scores, "model-x")
+    assert "- all: 0.0% (0/2)" in _model_block(scores, "model-y")
+    findings = _section(text, "Findings")
+    x_find, y_find = (
+        _model_block(findings, "model-x"),
+        _model_block(findings, "model-y"),
+    )
+    assert "| HIGH | 0 | 1 |" in x_find
+    assert "| CRITICAL | 0 | 0 |" in x_find
+    assert "| CRITICAL | 1 | 0 |" in y_find
+    assert "model-x defect" in x_find and "model-y defect" not in x_find
+    assert "model-y defect" in y_find and "model-x defect" not in y_find
+    cost = _section(text, "Cost")
+    assert "| baseline | 4 | 400 |" in _model_block(cost, "model-x")
+    assert "| $2.00 |" in _model_block(cost, "model-x")
+    assert "| $8.00 |" in _model_block(cost, "model-y")
+    assert "review without sealed mapping" not in text
+
+
+def test_two_model_report_rebuilds_identically(tmp_path: Path) -> None:
+    run = _two_model_run(tmp_path)
+    assert report_mod.main(["--run-dir", str(run)]) == 0
+    first = (run / "report.md").read_text(encoding="utf-8")
+    shutil.rmtree(run / "blind")
+    assert report_mod.main(["--run-dir", str(run)]) == 0
+    assert (run / "report.md").read_text(encoding="utf-8") == first
+
+
+def _read_rows(path: Path) -> list[dict[str, object]]:
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def test_old_rows_go_to_the_model_without_its_own_mapping(tmp_path: Path) -> None:
+    run = _two_model_run(tmp_path)
+    # model-x now looks like a run from before pairs were keyed by model.
+    for sealed in list((run / "blind" / "model-x").glob("*/sealed-mapping.json")):
+        data = json.loads(sealed.read_text())
+        del data["model_id"]
+        old = run / "blind" / sealed.parent.name
+        old.mkdir()
+        (old / "sealed-mapping.json").write_text(json.dumps(data))
+        sealed.unlink()
+    rows = _read_rows(run / "reviews.jsonl")
+    for row in rows:
+        if row["builder_model_id"] == "model-x":
+            del row["builder_model_id"]
+    _write_jsonl(run / "reviews.jsonl", rows)
+    text = _build(run)
+    scores = _section(text, "Review scores")
+    assert "- all: 100.0% (2/2)" in _model_block(scores, "model-x")
+    assert "- all: 0.0% (0/2)" in _model_block(scores, "model-y")
+    assert "review without sealed mapping" not in text
+
+
+def test_review_no_model_can_claim_is_listed_not_counted(tmp_path: Path) -> None:
+    run = _two_model_run(tmp_path)
+    rows = _read_rows(run / "reviews.jsonl")
+    for row in rows:
+        del row["builder_model_id"]
+    _write_jsonl(run / "reviews.jsonl", rows)
+    text = _build(run)
+    assert "t1-s1 auditor_a: review without sealed mapping" in text
+    for model in ("model-x", "model-y"):
+        block = _model_block(_section(text, "Review scores"), model)
+        assert "No guesses recorded." in block

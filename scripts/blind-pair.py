@@ -1434,6 +1434,7 @@ def blind_pair(
     out_dir: Path,
     strip_mode: str = "standard",
     keep: tuple[str, ...] | None = None,
+    model_id: str | None = None,
 ) -> dict[str, object]:
     """Build the blinded ``A/`` and ``B/`` folders and the sealed mapping.
 
@@ -1446,6 +1447,9 @@ def blind_pair(
         strip_mode: ``standard`` or ``code-only`` (see the module docstring).
         keep: In code-only mode, globs of the only files to copy, usually the
             task's graded files.
+        model_id: Builder model of the pair; recorded in the mapping so a
+            run directory with several models keys each pair by
+            ``(model_id, pair_id)``. None leaves it out.
 
     A file that cannot be stripped safely puts both sides in ``standard``
     mode, so the two are always treated alike; the mapping then has
@@ -1490,6 +1494,8 @@ def blind_pair(
         "skipped_symlinks": {side: log.skipped for side, log in logs.items()},
         "strip_errors": errors,
     }
+    if model_id is not None:
+        mapping["model_id"] = model_id
     (out_dir / MAPPING_NAME).write_text(
         json.dumps(mapping, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
@@ -1522,6 +1528,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--baseline", type=Path, required=True)
     parser.add_argument("--treatment", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--model-id", default=None, help="builder model of the pair")
     parser.add_argument(
         "--strip-mode",
         choices=STRIP_MODES,
@@ -1536,6 +1543,7 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         out_dir=args.out,
         strip_mode=args.strip_mode,
+        model_id=args.model_id,
     )
     leaks = mapping["leaks"]
     count = sum(len(v) for v in leaks.values()) if isinstance(leaks, dict) else 0

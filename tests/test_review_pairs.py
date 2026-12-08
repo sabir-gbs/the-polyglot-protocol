@@ -365,6 +365,7 @@ class Harness:
         self.blind_calls: list[dict[str, object]] = []
         self.strip_modes: list[str] = []
         self.keeps: list[tuple[str, ...] | None] = []
+        self.blind_models: list[str | None] = []
         self.leaks: dict[str, list[str]] = {"A": [], "B": []}
         self._write_stubs(tmp_path / "bin", monkeypatch)
         self._write_run()
@@ -505,9 +506,11 @@ class Harness:
         out_dir: Path,
         strip_mode: str = "standard",
         keep: tuple[str, ...] | None = None,
+        model_id: str | None = None,
     ) -> dict[str, object]:
         """Stand-in for Task 3's ``blind_pair``: treatment always goes to ``A``."""
         self.blind_calls.append({"pair_id": pair_id, "seed": seed})
+        self.blind_models.append(model_id)
         self.strip_modes.append(strip_mode)
         self.keeps.append(keep)
         shutil.copytree(treatment, out_dir / "A")
@@ -520,6 +523,8 @@ class Harness:
             "leaks": self.leaks,
             "strip_mode": strip_mode,
         }
+        if model_id is not None:
+            mapping["model_id"] = model_id
         (out_dir / "sealed-mapping.json").write_text(
             json.dumps(mapping), encoding="utf-8"
         )
@@ -1160,11 +1165,14 @@ def test_progress_lines_are_flushed_per_pair(monkeypatch: pytest.MonkeyPatch) ->
         "review_pair",
         lambda ctx, pair: [{"role": "judge", "status": "OK"}],
     )
-    pairs = [argparse.Namespace(pair_id="p:seed-0"), argparse.Namespace(pair_id="p:1")]
+    pairs = [
+        argparse.Namespace(pair_id="p:seed-0", model_id="m"),
+        argparse.Namespace(pair_id="p:1", model_id="m"),
+    ]
     assert mod._review_all(None, pairs) == 0
     assert stream.flushed == [
-        "p:seed-0: judge=OK\n",
-        "p:seed-0: judge=OK\np:1: judge=OK\n",
+        "p:seed-0 [m]: judge=OK\n",
+        "p:seed-0 [m]: judge=OK\np:1 [m]: judge=OK\n",
     ]
 
 
@@ -1583,7 +1591,7 @@ def test_blocked_or_mismatched_pair_is_skipped_with_no_reviewer_call(
     assert harness.reviews() == []
     assert not (harness.run_dir / "spend.jsonl").exists()
     err = capsys.readouterr().err
-    assert f"SKIP {PAIR_ID}:" in err
+    assert f"SKIP {PAIR_ID} [" in err
     assert reason in err
     pairs, skipped = harness.mod.find_pairs(harness.run_dir)
     assert pairs == []
@@ -1644,7 +1652,13 @@ def test_code_only_is_the_review_default_and_standard_is_selectable(
     assert harness.run() == 0
     assert harness.strip_modes == ["code-only"]
     mapping = json.loads(
-        (harness.run_dir / "blind" / PAIR_ID / "sealed-mapping.json").read_text()
+        (
+            harness.run_dir
+            / "blind"
+            / "builder-model"
+            / "t1-demo__seed-0"
+            / "sealed-mapping.json"
+        ).read_text()
     )
     assert mapping["strip_mode"] == "code-only"
     for call in harness.calls():
@@ -1821,7 +1835,129 @@ def test_command_line_checks_the_stripped_copies(tmp_path: Path) -> None:
     argv = ["--run-dir", str(ctx.run_dir), "--profile", str(PROFILE)]
     argv += ["--tasks-dir", str(ctx.tasks_dir), "--budget-usd", "1", "--dry-run"]
     assert mod.main(argv) == 0
-    sealed = ctx.run_dir / "blind" / "mini-s1" / "sealed-mapping.json"
+    [sealed] = (ctx.run_dir / "blind").rglob("sealed-mapping.json")
     mapping = json.loads(sealed.read_text(encoding="utf-8"))
     assert mapping["strip_mode"] == "standard"
     assert mapping["strip_fallback"]
+
+
+def test_old_folders_are_never_shared_by_two_models(harness: Harness) -> None:
+    # A second model with no workspace of its own must not be reviewed on the
+    # first model's code, and the first cannot be told apart from it.
+    path = harness.run_dir / "records.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    Harness._write_jsonl(path, rows + [{**r, "model_id": "other-b"} for r in rows])
+    pairs, skipped = harness.mod.find_pairs(harness.run_dir)
+    assert pairs == []
+    assert len(skipped) == 2
+    assert all("no kept workspace" in note for note in skipped)
+
+
+def test_reviews_saved_before_models_were_keyed_are_reused(harness: Harness) -> None:
+    assert harness.run() == 0
+    shutil.rmtree(harness.run_dir / "blind")
+    path = harness.run_dir / "reviews.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    for row in rows:
+        del row["builder_model_id"]
+    Harness._write_jsonl(path, rows)
+    calls = len(harness.calls())
+    assert harness.run() == 0
+    assert len(harness.calls()) == calls
+
+
+SECOND_MODEL = "builder:model/b"
+SECOND_MODEL_DIR = "builder__model__b"
+
+
+def _add_second_model(harness: Harness) -> None:
+    """Add a second builder model on the same task and seed (same ``pair_id``).
+
+    Its workspaces use the slugged layout ``workspaces/<model>/<task>/<pair>/``
+    that ``run-ab-suite.py`` writes; the first model keeps the legacy layout.
+    """
+    run_dir = harness.run_dir
+    for arm in ("baseline", "treatment"):
+        shutil.copytree(
+            run_dir / "workspaces" / TASK_ID / PAIR_ID / arm,
+            run_dir
+            / "workspaces"
+            / SECOND_MODEL_DIR
+            / TASK_ID
+            / "t1-demo__seed-0"
+            / arm,
+        )
+    for name, ops in (("records.jsonl", None), ("measurements.jsonl", 4321.0)):
+        path = run_dir / name
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        extra = []
+        for row in rows:
+            row2 = {**row, "model_id": SECOND_MODEL}
+            if ops is not None:
+                value = ops if row["arm"] == "baseline" else ops * 2
+                row2["kpis"] = {"ops": {"median": value, "unit": "ops/s"}}
+            extra.append(row2)
+        Harness._write_jsonl(path, rows + extra)
+
+
+def test_two_models_on_one_task_and_seed_are_reviewed_as_two_pairs(
+    harness: Harness,
+) -> None:
+    _add_second_model(harness)
+    run_dir = harness.run_dir
+    pairs, skipped = harness.mod.find_pairs(run_dir)
+    assert skipped == []
+    assert [(p.model_id, p.pair_id) for p in pairs] == [
+        ("builder-model", PAIR_ID),
+        (SECOND_MODEL, PAIR_ID),
+    ]
+    assert pairs[0].workspaces["baseline"] == (
+        run_dir / "workspaces" / TASK_ID / PAIR_ID / "baseline"
+    )
+    assert pairs[1].workspaces["baseline"] == (
+        run_dir
+        / "workspaces"
+        / SECOND_MODEL_DIR
+        / TASK_ID
+        / "t1-demo__seed-0"
+        / "baseline"
+    )
+    assert harness.run() == 0
+    assert sorted(harness.blind_models, key=str) == ["builder-model", SECOND_MODEL]
+    sealed = sorted(
+        p.relative_to(run_dir).as_posix()
+        for p in (run_dir / "blind").rglob("sealed-mapping.json")
+    )
+    assert sealed == [
+        "blind/builder-model/t1-demo__seed-0/sealed-mapping.json",
+        f"blind/{SECOND_MODEL_DIR}/t1-demo__seed-0/sealed-mapping.json",
+    ]
+    written = [
+        p.relative_to(run_dir).as_posix()
+        for top in ("blind", "reviews")
+        for p in (run_dir / top).rglob("*")
+    ]
+    assert written
+    assert [p for p in written if ":" in p] == []
+    reviews = harness.reviews()
+    assert len(reviews) == 6
+    assert sorted({(str(r["builder_model_id"]), r["pair_id"]) for r in reviews}) == [
+        ("builder-model", PAIR_ID),
+        (SECOND_MODEL, PAIR_ID),
+    ]
+    raw_dirs = {Path(str(r["raw_path"])).parent.as_posix() for r in reviews}
+    assert raw_dirs == {
+        "reviews/builder-model/t1-demo__seed-0",
+        f"reviews/{SECOND_MODEL_DIR}/t1-demo__seed-0",
+    }
+    # Each model's reviewers see that model's measurements, never the other's.
+    judges = [str(c["prompt"]) for c in harness.calls_for("judge")]
+    assert len(judges) == 2
+    assert sorted(("8642" in j, "1800" in j) for j in judges) == [
+        (False, True),
+        (True, False),
+    ]
+    # A rerun finds both pairs reviewed and makes no new call.
+    calls = len(harness.calls())
+    assert harness.run() == 0
+    assert len(harness.calls()) == calls

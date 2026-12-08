@@ -128,6 +128,11 @@ remediation PRD.
   could erase earlier spend; the adapter now hides itself and each attempt
   writes its own file. The validator also rejects write tools in `--tools`,
   permission bypass and `--add-dir`, however `claude` is started.
+- `HIGH-03`: several builder models can share a run directory. Workspaces,
+  blinded pairs and reviews are keyed by model and pair in slugged folders (no
+  `:`), review rows carry `builder_model_id`, the report shows every section per
+  model, and `measure-submission.py --run-dir --overwrite` re-measures cleanly.
+  Old model-less folders are used only when one model can own them.
 
 ## Unreleased: protocol uplift benchmark
 

@@ -2,7 +2,7 @@
 """Build the protocol uplift benchmark report from a run directory.
 
 Reads ``records.jsonl``, ``measurements.jsonl``, ``reviews.jsonl``,
-``spend.jsonl``, and ``blind/<pair_id>/sealed-mapping.json`` under a run
+``spend.jsonl``, and ``blind/<model>/<pair>/sealed-mapping.json`` under a run
 directory (all but the records are optional) and writes ``report.md`` next to
 them. The command line also copies the sealed mappings to ``mappings.jsonl``,
 which is committed; without ``blind/`` (a clean checkout) the report reads
@@ -10,7 +10,8 @@ that copy instead. The report is a pure function of those files: rebuilding
 it from the same raw data gives the same bytes, and its Rerun kit prints the
 full command that does so.
 
-Pairs are joined by ``pair_id``. A pair with a ``BLOCKED`` arm or a missing
+Pairs are joined by builder model and ``pair_id``; with several models every
+section is shown per model. A pair with a ``BLOCKED`` arm or a missing
 arm is excluded from the uplift but always listed under "Method and limits"
 with its reason; a pair whose build failed stays in the uplift as a failure
 and is listed too. The review sections (scores, guesses, findings, insights)
@@ -50,6 +51,7 @@ from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from types import ModuleType
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
 ARMS: tuple[str, str] = ("baseline", "treatment")
@@ -568,13 +570,25 @@ def _metric_series(
     }
 
 
-def _load_sealed(run_dir: Path) -> list[Record]:
-    """Load every pair's sealed mapping, sorted by ``pair_id``.
+def _sealed_paths(run_dir: Path) -> list[Path]:
+    """List sealed mappings in the per-model layout and the older one."""
+    root = run_dir / BLIND_DIR
+    return sorted(
+        [
+            *root.glob("*/sealed-mapping.json"),
+            *root.glob("*/*/sealed-mapping.json"),
+        ]
+    )
 
-    The source is ``blind/<pair_id>/sealed-mapping.json`` when ``blind/``
-    holds any; otherwise it is ``mappings.jsonl``, the committed copy that
-    ``main`` writes once the reviews are done (``blind/`` stays local). Both
-    give the same rows, so the report is the same either way.
+
+def _load_sealed(run_dir: Path) -> list[Record]:
+    """Load every pair's sealed mapping, sorted by ``pair_id`` and model.
+
+    The source is ``blind/<model>/<pair>/sealed-mapping.json`` (or the older
+    ``blind/<pair_id>/``) when ``blind/`` holds any; otherwise it is
+    ``mappings.jsonl``, the committed copy that ``main`` writes once the
+    reviews are done (``blind/`` stays local). Both give the same rows, so the
+    report is the same either way.
 
     Args:
         run_dir: Run directory.
@@ -592,7 +606,7 @@ def _load_sealed(run_dir: Path) -> list[Record]:
         O(F).
     """
     rows: list[Record] = []
-    for path in sorted((run_dir / BLIND_DIR).glob("*/sealed-mapping.json")):
+    for path in _sealed_paths(run_dir):
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             msg = f"{path}: expected a JSON object"
@@ -600,7 +614,10 @@ def _load_sealed(run_dir: Path) -> list[Record]:
         rows.append({**data, "pair_id": _str(data.get("pair_id"), path.parent.name)})
     if not rows:
         rows = _read_jsonl(run_dir / MAPPINGS_NAME)
-    return sorted(rows, key=lambda row: _str(row.get("pair_id")))
+    return sorted(
+        rows,
+        key=lambda row: (_str(row.get("pair_id")), _str(row.get("model_id"))),
+    )
 
 
 def export_mappings(run_dir: Path) -> bool:
@@ -627,7 +644,7 @@ def export_mappings(run_dir: Path) -> bool:
     Space complexity:
         O(F).
     """
-    if not any((run_dir / BLIND_DIR).glob("*/sealed-mapping.json")):
+    if not _sealed_paths(run_dir):
         return False
     text = "".join(
         json.dumps(row, sort_keys=True) + "\n" for row in _load_sealed(run_dir)
@@ -1275,6 +1292,25 @@ def _cost(
         "prompt-cache reads and writes, which have their own column; trials "
         "from before harness 2.3.0 did not record them.",
         "",
+    ]
+    return [*lines, *_usage_by_model(records)]
+
+
+def _usage_by_model(records: list[Record]) -> list[str]:
+    """Render the usage table, one per builder model when there are several."""
+    models = _models(records)
+    if len(models) <= 1:
+        return [*_usage_table(records), ""]
+    lines: list[str] = []
+    for model in models:
+        mine = [r for r in records if _model_of(r) == model]
+        lines += [f"### {model}", "", *_usage_table(mine), ""]
+    return lines
+
+
+def _usage_table(records: list[Record]) -> list[str]:
+    """Render builder tokens, calls, and cost per arm."""
+    lines = [
         "| Arm | Trials | Uncached input tokens | Cached input tokens "
         "(cache reads + writes) | Output tokens | Calls | Cost |",
         "| --- | --- | --- | --- | --- | --- | --- |",
@@ -1290,7 +1326,7 @@ def _cost(
             f"| {arm} | {len(recs)} | {tokens_in} | {_cached_cell(usage)} "
             f"| {tokens_out} | {calls} | {_money(cost)} |"
         )
-    return [*lines, ""]
+    return lines
 
 
 def _cached_cell(usage: list[Record]) -> str:
@@ -1583,6 +1619,132 @@ def _rerun_kit(
     return lines
 
 
+def _model_of(record: Record) -> str:
+    """Return a trial record's builder model."""
+    return _str(record.get("model_id"), "unknown")
+
+
+def _models(records: list[Record]) -> list[str]:
+    """Return the builder models of a run, sorted."""
+    return sorted({_model_of(r) for r in records})
+
+
+def _legacy_owners(records: list[Record], sealed: list[Record]) -> dict[str, str]:
+    """Name the builder of each pair's rows that were written without one.
+
+    Rows from before pairs were keyed by model belong to the pair's only
+    model, or to the only one that has no model-tagged sealed mapping. When no
+    model has both arms, the pair is mismatched and counts for nobody, so any
+    one of them may hold its rows.
+    """
+    candidates: dict[str, dict[str, set[str]]] = defaultdict(dict)
+    for record in records:
+        arms = candidates[_str(record.get("pair_id"))]
+        arms.setdefault(_model_of(record), set()).add(_str(record.get("arm")))
+    tagged = {
+        (_str(row.get("pair_id")), _str(row.get("model_id")))
+        for row in sealed
+        if row.get("model_id")
+    }
+    owners: dict[str, str] = {}
+    for pair_id, models in candidates.items():
+        if not any(arms >= set(ARMS) for arms in models.values()):
+            left = {min(models)}
+        elif len(models) == 1:
+            left = set(models)
+        else:
+            left = {m for m in models if (pair_id, m) not in tagged}
+        if len(left) == 1:
+            owners[pair_id] = next(iter(left))
+    return owners
+
+
+def _with_builder(
+    rows: list[Record], field: str, owners: dict[str, str]
+) -> list[Record]:
+    """Fill each row's builder ``field``; ``""`` when no model can claim it."""
+    return [
+        row
+        if row.get(field)
+        else {**row, field: owners.get(_str(row.get("pair_id")), "")}
+        for row in rows
+    ]
+
+
+def _scoped(rows: list[Record], field: str) -> list[Record]:
+    """Make pair ids unique across models: ``pair [model]``."""
+    return [
+        {**row, "pair_id": f"{_str(row.get('pair_id'))} [{_str(row.get(field))}]"}
+        for row in rows
+    ]
+
+
+def _by_model(sections: dict[str, list[str]]) -> list[str]:
+    """Join one section rendered per model; one model renders unchanged.
+
+    With several models the section heading comes once, each model gets a
+    ``###`` heading, and the section's own ``###`` headings move down a level.
+    """
+    rendered = list(sections.values())
+    if len(rendered) == 1:
+        return rendered[0]
+    lines = [rendered[0][0], ""]
+    for model, section in sections.items():
+        body = [f"#{line}" if line.startswith("### ") else line for line in section[1:]]
+        while body and not body[0]:
+            body.pop(0)
+        lines += [f"### {model}", "", *body]
+        if lines[-1]:
+            lines.append("")
+    return lines
+
+
+class _ModelRun(NamedTuple):
+    """The inputs of one builder model (all of them in a single-model run)."""
+
+    records: list[Record]
+    eligible: dict[PairKey, dict[str, Record]]
+    measurements: list[Record]
+    sealed: list[Record]
+    reviews: list[Record]  # current rows only
+
+
+def _review_parts(run: _ModelRun) -> tuple[list[str], list[str], str]:
+    """Render review scores and findings, and the blinding warning if any.
+
+    A leaking pair was never reviewed blind, and a pair outside the uplift
+    (BLOCKED, missing, or mismatched arm) is not a fair comparison: none of
+    their reviews count.
+    """
+    mappings = _mappings(run.sealed)
+    leak_ids = set(_leak_pairs(run.reviews, run.sealed))
+    blocked_ids = {
+        _str(r.get("pair_id")) for r in _latest_arms(run.records) if _is_blocked(r)
+    }
+    paired_ids = {key[2] for key in run.eligible} - blocked_ids
+    reviewed = [
+        r for r in run.reviews if _str(r.get("pair_id")) in paired_ids - leak_ids
+    ]
+    unpaired = {_str(r.get("pair_id")) for r in run.reviews} - paired_ids - leak_ids
+    scores = _review_scores(reviewed, mappings)
+    if leak_ids:
+        scores += [
+            f"{len(leak_ids)} LEAK pair(s) are left out of the review sections "
+            "(see Method and limits).",
+            "",
+        ]
+    if unpaired:
+        scores += [
+            f"{len(unpaired)} pair(s) with a BLOCKED, missing, or "
+            "mismatched arm are left out of the review sections (see Method "
+            "and limits).",
+            "",
+        ]
+    scores += _guess_section(reviewed, mappings)
+    warning = _confounded_warning(*_guess_tally(reviewed, mappings))
+    return scores, _findings(reviewed, mappings), warning
+
+
 def build_report(
     run_dir: Path,
     *,
@@ -1626,9 +1788,40 @@ def build_report(
     records = _read_jsonl(run_dir / "records.jsonl")
     measurements = _read_jsonl(run_dir / "measurements.jsonl")
     sealed = _load_sealed(run_dir)
-    reviews = _current_reviews(_read_jsonl(run_dir / "reviews.jsonl"), sealed)
-    mappings = _mappings(sealed)
+    reviews = _read_jsonl(run_dir / "reviews.jsonl")
     eligible, excluded = _split_pairs(records)
+    models = _models(records)
+    several = len(models) > 1
+    runs: dict[str, _ModelRun] = {}
+    unclaimed: list[Record] = []
+    if several:
+        owners = _legacy_owners(records, sealed)
+        sealed = _with_builder(sealed, "model_id", owners)
+        measurements = _with_builder(measurements, "model_id", owners)
+        reviews = _with_builder(reviews, "builder_model_id", owners)
+        unclaimed = [
+            r for r in reviews if _str(r.get("builder_model_id")) not in models
+        ]
+        for model in models:
+            mine = [row for row in sealed if _str(row.get("model_id")) == model]
+            runs[model] = _ModelRun(
+                [r for r in records if _model_of(r) == model],
+                {k: v for k, v in eligible.items() if k[0] == model},
+                [m for m in measurements if _str(m.get("model_id")) == model],
+                mine,
+                _current_reviews(
+                    [r for r in reviews if _str(r.get("builder_model_id")) == model],
+                    mine,
+                ),
+            )
+    else:
+        runs[models[0] if models else ""] = _ModelRun(
+            records,
+            eligible,
+            measurements,
+            sealed,
+            _current_reviews(reviews, sealed),
+        )
     lines = [f"# Protocol Uplift Report: {run_dir.name}", ""]
     if _mixed_instructions(records):
         lines += [
@@ -1647,51 +1840,50 @@ def build_report(
             "",
         ]
     totals = _edge_totals(records)
-    unmapped = sorted(
-        f"{_str(r.get('pair_id'))} {_str(r.get('role'))}"
-        for r in reviews
-        if _str(r.get("pair_id")) not in mappings
-    )
-    # A leaking pair was never reviewed blind, and a pair outside the uplift
-    # (BLOCKED, missing, or mismatched arm) is not a fair comparison: none of
-    # their reviews count.
-    leak_ids = set(_leak_pairs(reviews, sealed))
-    blocked_ids = {
-        _str(r.get("pair_id")) for r in _latest_arms(records) if _is_blocked(r)
-    }
-    paired_ids = {key[2] for key in eligible} - blocked_ids
-    reviewed = [r for r in reviews if _str(r.get("pair_id")) in paired_ids - leak_ids]
-    unpaired_reviews = {_str(r.get("pair_id")) for r in reviews} - paired_ids - leak_ids
-    warning = _confounded_warning(*_guess_tally(reviewed, mappings))
-    if warning:
-        lines += [f"> {warning}", ""]
+    parts = {model: _review_parts(run) for model, run in runs.items()}
+    for model, (_, _, warning) in parts.items():
+        if warning:
+            note = f" (builder model {model})" if several else ""
+            lines += [f"> {warning}{note}", ""]
     lines += _headline(eligible, len(excluded))
-    lines += _edge_cases(eligible, totals)
-    lines += _runtime(measurements, records)
-    lines += _review_scores(reviewed, mappings)
-    if leak_ids:
-        lines += [
-            f"{len(leak_ids)} LEAK pair(s) are left out of the review sections "
-            "(see Method and limits).",
-            "",
-        ]
-    if unpaired_reviews:
-        lines += [
-            f"{len(unpaired_reviews)} pair(s) with a BLOCKED, missing, or "
-            "mismatched arm are left out of the review sections (see Method "
-            "and limits).",
-            "",
-        ]
-    lines += _guess_section(reviewed, mappings)
-    lines += _findings(reviewed, mappings)
+    lines += _by_model(
+        {m: _edge_cases(run.eligible, totals) for m, run in runs.items()}
+    )
+    lines += _by_model(
+        {m: _runtime(run.measurements, run.records) for m, run in runs.items()}
+    )
+    lines += _by_model({m: scores for m, (scores, _, _) in parts.items()})
+    lines += _by_model({m: findings for m, (_, findings, _) in parts.items()})
     lines += _cost(run_dir, records, unknown_trial_usd, earlier_dirs)
+
+    # The exclusion lists name pairs, so with several models each says which.
+    all_sealed: list[Record] = []
+    all_reviews: list[Record] = []
+    all_records: list[Record] = []
+    unknown_edge: list[str] = []
+    unmapped = [f"{_str(r.get('pair_id'))} {_str(r.get('role'))}" for r in unclaimed]
+    for model, run in runs.items():
+        mappings = _mappings(run.sealed)
+        tag = f" [{model}]" if several else ""
+        unmapped += [
+            f"{_str(r.get('pair_id'))}{tag} {_str(r.get('role'))}"
+            for r in run.reviews
+            if _str(r.get("pair_id")) not in mappings
+        ]
+        unknown_edge += [f"{e}{tag}" for e in _edge_unknown(run.eligible, totals)]
+        if several:
+            all_sealed += _scoped(run.sealed, "model_id")
+            all_reviews += _scoped(run.reviews, "builder_model_id")
+            all_records += _scoped(run.records, "model_id")
+        else:
+            all_sealed, all_reviews, all_records = run.sealed, run.reviews, records
     lines += _limits(
-        sealed,
-        records,
-        reviews,
+        all_sealed,
+        all_records,
+        all_reviews,
         excluded,
-        _edge_unknown(eligible, totals),
-        unmapped,
+        unknown_edge,
+        sorted(unmapped),
         builder_effort,
         timeout_seconds,
     )
