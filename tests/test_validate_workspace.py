@@ -288,3 +288,60 @@ def test_dockerignore_keeps_every_tracked_file_the_image_needs() -> None:
     assert dropped == []
     for needed in ("SKILL.md", "scripts/grade-eval.py", "evals/tasks"):
         assert not _docker_excludes(rules, needed)
+
+
+def _flat(rel: str) -> str:
+    """Return a repo file's text with runs of whitespace collapsed."""
+    return " ".join((REPO_ROOT / rel).read_text(encoding="utf-8").split())
+
+
+DEV_WORKFLOW = "docs/workflow/dev-workflow.md"
+GROUP_AUDIT = "docs/workflow/artifact-group-audit-workflow.md"
+CITED_AUDIT_RE = re.compile(
+    r"(?:[A-Z][\w-]*,? (?:And )?)*[A-Z][\w-]* "
+    r"(?:Audit Loop|Audit Criteria|Protocol Audit)\b"
+)
+
+
+def test_cited_dev_workflow_audit_sections_exist() -> None:
+    headings = set(
+        re.findall(
+            r"^#{2,4} (.+)$",
+            (REPO_ROOT / DEV_WORKFLOW).read_text(encoding="utf-8"),
+            re.MULTILINE,
+        )
+    )
+    cited = {
+        name.removeprefix("the ").split(", ")[-1]
+        for rel in (DEV_WORKFLOW, GROUP_AUDIT)
+        for name in CITED_AUDIT_RE.findall(_flat(rel))
+        if not name.startswith("Production")
+    }
+
+    assert cited
+    assert cited - headings == set()
+
+
+@pytest.mark.parametrize("rel", [DEV_WORKFLOW, GROUP_AUDIT])
+def test_workflow_docs_keep_the_rubric_for_guidance_files(rel: str) -> None:
+    text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+    # A table row or a paragraph is one statement.
+    statements = [
+        " ".join(part.split())
+        for block in text.split("\n\n")
+        for part in (block.splitlines() if block.startswith("|") else [block])
+        if "scoring-rubric.md" in part
+    ]
+
+    assert statements
+    for statement in statements:
+        assert "guidance" in statement.lower(), statement
+        assert "generated code and" not in statement.lower(), statement
+
+
+def test_python_deep_guide_says_the_fast_path_overrides_its_audit() -> None:
+    text = (REPO_ROOT / "docs/languages/python/python.md").read_text(encoding="utf-8")
+    section = text.split("## Production Audit Workflow", 1)[1].split("\n## ", 1)[0]
+    flat = " ".join(section.replace(">", " ").split())
+
+    assert "small-model-execution-loop.md` overrides this section" in flat

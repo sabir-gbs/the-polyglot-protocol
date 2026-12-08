@@ -1416,6 +1416,10 @@ The following libraries are pre-approved only when the matching section of this 
 
 ## Production Audit Workflow
 
+> **Precedence:** on the fast path and during benchmark evals,
+> `docs/workflow/small-model-execution-loop.md` overrides this section: run the
+> binary verification gates with the 1+3 repair budget, not the ten rounds.
+
 Use this workflow before declaring Python work complete. Score each criterion from 0 to 10. A project reaches production quality only at 100/100, with no criterion below 10.
 
 | Criterion | Requirement |

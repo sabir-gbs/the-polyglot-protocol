@@ -149,6 +149,11 @@ remediation PRD.
   Records carry them and the report states them. The docs define two regimes:
   quality uplift with full tools, and pass-rate uplift with a constrained
   builder.
+- `HIGH-07`: generated code is no longer told to score itself on the guidance
+  rubric. The dev workflow gates it with the six binary gates and a
+  defect-severity audit, defines the three audit criteria sets the group audit
+  cites, and the group audit table points to them. The Python deep guide says
+  the fast path overrides its ten rounds.
 
 ## Unreleased: protocol uplift benchmark
 

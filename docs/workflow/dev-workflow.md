@@ -122,6 +122,8 @@ For formal workflow runs, draft the planning artifacts before coding, including:
 - applicable Docker, Lighthouse, browser QA, and deployment expectations (or
   explicit `N/A` rationale)
 
+### Planning Audit Criteria
+
 Audit planning artifacts before execution against these 10 criteria (`0–10`
 each, `100` total):
 
@@ -179,25 +181,52 @@ rounds in the audit log.
 After generating or changing code, audit the entire affected codebase against
 The Polyglot Protocol before reporting completion.
 
-Use `docs/languages/scoring-rubric.md` as the required final scoring source.
-Score each criterion from `0` to `10`, report every criterion and the final
-total, and target `100/100`.
+1. Run every applicable binary verification gate (`G1` to `G6`) as defined in
+   `docs/workflow/small-model-execution-loop.md`. Each is `PASS`, `FAIL`,
+   `BLOCKED`, or `N/A`; generated code is not scored on a rubric.
+2. Audit the change for defects and label each finding `CRITICAL`, `MAJOR`, or
+   `MINOR`, with the file, line, and evidence.
+3. Fix every finding and rerun the affected gates. When a fix is out of scope
+   or blocked, record the finding, the reason, the evidence from local files,
+   commands, or primary documentation, and the follow-up requirement.
 
-If any criterion is below `10/10`, fix the gap and rerun the relevant
-verification before the final response. Continue this remediation loop until
-every criterion reaches `10/10`, unless an objective blocker prevents it.
+The final report lists each gate's state with its command, the open findings,
+and all justified `N/A` items. Do not claim completion while a gate is `FAIL`
+or `BLOCKED` without saying so, or while a `CRITICAL` or `MAJOR` finding is
+open. `docs/languages/scoring-rubric.md` audits language guidance documents
+only.
 
-When a criterion cannot reach `10/10`, record the blocker with:
+### Code Audit Criteria
 
-- criterion name and score
-- reason the score cannot be improved in the current scope
-- evidence from local files, commands, or primary documentation
-- follow-up requirement if scope, access, dependency, environment, or user
-  approval changes
+The artifact-group gate scores generated code, after its gates pass, on these
+10 criteria (`0–10` each, `100` total):
 
-The final report must include the criterion-level score table, total score,
-validation commands, and all justified `N/A` items. Do not claim `100/100`
-unless every criterion is scored `10/10` and verification evidence supports it.
+1. Feature completeness against the request or plan
+2. Behavioral correctness
+3. Regression safety
+4. Test and verification coverage
+5. Performance outcome (against a baseline when one applies)
+6. UI and UX fidelity (or justified `N/A`)
+7. DOM correctness and accessibility impact (or justified `N/A`)
+8. Environment and dependency parity
+9. Documentation and operational alignment
+10. Release readiness
+
+### Guidance-File Audit Criteria
+
+Workflow and guidance files (`AGENTS.md`, `SKILL.md`, workflow docs) are
+scored on these 10 criteria (`0–10` each, `100` total):
+
+1. Priority clarity
+2. Instruction consistency
+3. Content preservation
+4. Cross-reference quality
+5. Workflow discoverability
+6. Local-environment accuracy
+7. Security and credential safety
+8. Verification guidance quality
+9. Maintenance usability
+10. Reviewer readability
 
 ## Optional Frontend, Container, And Browser Profiles
 

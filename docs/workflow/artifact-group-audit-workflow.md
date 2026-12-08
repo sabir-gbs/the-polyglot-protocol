@@ -6,7 +6,7 @@ This document defines the standard audit workflow for every add, change, and
 update request that produces artifacts. Work is split into artifact groups, and
 each group passes an independent dual-auditor gate before the next group starts.
 
-It extends `dev-workflow.md`. It does not replace the audit loops defined there.
+It extends `dev-workflow.md`. It does not replace the audits defined there.
 
 ## Scope And Precedence
 
@@ -15,10 +15,9 @@ It extends `dev-workflow.md`. It does not replace the audit loops defined there.
 - Passing this gate lets work move to the next group. It is not a completion
   claim.
 - The following remain in force and are not weakened by this gate:
-  - Planning Audit Loop, Coding Audit Loop, and Guidance-File Audit Loop in
-    `dev-workflow.md`
-  - Post-Codegen Protocol Audit in `dev-workflow.md`, which still targets
-    `10/10` per criterion for the whole affected codebase
+  - Planning And Audit Loop in `dev-workflow.md`
+  - Post-Codegen Protocol Audit in `dev-workflow.md`: the binary verification
+    gates and a defect-severity audit of the whole affected codebase
   - language-specific audits such as the Python Ten-Round Audit
 - When a stricter rule applies to the completion claim, the stricter rule wins.
 - Keep all existing content. If rules overlap, follow the guidance priority in
@@ -103,8 +102,8 @@ Run these steps for each artifact group.
    - Fail after gate round 3: stop. Report findings and scores to the
      maintainer. Do not start another gate round without instruction.
 
-Gate rounds are counted per artifact group and are separate from the planning,
-coding, and guidance-file audit rounds in `dev-workflow.md`.
+Gate rounds are counted per artifact group and are separate from the planning
+audit rounds in `dev-workflow.md`.
 
 ## Auditor Output Contract
 
@@ -141,9 +140,10 @@ criteria.
 | Artifact group | Criteria source |
 |---|---|
 | Plans and implementation or execution plans | Planning Audit Criteria in `dev-workflow.md` |
-| Generated code and language guidance | `docs/languages/scoring-rubric.md` |
+| Generated code, after its binary verification gates pass | Code Audit Criteria in `dev-workflow.md` |
+| Language guidance files (`docs/languages/`) | `docs/languages/scoring-rubric.md` |
 | Workflow or guidance files (`AGENTS.md`, `SKILL.md`, workflow docs) | Guidance-File Audit Criteria in `dev-workflow.md` |
-| Python code | Production Audit Workflow criteria in `docs/languages/python/python.md` |
+| Python code, after its binary verification gates pass | Production Audit Workflow criteria in `docs/languages/python/python.md` |
 
 ## Audit Log Requirements
 
