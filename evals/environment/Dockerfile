@@ -62,7 +62,7 @@ RUN case "$(dpkg --print-architecture)" in \
     && uv venv /opt/venv --python 3.14
 
 COPY requirements-dev.txt /tmp/requirements-dev.txt
-RUN uv pip install --python /opt/venv/bin/python -r /tmp/requirements-dev.txt \
+RUN uv pip install --python /opt/venv/bin/python --require-hashes -r /tmp/requirements-dev.txt \
     && rm -f /tmp/requirements-dev.txt
 
 # Node.js 26 LTS

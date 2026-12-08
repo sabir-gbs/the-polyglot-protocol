@@ -44,6 +44,8 @@ task noted under known limits, and adds eight eval tasks.
 - `install-skill.py` skips symlinks and secret files (`*.pem`, `*.key`,
   `*.env`, `.npmrc`, `.netrc`, `.aws`, `credentials.json`) instead of copying
   what a stray link or key file held into the installed skill.
+- CI checkouts no longer keep the workflow token in the git config, and
+  `requirements-dev.txt` pins every tool by hash (`--require-hashes`).
 
 ### Known limits
 
