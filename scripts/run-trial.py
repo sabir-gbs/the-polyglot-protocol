@@ -564,6 +564,13 @@ AGENT_CREDENTIAL_FILES: tuple[tuple[str, str, str, str], ...] = (
     ("openai", "CODEX_HOME", ".codex", "auth.json"),
 )
 MAX_CREDENTIAL_BYTES = 1 << 20
+# Login fields that say whose account it is. A token refresh never changes them.
+IDENTITY_FIELDS: frozenset[str] = frozenset(
+    {
+        "account_id", "accountUuid", "organizationUuid", "auth_mode",
+        "OPENAI_API_KEY", "email",
+    }
+)  # fmt: skip
 
 
 class SandboxUnavailableError(ValueError):
@@ -780,14 +787,35 @@ def _keeps_shape(original: object, new: object) -> bool:
     return type(original) is type(new)
 
 
+def _identity(login: object, at: tuple[str, ...] = ()) -> dict[tuple[str, ...], object]:
+    """Return every account-naming field of ``login``, keyed by where it sits."""
+    found: dict[tuple[str, ...], object] = {}
+    if isinstance(login, dict):
+        for key, value in login.items():
+            if key in IDENTITY_FIELDS:
+                found[(*at, key)] = value
+            else:
+                found |= _identity(value, (*at, key))
+    return found
+
+
 def _is_refreshed_login(original: bytes, data: bytes) -> bool:
-    """Whether ``data`` is JSON laid out like the login that was copied in."""
+    """Whether ``data`` is the copied-in login with only its tokens renewed.
+
+    It must be JSON laid out like the original, with the same account fields:
+    none changed, added or removed.
+    """
     try:
         before = json.loads(original.decode("utf-8"))
         after = json.loads(data.decode("utf-8"))
+        return (
+            isinstance(before, dict)
+            and bool(before)
+            and _keeps_shape(before, after)
+            and _identity(before) == _identity(after)
+        )
     except UnicodeDecodeError, ValueError, RecursionError:
         return False
-    return isinstance(before, dict) and bool(before) and _keeps_shape(before, after)
 
 
 def return_refreshed_credentials(staged: list[StagedCredential]) -> None:
@@ -796,8 +824,9 @@ def return_refreshed_credentials(staged: list[StagedCredential]) -> None:
     A refresh rotates the token, so the host copy goes stale unless the new
     file comes back. The builder controls the sandbox copy, so it comes back
     only when it is still a plain file (no link or pipe), changed, is laid out
-    like the login copied in, and the host file still holds the bytes copied
-    in (so a refresh on the host during the trial is never overwritten). The
+    like the login copied in and names the same account, and the host file
+    still holds the bytes copied in (so a refresh on the host during the trial
+    is never overwritten). The
     host file is replaced atomically with mode ``0600``.
 
     Args:

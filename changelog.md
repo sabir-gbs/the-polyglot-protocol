@@ -34,6 +34,9 @@ task noted under known limits, and adds eight eval tasks.
   system files, and their commands no longer see the caller's environment.
   `--sandbox read-only` stopped writes but let them read any file on the host.
   Copy the new `-c` flags into your own profiles.
+- A sandboxed builder's login file is no longer copied back if any account
+  field changed or appeared, so a builder cannot move your Codex login to
+  another account. Claude logins carry no such field and stay swappable.
 
 ### Known limits
 

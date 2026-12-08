@@ -211,8 +211,12 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   the login file, `anthropic` gets a copy of `~/.claude/.credentials.json`,
   `openai` a copy of `~/.codex/auth.json`, and any other provider none. A
   refreshed login is copied back only if it is still a plain file laid out
-  like the original, so a builder can spoil its own tokens but cannot make the
-  harness copy another file. `run-ab-suite.py` refuses `home` and `cli-native` (exit `2`)
+  like the original with the same account fields (`account_id`, `accountUuid`,
+  `organizationUuid`, `auth_mode`, `OPENAI_API_KEY`, `email`), so a builder
+  cannot make the harness copy another file. The tokens themselves are not
+  checked: a builder can spoil them, and a Claude login has no account field,
+  so a builder that brings another account's token can swap it in there.
+  `run-ab-suite.py` refuses `home` and `cli-native` (exit `2`)
   unless `--allow-host-repo-access` is passed, and the report then flags those
   trials as uncontained. The sandbox needs `bwrap` and unprivileged user
   namespaces; without them the suite exits `2` before any trial.
