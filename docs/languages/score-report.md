@@ -7,9 +7,9 @@
   `31/31` verified live locally in the eval image
   (`evals/environment/Dockerfile`, `--verify-self --strict`, zero `BLOCKED`) on
   2026-12-08; a host without every toolchain reports the missing ones as
-  `BLOCKED`. The Docker CI job last verified all `18` tasks of `main`
-  (`01`–`13`, `19`–`21`) at commit `41c31c5`, harness `2.1.0`; tasks `14`–`18`
-  and `22`–`29` and harnesses `2.2.0` and `2.3.0` have not run in CI yet
+  `BLOCKED`. The Docker CI job last verified the `23` tasks then on `main`
+  (`01`–`21`) at commit `5f64ec0`, harness `2.3.0`, on 2026-12-06; tasks
+  `22`–`29` and harness `2.5.0` have not run in CI yet
 - Live LLM A/B pilot (`evals/results/haiku-5-5-pilot.jsonl`, exploratory, one
   seed per task, below the `>= 5` paired-trial publishing bar): `18` paired
   trials (`claude-haiku-5-5`, 3 core + 3 held-out × `baseline` /

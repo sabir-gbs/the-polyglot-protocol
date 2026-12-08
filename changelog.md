@@ -3,10 +3,22 @@
 All notable changes to The Polyglot Protocol are recorded here. The newest
 entry is first. Dates use `YYYY-MM-DD`.
 
-## Unreleased: gap remediation
+## 1.0.0-rc.1 - 2026-12-08
 
-Branch `feat/gap-remediation`, 2026-12-06. Item IDs come from the gap
-remediation PRD.
+First release candidate. It closes the 30 findings of a repository-wide gap
+review (the `CRIT`, `HIGH`, `MED` and `LOW` IDs below), apart from the Zig eval
+task noted under known limits, and adds eight eval tasks.
+
+### Known limits
+
+- No model uplift is established: the one pilot of the benchmark tasks passed
+  every build in both arms, so pass rate could not separate them.
+- The hidden tests block the forgery tricks that have been reproduced, but a
+  determined submission can still cheat
+  ([details](docs/evals/small-model-benchmarks.md)).
+- Zig has no eval task. The Bash, PHP and Ruby tasks have no type-check gate, and
+  the eval image's PHP and Ruby are older than their cards' baselines.
+- The harness has run on Linux only, and the grading jail exposes no GPU.
 
 ### Changes
 

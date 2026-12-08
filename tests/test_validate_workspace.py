@@ -540,3 +540,19 @@ def test_the_gemini_harness_name_is_not_a_model_name() -> None:
     text = "Gemini CLI reads `GEMINI.md` in `adapters/gemini-cli/`."
     assert vw.find_model_names(text) == []
     assert vw.find_model_names("Gemini 3 Pro and Gemini-CLI") == ["Gemini"]
+
+
+def test_skill_version_matches_the_newest_changelog_release() -> None:
+    skill = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
+    frontmatter = skill.split("---\n")[1]
+    # The Agent Skills spec allows a version only under ``metadata``.
+    declared = re.search(
+        r'^metadata:\n(?:  .*\n)*?  version: "([^"]+)"$', frontmatter, re.MULTILINE
+    )
+    assert declared, frontmatter
+    changelog = (REPO_ROOT / "changelog.md").read_text(encoding="utf-8")
+    newest = re.search(r"^## (\S+)", changelog, re.MULTILINE)
+    assert newest
+    assert newest.group(1) == declared.group(1)
+    readme = (REPO_ROOT / "readme.md").read_text(encoding="utf-8")
+    assert f"Version `{declared.group(1)}`" in readme

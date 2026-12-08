@@ -288,15 +288,18 @@ Each coding environment adapter also has a README:
 
 ## Project Status
 
+Version `1.0.0-rc.1`, a release candidate. `changelog.md` in the repository lists
+what changed and the known limits.
+
 - Structural & contract validation: `PASS` (`python3 scripts/validate-workspace.py`)
-- Executable eval grader self-check: `PASS` for 18 tasks in the Docker CI
-  job (`python3 scripts/grade-eval.py --verify-self --strict`); the 5 protocol
-  uplift benchmark tasks (`14`-`18`) pass locally and have not yet run in CI;
-  hosts without Go, JDK, .NET, or PostgreSQL report those tasks as `BLOCKED`
-- Live LLM A/B trial results: one exploratory pilot is published (18 trials:
-  1 seed x 6 tasks x 3 arms, every arm at 100%). It is below the `>= 5` paired
-  trials per task required for uplift claims, so no model-uplift result is
-  published yet (see [docs/languages/score-report.md](docs/languages/score-report.md) and [docs/evals/small-model-benchmarks.md](docs/evals/small-model-benchmarks.md))
+- Executable eval grader self-check: `PASS` for all 31 tasks, none `BLOCKED`, in
+  the eval container (`python3 scripts/grade-eval.py --verify-self --strict`,
+  2026-12-08); a host without a task's toolchain reports it as `BLOCKED`
+- Live LLM A/B trial results: two exploratory pilots are published, and every
+  arm passed every build in both. They are too small and too easy to support an
+  uplift claim, so no model-uplift result is published (see
+  [docs/languages/score-report.md](docs/languages/score-report.md) and
+  [docs/evals/small-model-benchmarks.md](docs/evals/small-model-benchmarks.md))
 
 ## License
 

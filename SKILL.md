@@ -1,6 +1,9 @@
 ---
 name: the-polyglot-protocol
 description: Use when generating, reviewing, refactoring, or planning code in polyglot repositories—especially with smaller or fast coding models—to deliver senior-engineer code quality, strict verification, and zero hallucinated APIs across top 2026 languages and runtimes.
+license: Apache-2.0
+metadata:
+  version: "1.0.0-rc.1"
 ---
 
 # The Polyglot Protocol
