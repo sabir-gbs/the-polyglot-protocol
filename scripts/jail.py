@@ -252,8 +252,9 @@ def _split_dotnet(shared: list[Path]) -> tuple[list[Path], list[Path]]:
     itself must be writable (what is written there is thrown away) while what
     it holds stays read-only. A link in it is recreated as a link, because
     ``dotnet`` finds its install through one, and binding the target instead
-    would also bring back whatever the link points at. A link that ``shared``
-    names, or names something below, is left to that entry.
+    would also bring back whatever the link points at; a link into a hidden
+    folder therefore leads nowhere. Only a link that ``shared`` names itself is
+    bound, and what ``shared`` names below a link comes back where it leads.
 
     Args:
         shared: Paths to bring back into the jail.
@@ -268,12 +269,24 @@ def _split_dotnet(shared: list[Path]) -> tuple[list[Path], list[Path]]:
     except OSError:
         return shared, []
     named = [path for path in shared if path != dotnet]
-    links = [
-        entry
-        for entry in entries
-        if entry.is_symlink() and not any(p.is_relative_to(entry) for p in named)
+    links = [entry for entry in entries if entry.is_symlink() and entry not in named]
+    named = [
+        path.resolve() if any(link in path.parents for link in links) else path
+        for path in named
     ]
     return named + [entry for entry in entries if not entry.is_symlink()], links
+
+
+def _link_target(link: Path) -> str:
+    """Return the text that makes a link recreated at ``link`` lead where it did.
+
+    A relative link that leaves its folder is replaced by the place it reaches
+    on the host: ``~/.dotnet`` may itself be a link, and then the same text read
+    from inside the jail would reach somewhere else.
+    """
+    target = link.readlink()
+    stays = Path(os.path.normpath(link.parent / target)).is_relative_to(link.parent)
+    return str(target if target.is_absolute() or stays else link.resolve())
 
 
 def _scratch_caches(read_only: list[Path]) -> list[str]:
@@ -346,7 +359,7 @@ def wrap(
             cmd += ["--ro-bind", str(path.resolve()), str(path)]
     for link in links:
         if any(link.is_relative_to(m) for m in masked):
-            cmd += ["--symlink", str(link.readlink()), str(link)]
+            cmd += ["--symlink", _link_target(link), str(link)]
     cmd += _scratch_caches(read_only)
     for path in writable:
         cmd += ["--bind", str(path.resolve()), str(path.resolve())]

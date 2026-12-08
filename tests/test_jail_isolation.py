@@ -170,14 +170,14 @@ def test_a_link_inside_dotnet_stays_a_link(
     dotnet.mkdir(parents=True)
     (home / "private").mkdir()
     (home / "private" / "note").write_text("hidden\n", encoding="utf-8")
-    (dotnet / "dotnet").symlink_to("/usr/bin/env")
+    (dotnet / "dotnet").symlink_to("/bin/sh")  # a link itself: text must stay
     (dotnet / "extra").symlink_to(home / "private")
     stage = tmp_path / "stage"
     stage.mkdir()
     monkeypatch.setenv("HOME", str(home))
     command = (
         'cd "$HOME/.dotnet" && test -L dotnet && test "$(readlink dotnet)" = '
-        "/usr/bin/env && ! cat extra/note && touch 11.toolpath.sentinel"
+        "/bin/sh && ! cat extra/note && touch 11.toolpath.sentinel"
     )
     result = grader._run_shell_gate(command, stage, grader._build_env(REPO_ROOT))
     assert result["status"] == "PASS", result["evidence"]
@@ -208,15 +208,59 @@ def test_a_linked_dotnet_folder_on_the_path_is_still_shared(
     assert "shared-tool" in str(result["evidence"])
 
 
-def test_an_unreadable_dotnet_folder_does_not_stop_grading(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("entry", ["bin", "gone"], ids=["below-a-link", "stale"])
+def test_a_path_entry_below_a_link_leaves_the_link_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str
 ) -> None:
+    # The link leads where the jail can see, as to a system install.
     dotnet = tmp_path / "home" / ".dotnet"
     dotnet.mkdir(parents=True)
+    (dotnet / "current").symlink_to("/usr")
     stage = tmp_path / "stage"
     stage.mkdir()
     monkeypatch.setenv("HOME", str(dotnet.parent))
-    dotnet.chmod(0)
+    path = f"{dotnet / 'current' / entry}{os.pathsep}{os.environ['PATH']}"
+    monkeypatch.setenv("PATH", path)
+    command = 'cd "$HOME/.dotnet" && test -L current && test -d current/share'
+    result = grader._run_shell_gate(command, stage, grader._build_env(REPO_ROOT))
+    assert result["status"] == "PASS", result["evidence"]
+
+
+def test_links_in_a_linked_dotnet_folder_lead_where_they_did(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One relative link leaves the folder, the other stays inside it.
+    home, store = tmp_path / "home", tmp_path / "store"
+    (store / "versions").mkdir(parents=True)
+    (store / "versions" / "v").write_text("ten\n", encoding="utf-8")
+    (store / "current").symlink_to("versions")
+    (store / "dotnet").symlink_to(os.path.relpath("/usr/bin/env", store))
+    home.mkdir()
+    (home / ".dotnet").symlink_to(store)
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    command = 'cd "$HOME/.dotnet" && test -x dotnet && cat current/v'
+    result = grader._run_shell_gate(command, stage, grader._build_env(REPO_ROOT))
+    assert result["status"] == "PASS", result["evidence"]
+
+
+@pytest.mark.parametrize("kind", ["unreadable", "a-file"])
+def test_an_unreadable_dotnet_folder_does_not_stop_grading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    # Neither can be listed; the second also fails for root.
+    dotnet = tmp_path / "home" / ".dotnet"
+    if kind == "unreadable":
+        dotnet.mkdir(parents=True)
+    else:
+        dotnet.parent.mkdir()
+        dotnet.write_text("not a folder\n", encoding="utf-8")
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    monkeypatch.setenv("HOME", str(dotnet.parent))
+    if kind == "unreadable":
+        dotnet.chmod(0)
     try:
         result = grader._run_shell_gate("echo ran", stage, grader._build_env(REPO_ROOT))
     finally:
@@ -235,7 +279,8 @@ def test_a_gate_has_a_private_runtime_folder(
     else:
         monkeypatch.setenv("XDG_RUNTIME_DIR", host)
     command = (
-        'cd "$XDG_RUNTIME_DIR" && touch lock && stat -c "mode %a owner %u" . && ls -A'
+        'cd "${XDG_RUNTIME_DIR:?}" && touch lock && stat -c "mode %a owner %u" .'
+        " && ls -A"
     )
     result = grader._run_shell_gate(command, tmp_path, grader._build_env(REPO_ROOT))
     assert result["status"] == "PASS", result["evidence"]
