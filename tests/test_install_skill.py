@@ -213,3 +213,33 @@ def test_install_leaves_out_the_workflow_archive_and_still_validates(
         timeout=300,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_install_copies_no_secrets_and_follows_no_links(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "id").write_text("host secret")
+    docs = tmp_path / "source" / "docs"
+    docs.mkdir(parents=True)
+    (docs.parent / "SKILL.md").write_text("x")
+    (docs / "guide.md").write_text("kept")
+    for name in (
+        "server.pem",
+        "tls.key",
+        "prod.env",
+        ".env.local",
+        ".npmrc",
+        ".netrc",
+        ".aws",
+        "credentials.json",
+        ".credentials.json",
+    ):
+        (docs / name).write_text("secret")
+    (docs / "file-link.md").symlink_to(outside / "id")
+    (docs / "folder-link").symlink_to(outside)
+    (docs / "dead-link").symlink_to(tmp_path / "gone")
+
+    target = tmp_path / "target"
+    installer.copy_project(target, force=False, source=docs.parent)
+
+    assert [path.name for path in (target / "docs").iterdir()] == ["guide.md"]

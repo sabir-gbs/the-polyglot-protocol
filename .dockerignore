@@ -21,6 +21,8 @@
 **/.netrc
 **/.npmrc
 **/.aws
+**/credentials.json
+**/.credentials.json
 
 # Local agent state, scratch work, and agent worktrees
 **/.claude

@@ -41,6 +41,9 @@ task noted under known limits, and adds eight eval tasks.
   They still get the rest of the host environment.
 - Sandboxed code and builders can no longer read `/mnt`, `/media` or `/srv`.
   A toolchain installed under one of them is no longer visible there.
+- `install-skill.py` skips symlinks and secret files (`*.pem`, `*.key`,
+  `*.env`, `.npmrc`, `.netrc`, `.aws`, `credentials.json`) instead of copying
+  what a stray link or key file held into the installed skill.
 
 ### Known limits
 
