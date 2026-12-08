@@ -5,7 +5,7 @@ Flutter only when the project is already Flutter or the user asks for it.
 
 ## Runtime And Package Management
 
-- Use stable Dart, currently `3.12.0`.
+- Use stable Dart, currently `3.14.2`.
 - Preserve `pubspec.yaml`, lockfiles, and existing package layout.
 - Keep Flutter SDK requirements separate from plain Dart requirements.
 

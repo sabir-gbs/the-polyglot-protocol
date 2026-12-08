@@ -5,7 +5,7 @@ that already use Zig.
 
 ## Runtime And Build
 
-- Use stable Zig, currently `0.16.0`.
+- Use stable Zig, currently `0.17.1`.
 - Avoid master or nightly unless the user explicitly accepts instability.
 - Preserve `build.zig`, package structure, and target matrix.
 
@@ -89,8 +89,8 @@ test "bad input frees everything" {
 Before generating Zig, inspect `build.zig`, target matrix, module layout,
 allocator conventions, error sets, tests, and C interop. Preserve allocation
 ownership, target-specific branches, and build options. Do not generate
-`@cImport`; it is deprecated in 0.16 and removed in 0.17. Use the build
-system's translate-C step for the pinned Zig version.
+`@cImport`; it was removed in 0.17. Translate C headers with the official
+`translate-c` package (`std.Build.Step.TranslateC` is deprecated).
 
 ## Design Patterns And Architecture
 

@@ -6,7 +6,7 @@ documented PHP automation.
 
 ## Runtime And Package Management
 
-- Use supported PHP releases; latest verified release is `8.5.6`.
+- Use supported PHP releases; latest verified release is `8.6.0`.
 - Use Composer and preserve `composer.lock`.
 - Follow WordPress Coding Standards in WordPress projects.
 

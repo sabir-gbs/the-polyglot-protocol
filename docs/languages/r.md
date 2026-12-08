@@ -5,7 +5,7 @@ that already use R.
 
 ## Runtime And Dependency Management
 
-- Use stable R, currently `4.6.0`, unless the project or platform pins another
+- Use stable R, currently `4.6.2`, unless the project or platform pins another
   version.
 - Use `renv` for dependency isolation.
 - Keep data, scripts, reports, and generated artifacts separated.

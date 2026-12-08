@@ -6,7 +6,7 @@ Ruby is the documented project automation path.
 
 ## Runtime And Dependency Management
 
-- Use stable Ruby, currently `3.4.9`, unless the project pins another version.
+- Use stable Ruby, currently `4.0.10`, unless the project pins another version.
 - Use Bundler and preserve `Gemfile.lock`.
 - Follow Rails conventions in Rails applications.
 

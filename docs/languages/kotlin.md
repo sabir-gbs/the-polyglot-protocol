@@ -5,7 +5,7 @@ repositories that already use Kotlin.
 
 ## Runtime And Build
 
-- Use stable Kotlin, currently `2.3.21`, unless the project pins another version.
+- Use stable Kotlin, currently `2.5.0`, unless the project pins another version.
 - Use the existing Gradle or Maven wrapper.
 - For Android, follow Android Gradle Plugin and SDK constraints exactly.
 

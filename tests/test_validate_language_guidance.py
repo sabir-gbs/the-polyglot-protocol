@@ -77,6 +77,17 @@ def test_missing_index_link_is_reported(tmp_path: Path) -> None:
     assert any("index.md: missing link to zig.md" in err for err in errors)
 
 
+@pytest.mark.parametrize("deep", ["python/python.md", "typescript/typescript.md"])
+def test_missing_deep_guide_link_is_reported(tmp_path: Path, deep: str) -> None:
+    shutil.copytree(REPO_ROOT / "docs", tmp_path / "docs")
+    idx_path = tmp_path / "docs" / "languages" / "index.md"
+    idx_text = idx_path.read_text(encoding="utf-8").replace(f"({deep})", "(x.md)")
+    idx_path.write_text(idx_text, encoding="utf-8")
+
+    errors: list[str] = vlg.validate_language_guidance(tmp_path)
+    assert f"index.md: missing link to {deep}" in errors
+
+
 def test_tier_1_rejects_comment_only_and_ellipsis_gates(tmp_path: Path) -> None:
     shutil.copytree(REPO_ROOT / "docs", tmp_path / "docs")
     sql_path = tmp_path / "docs" / "languages" / "sql.md"

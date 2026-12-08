@@ -163,12 +163,12 @@ Python guidance changes by runtime surface. Identify the target surface before c
 - **No dependency injection frameworks.** If one seems necessary, ask the user.
 - **Dev dependencies**: Install these baseline tools in every project venv. Keep exact pins in `requirements-dev.txt` or a dedicated dev lockfile, and update them intentionally after running the full validation suite:
   ```
-  ruff==0.15.14
-  mypy==2.1.0
-  pytest==9.0.3
+  ruff==0.17.6
+  mypy==2.4.1
+  pytest==9.2.0
   pytest-cov==7.1.0
-  build==1.5.0
-  pip-audit==2.10.0
+  build==1.6.1
+  pip-audit==2.10.1
   ```
 - **Editable install**: Use `python -m pip install -e .` to install the project in development mode.
 
@@ -498,12 +498,12 @@ Use these templates for new projects unless the existing repository already has 
 **`requirements-dev.txt`**
 
 ```txt
-ruff==0.15.14
-mypy==2.1.0
-pytest==9.0.3
+ruff==0.17.6
+mypy==2.4.1
+pytest==9.2.0
 pytest-cov==7.1.0
-build==1.5.0
-pip-audit==2.10.0
+build==1.6.1
+pip-audit==2.10.1
 ```
 
 **`src/project_name/__main__.py`**

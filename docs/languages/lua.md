@@ -5,7 +5,7 @@ that already use Lua. Use the host application's Lua version when embedded.
 
 ## Runtime
 
-- Use stable Lua, currently `5.5.0`, for standalone new code.
+- Use stable Lua, currently `5.5.1`, for standalone new code.
 - Preserve LuaJIT or host-pinned versions when the runtime embeds Lua.
 - Avoid globals unless the host API requires them.
 

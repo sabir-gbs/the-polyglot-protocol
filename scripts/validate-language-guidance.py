@@ -923,7 +923,7 @@ def check_eval_suite(root: Path) -> list[str]:
 
 
 def check_index_coverage(lang_dir: Path) -> list[str]:
-    """Verify ``docs/languages/index.md`` references all language and operational files.
+    """Verify ``docs/languages/index.md`` links every card, guide and operational file.
 
     Args:
         lang_dir: Path to ``docs/languages``.
@@ -952,6 +952,10 @@ def check_index_coverage(lang_dir: Path) -> list[str]:
         slug = name.removesuffix(".md")
         if f"({slug}/readme.md)" not in text:
             errors.append(f"index.md: missing link to {slug}/readme.md")
+
+    for slug, filename in DEEP_GUIDE_PATHS:
+        if f"({slug}/{filename})" not in text:
+            errors.append(f"index.md: missing link to {slug}/{filename}")
 
     for op_name in sorted(OPERATIONAL_FILES - {"index.md"}):
         if f"({op_name})" not in text:

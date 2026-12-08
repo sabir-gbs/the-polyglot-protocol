@@ -7,6 +7,8 @@ Check official sources before pinning new versions.
 |---|---|---|
 | Python | `python --version` | python.org, distro packages, `uv`, or `pyenv` |
 | TypeScript/JavaScript | `node --version && npm --version` | nodejs.org and npm registry |
+| Node.js | `node --version` | nodejs.org Active LTS downloads |
+| React | `npm ls react react-dom` | react.dev and npm registry |
 | Bash | `bash --version` | OS package manager |
 | C | `cc --version` | OS package manager or compiler vendor |
 | C++ | `c++ --version` | OS package manager or compiler vendor |

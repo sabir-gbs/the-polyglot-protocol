@@ -207,6 +207,11 @@ remediation PRD.
   report, spend) as real subprocesses with stub models and rebuilds the report
   from its own rerun command. `uplift-spend.py` gained a command line that prints
   the same totals the budget cap and the report use.
+- Language baselines re-verified on 2026-12-08: Node.js 26 everywhere,
+  current TypeScript tooling, Python development pins, and the Zig, PHP, Ruby,
+  R, Lua, Dart, Kotlin, Java, Swift and .NET versions. Fixed three card
+  snippets (unpinned `govulncheck`, a leaked temp file, an unchecked cast),
+  synced the navigation docs, and moved the last `unittest` files to pytest.
 
 ## Unreleased: protocol uplift benchmark
 

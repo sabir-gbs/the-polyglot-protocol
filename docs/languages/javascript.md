@@ -7,7 +7,7 @@ requires plain JS, or the user explicitly requests it. Prefer
 
 ## Runtime And Package Management
 
-- Target Node.js Active LTS (`24+`) for server, CLI, and tooling code.
+- Target Node.js Active LTS (`26+`) for server, CLI, and tooling code.
 - Preserve the existing package manager and module format (ESM vs CommonJS).
 - Use ESM (`"type": "module"`) for new standalone JavaScript.
 - Keep `"use strict"` in CommonJS scripts and avoid implicit globals.
