@@ -375,19 +375,28 @@ ledger charges the known part plus the ceiling for each unknown call.
 
 `review-pairs.py` blinds each pair with `--strip-mode code-only` by default:
 besides the protocol files, tool caches (`.pytest_cache`, `.mypy_cache`,
-`.ruff_cache`, `.venv`) and build outputs that every mode removes, it removes
-both sides' own test files and folders, inline Rust `#[cfg(test)]` and
-`#[test]` items, and prose notes (`*.md`), and strips comments and docstrings
+`.ruff_cache`, `.venv`) and build outputs that every mode removes, it shows only
+the task's graded files (`source_globs`, required, locked and scaffold files),
+removes both sides' own test files and folders, inline Rust `#[cfg(test)]` and
+`#[test]` items, binaries and prose notes, and strips comments and docstrings
 without changing what the code does. Literals stay byte for byte; comments a
 tool reads stay (JSDoc types in JavaScript, `@ts-` directives, `/// <reference>`,
-C fallthrough markers, Go `//go:` directives, SQL hints); Python is re-printed
-from its syntax tree, and in Go a dropped comment line between two code lines
-becomes a blank line so `gofmt` alignment, and so the formatting a reviewer
-sees, does not depend on how much an arm commented. A file that cannot be parsed safely is shown as written
-and listed in the sealed mapping's `strip_errors` and the report. Auditors are
-told the tests were removed and score `tests` 0, and the report leaves those
-scores out. `--strip-mode standard` keeps the source as written; a pair keeps
-the mode it was first blinded with, and a rerun with the other mode is refused.
+C fallthrough markers, Go `//go:` directives, SQL hints), as do docstrings the
+code reads through `__doc__`; Python is re-printed from its syntax tree, and in
+Go a dropped comment line between two code lines becomes a blank line so
+`gofmt` alignment, and so the formatting a reviewer sees, does not depend on how
+much an arm commented.
+
+Stripping is checked, not trusted. Each stripped side is laid over a copy of its
+workspace and graded again; if a file cannot be parsed safely, or build, hidden
+tests or edge cases differ from the trial record, both sides are shown in
+`standard` mode and the sealed mapping and report say why (`strip_errors`,
+`strip_fallback`). Auditors of a code-only pair are told the tests were removed
+and score `tests` 0, and the report leaves those scores out. `--strip-mode
+standard` keeps the source as written; a pair keeps the mode it was first
+blinded with, and a rerun with the other mode is refused. Each review stores the
+`blind_id` of the files it saw: if a pair is blinded again with different code,
+it is reviewed again and the report ignores the old rows.
 A pair whose arms disagree on `task_id` or `model_id`, or that has a `BLOCKED`
 arm, is never blinded or reviewed. Each reviewer runs in a private temp copy
 with its prompt and answer files in a separate temp folder, its `PWD` set to
@@ -396,9 +405,11 @@ no reviewer can learn where the sealed mappings and workspaces are.
 
 The report counts reviews only for pairs in the uplift that did not leak (a
 leak recorded by a `LEAK` row or only in a sealed mapping; each leaking pair is
-listed once), states the strip mode per pair, and warns at the top that the
-blinding is confounded when auditors name the protocol side in more than 70%
-of guesses with a one-sided binomial p below 0.05.
+listed once), states the strip mode per pair, takes the last review of each
+role and the last record of each arm, and warns at the top that the blinding is
+confounded when auditors name the protocol side in more than 70% of guesses and
+a one-sided binomial test, counting each pair whose auditors agree once, gives
+p below 0.05.
 
 `measure-submission.py` builds each submission in a fresh copy of the task's
 `scaffold/` and stages only regular files that the task's `required_files` or

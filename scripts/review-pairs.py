@@ -7,7 +7,8 @@ submission of the same task and seed), this script:
    ``scripts/blind-pair.py`` (the arm mapping stays in a sealed file). The
    default ``--strip-mode code-only`` also removes both sides' own test
    files, notes, comments, and docstrings, which gave the arm away in the
-   pilot; ``--strip-mode standard`` keeps them;
+   pilot; ``--strip-mode standard`` keeps them. Stripped copies are graded
+   again, and a pair whose behaviour changed is shown in ``standard`` mode;
 2. runs both auditors in parallel, each in its own private copy of the blinded
    folders, with a prompt that holds the task, both sides' gate results,
    edge-case counts, and measurements, labelled ``A`` and ``B`` only. The
@@ -52,8 +53,9 @@ when it is not logged in) is charged $0.00, recorded as ``LAUNCH_ERROR``, and st
 the run at once: every later call would fail the same way.
 
 A rerun reuses finished reviews from ``reviews.jsonl``, so a run stopped at the
-budget cap can resume after the cap is raised. ``LAUNCH_ERROR`` reviews are
-not reused: a rerun retries them.
+budget cap can resume after the cap is raised. A review is reused only while
+the blinded files it saw are unchanged (``blind_id``). ``LAUNCH_ERROR`` reviews
+are not reused: a rerun retries them.
 
 Exit codes: 0 done, 1 some reviews invalid or failed, 2 bad input,
 3 budget reached, 4 a reviewer CLI could not start or log in.
@@ -64,6 +66,8 @@ Exit codes: 0 done, 1 some reviews invalid or failed, 2 bad input,
 # in ``sys.modules``, which fails when tests load the script by file path.
 import argparse
 import contextlib
+import glob
+import hashlib
 import importlib.util
 import json
 import math
@@ -166,6 +170,9 @@ SAFE_PAIR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
 
 BlindFn = Callable[..., dict[str, object]]
 Record = dict[str, object]
+# (task_dir, pair, blind_dir, sealed mapping) -> where stripping changed behaviour
+VerifyFn = Callable[[Path, "Pair", Path, dict[str, object]], list[str]]
+MAPPING_NAME = "sealed-mapping.json"
 
 
 class ContractError(ValueError):
@@ -1533,6 +1540,8 @@ class ReviewContext:
     rates: tuple[float, ...] | None = None
     timeout_seconds: int = 1800
     strip_mode: str = DEFAULT_STRIP_MODE
+    verify_fn: VerifyFn | None = None
+    blind_ids: dict[str, object] = field(default_factory=dict)
     lock: Lock = field(default_factory=Lock)
     running: RunningCalls = field(default_factory=RunningCalls)
 
@@ -1543,12 +1552,188 @@ class ReviewContext:
         return path
 
     def save(self, record: Record) -> None:
-        """Append one record to ``reviews.jsonl``."""
+        """Append one record to ``reviews.jsonl``, tied to what was reviewed."""
+        blind_id = self.blind_ids.get(str(record.get("pair_id")))
+        if blind_id is not None:
+            record["blind_id"] = blind_id
         with (
             self.lock,
             (self.run_dir / "reviews.jsonl").open("a", encoding="utf-8") as handle,
         ):
             handle.write(json.dumps(record) + "\n")
+
+
+def task_keep_globs(task_dir: Path) -> tuple[str, ...] | None:
+    """Return globs of the files a code-only reviewer may see.
+
+    These are the graded files: the task's ``source_globs``, its required and
+    locked files, and the scaffold's own files. Everything else in a workspace
+    (notes, logs, tool folders) can say which arm built it.
+
+    Args:
+        task_dir: Folder of the task.
+
+    Returns:
+        The globs, or None when the task names no ``source_globs``.
+
+    Raises:
+        OSError: If the manifest cannot be read.
+        ValueError: If the manifest is not valid JSON.
+
+    Time complexity:
+        O(F log F) for F scaffold files.
+
+    Space complexity:
+        O(F).
+    """
+    manifest_path = task_dir / "task.json"
+    if not manifest_path.is_file():
+        return None
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    sources = manifest.get("source_globs")
+    if not sources:
+        return None
+    scaffold = task_dir / "scaffold"
+    fixed = [
+        *manifest.get("required_files", []),
+        *manifest.get("locked_files", []),
+        *(
+            path.relative_to(scaffold).as_posix()
+            for path in sorted(scaffold.rglob("*"))
+            if path.is_file() and "node_modules" not in path.parts
+        ),
+    ]
+    return (*sources, *(glob.escape(str(name)) for name in fixed))
+
+
+def _behaviour(record: Record) -> dict[str, object]:
+    """Pick the parts of a grade that stripping comments must not change."""
+    gates = record.get("gates")
+    found = gates if isinstance(gates, dict) else {}
+    seen: dict[str, object] = {
+        name: (found.get(name) or {}).get("status") for name in ("G1_build", "G4_tests")
+    }
+    seen["edge_cases"] = record.get("edge_cases")
+    return seen
+
+
+def verify_stripped(
+    task_dir: Path, pair: Pair, blind_dir: Path, mapping: dict[str, object]
+) -> list[str]:
+    """Grade each stripped copy and list where it behaves unlike the original.
+
+    Each side's blinded files are laid over a copy of its workspace, which is
+    then graded; build, tests, and edge cases must match the arm's record.
+
+    Args:
+        task_dir: Folder of the task.
+        pair: Pair that was blinded.
+        blind_dir: Folder holding ``A/`` and ``B/``.
+        mapping: Sealed mapping of side to arm.
+
+    Returns:
+        One line per difference; empty when both sides still behave the same.
+
+    Raises:
+        RuntimeError: If the grader cannot be loaded.
+
+    Time complexity:
+        O(S + grading time) for submission size S.
+
+    Space complexity:
+        O(S) on disk.
+    """
+    grader = _load_sibling("grade-eval.py")
+    problems: list[str] = []
+    for side in SIDES:
+        arm = str(mapping[side])
+        try:
+            with tempfile.TemporaryDirectory(prefix="strip-check-") as tmp:
+                work = Path(tmp) / "work"
+                shutil.copytree(pair.workspaces[arm], work, symlinks=True)
+                shutil.copytree(
+                    blind_dir / side, work, symlinks=True, dirs_exist_ok=True
+                )
+                graded = grader.grade_submission(task_dir, work, arm=arm)
+        except (OSError, RuntimeError, ValueError) as error:
+            problems.append(f"{arm}: the stripped copy could not be checked: {error}")
+            continue
+        now = _behaviour(graded)
+        for name, was in _behaviour(pair.records[arm]).items():
+            if was != now[name]:
+                problems.append(f"{arm} {name}: {was} became {now[name]}")
+    return problems
+
+
+def _read_mapping(sealed: Path, pair_id: str) -> dict[str, object]:
+    """Read a sealed mapping, refusing one that does not name both arms."""
+    try:
+        mapping = json.loads(sealed.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        msg = f"{pair_id}: blinding left no readable sealed mapping: {error}"
+        raise RuntimeError(msg) from error
+    if not isinstance(mapping, dict) or sorted(
+        str(mapping.get(side)) for side in SIDES
+    ) != list(ARMS):
+        msg = f"{pair_id}: sealed mapping must map A and B to both arms"
+        raise RuntimeError(msg)
+    return mapping
+
+
+def _blinded_digest(blind_dir: Path, strip_mode: str) -> str:
+    """Fingerprint exactly what a reviewer of ``A/`` and ``B/`` would see."""
+    digest = hashlib.sha256(strip_mode.encode())
+    for side in SIDES:
+        for path in sorted((blind_dir / side).rglob("*")):
+            if path.is_file() and not path.is_symlink():
+                data = path.read_bytes()
+                name = path.relative_to(blind_dir).as_posix()
+                digest.update(f"\0{name}\0{len(data)}\0".encode())
+                digest.update(data)
+    return digest.hexdigest()
+
+
+def _blind(ctx: ReviewContext, pair: Pair, blind_dir: Path) -> None:
+    """Blind a pair, check the stripped copies, and seal the result.
+
+    The mapping gets its final name only after the check, so an interrupted
+    run blinds the pair again instead of using an unchecked copy.
+    """
+    blind_dir.parent.mkdir(parents=True, exist_ok=True)
+    task_dir = ctx.tasks_dir / pair.task_id
+    keep = task_keep_globs(task_dir)
+    limits: dict[str, object] = {} if keep is None else {"keep": keep}
+    sealed = blind_dir / MAPPING_NAME
+    pending = blind_dir / "unchecked-mapping.json"
+
+    def run(strip_mode: str) -> dict[str, object]:
+        ctx.blind_fn(
+            pair.workspaces["baseline"],
+            pair.workspaces["treatment"],
+            pair_id=pair.pair_id,
+            seed=pair.seed if pair.seed is not None else 0,
+            out_dir=blind_dir,
+            strip_mode=strip_mode,
+            **limits,
+        )
+        if sealed.is_file():
+            sealed.replace(pending)
+        return _read_mapping(pending, pair.pair_id)
+
+    mapping = run(ctx.strip_mode)
+    if ctx.verify_fn is not None and mapping.get("strip_mode") == "code-only":
+        problems = ctx.verify_fn(task_dir, pair, blind_dir, mapping)
+        if problems:
+            mapping = run("standard")
+            mapping["requested_strip_mode"] = ctx.strip_mode
+            mapping["strip_fallback"] = problems
+    if all((blind_dir / side).is_dir() for side in SIDES):
+        used = str(mapping.get("strip_mode", "standard"))
+        mapping["blind_id"] = _blinded_digest(blind_dir, used)
+    pending.write_text(
+        json.dumps(mapping, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    pending.replace(sealed)
 
 
 def ensure_blinded(ctx: ReviewContext, pair: Pair) -> tuple[Path, dict[str, object]]:
@@ -1567,37 +1752,23 @@ def ensure_blinded(ctx: ReviewContext, pair: Pair) -> tuple[Path, dict[str, obje
             strip mode than ``ctx.strip_mode``.
 
     Time complexity:
-        O(S), where S is the size of both submissions.
+        O(S), where S is the size of both submissions, plus grading time when
+        a stripped copy is checked.
 
     Space complexity:
         O(S) on disk.
     """
     blind_dir = ctx.run_dir / "blind" / pair.pair_id
-    sealed = blind_dir / "sealed-mapping.json"
+    sealed = blind_dir / MAPPING_NAME
     if not sealed.is_file():
-        blind_dir.parent.mkdir(parents=True, exist_ok=True)
-        ctx.blind_fn(
-            pair.workspaces["baseline"],
-            pair.workspaces["treatment"],
-            pair_id=pair.pair_id,
-            seed=pair.seed if pair.seed is not None else 0,
-            out_dir=blind_dir,
-            strip_mode=ctx.strip_mode,
-        )
-    try:
-        mapping = json.loads(sealed.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        msg = f"{pair.pair_id}: blinding left no readable sealed mapping: {error}"
-        raise RuntimeError(msg) from error
-    if not isinstance(mapping, dict) or sorted(
-        str(mapping.get(side)) for side in SIDES
-    ) != list(ARMS):
-        msg = f"{pair.pair_id}: sealed mapping must map A and B to both arms"
-        raise RuntimeError(msg)
+        _blind(ctx, pair, blind_dir)
+    mapping = _read_mapping(sealed, pair.pair_id)
     if not all((blind_dir / side).is_dir() for side in SIDES):
         msg = f"{pair.pair_id}: blinding did not create A/ and B/"
         raise RuntimeError(msg)
-    sealed_mode = mapping.get("strip_mode", "standard")
+    sealed_mode = mapping.get("requested_strip_mode") or mapping.get(
+        "strip_mode", "standard"
+    )
     if sealed_mode != ctx.strip_mode:
         msg = (
             f"{pair.pair_id}: blinded with strip mode {sealed_mode!r}; rerun "
@@ -1605,7 +1776,16 @@ def ensure_blinded(ctx: ReviewContext, pair: Pair) -> tuple[Path, dict[str, obje
             f"it again with --strip-mode {ctx.strip_mode}"
         )
         raise RuntimeError(msg)
+    ctx.blind_ids[pair.pair_id] = mapping.get("blind_id")
     return blind_dir, mapping
+
+
+def _reusable(ctx: ReviewContext, pair: Pair, role: str) -> Record | None:
+    """Return a saved review only if it saw the same blinded files."""
+    row = ctx.existing.get((pair.pair_id, role))
+    if row is None or row.get("blind_id") != ctx.blind_ids.get(pair.pair_id):
+        return None
+    return row
 
 
 @contextlib.contextmanager
@@ -1862,7 +2042,7 @@ def _run_auditors(
     with ThreadPoolExecutor(max_workers=len(AUDITOR_ROLES)) as pool:
         try:
             for role in AUDITOR_ROLES:
-                earlier = ctx.existing.get((pair.pair_id, role))
+                earlier = _reusable(ctx, pair, role)
                 if earlier is not None:
                     results[role] = earlier
                 else:
@@ -2039,7 +2219,9 @@ def _leak_record(ctx: ReviewContext, pair: Pair, leaks: dict[str, list[str]]) ->
 def review_pair(ctx: ReviewContext, pair: Pair) -> list[Record]:
     """Blind, audit, and judge one pair; return its review records.
 
-    A pair whose blinded copies leak their arm (see ``find_leaks``) is never
+    Saved reviews are reused only when they saw the same blinded files (their
+    ``blind_id``); a pair that was blinded again with other code is reviewed
+    again. A pair whose blinded copies leak their arm (see ``find_leaks``) is never
     sent to a reviewer; it gets one ``LEAK`` record with the leak lists.
 
     Args:
@@ -2060,13 +2242,21 @@ def review_pair(ctx: ReviewContext, pair: Pair) -> list[Record]:
     Space complexity:
         O(S) on disk.
     """
-    earlier_judge = ctx.existing.get((pair.pair_id, JUDGE_ROLE))
-    if earlier_judge is not None:
-        return [
-            ctx.existing[(pair.pair_id, role)]
-            for role in (*AUDITOR_ROLES, JUDGE_ROLE)
-            if (pair.pair_id, role) in ctx.existing
-        ]
+    if (pair.pair_id, JUDGE_ROLE) in ctx.existing:
+        # A judged pair that is still sealed needs no new blinding.
+        sealed = ctx.run_dir / "blind" / pair.pair_id / MAPPING_NAME
+        if sealed.is_file():
+            ctx.blind_ids[pair.pair_id] = _read_mapping(sealed, pair.pair_id).get(
+                "blind_id"
+            )
+        else:
+            ensure_blinded(ctx, pair)
+        if _reusable(ctx, pair, JUDGE_ROLE) is not None:
+            return [
+                row
+                for role in (*AUDITOR_ROLES, JUDGE_ROLE)
+                if (row := _reusable(ctx, pair, role)) is not None
+            ]
     blind_dir, mapping = ensure_blinded(ctx, pair)
     leaks = find_leaks(blind_dir, mapping)
     if any(leaks.values()):
@@ -2302,6 +2492,8 @@ def _build_context(args: argparse.Namespace, blind_fn: BlindFn | None) -> Review
         rates=_rates(args),
         timeout_seconds=args.timeout_seconds,
         strip_mode=args.strip_mode,
+        # An injected blinding function is a stand-in with nothing to grade.
+        verify_fn=None if blind_fn else verify_stripped,
     )
 
 

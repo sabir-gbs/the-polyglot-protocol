@@ -443,14 +443,15 @@ def test_null_edge_cases_without_known_total_is_listed(tmp_path: Path) -> None:
     assert "t1-s1 baseline" in text
 
 
-def test_duplicate_records_keep_first_and_are_listed(tmp_path: Path) -> None:
+def test_duplicate_records_keep_last_and_are_listed(tmp_path: Path) -> None:
+    # The reviewer reads the last record of an arm; the report must too.
     rows = _base_records()
     dup = dict(rows[0])
     dup["overall_status"] = "FAIL" if rows[0]["overall_status"] == "PASS" else "PASS"
     rows.append(dup)
     text = _build(_make_run(tmp_path, rows))
     assert "duplicate record" in text
-    assert "25.0%" in text  # the first record wins, headline unchanged
+    assert "| baseline | 0.0% (0/4) |" in text  # 1/4 with the first record
 
 
 def test_review_without_sealed_mapping_is_listed(tmp_path: Path) -> None:
@@ -1054,3 +1055,74 @@ def test_strip_mode_is_reported_and_code_only_drops_test_scores(
     # Only the standard-mode pair has a tests score (9 for both arms).
     assert "| auditor_a | tests | 9.00 | 9.00 |" in text
     assert "| auditor_a | correctness | 5.50 | 6.50 |" in text
+
+
+# --- deep scan: which reviews and records count ---------------------------------
+
+
+def test_pair_blocked_for_another_model_keeps_its_reviews_out(tmp_path: Path) -> None:
+    rows = _base_records()
+    other = _record("t1", 1, "baseline", status="BLOCKED")
+    other["model_id"] = "model-y"
+    run = _make_run(tmp_path, [*rows, other])
+    _write_jsonl(
+        run / "reviews.jsonl",
+        [_review("t1-s1", "auditor_a", GOOD, guess={"side": "A"})],
+    )
+    text = _build(run)
+    assert "1 pair(s) with a BLOCKED, missing, or mismatched arm" in text
+    assert "No guesses recorded." in text
+
+
+def test_two_auditors_of_one_pair_are_one_blinding_trial(tmp_path: Path) -> None:
+    # Four pairs where both auditors are right and one where they disagree:
+    # 9 of 10 guesses, but only 4 independent trials (p = 0.0625).
+    records: list[dict[str, object]] = []
+    reviews: list[dict[str, object]] = []
+    for index in range(5):
+        task = f"g{index}"
+        records += [_record(task, 1, arm) for arm in ("baseline", "treatment")]
+        second = "B" if index == 4 else "A"
+        reviews += [
+            _review(f"{task}-s1", "auditor_a", None, guess={"side": "A"}),
+            _review(f"{task}-s1", "auditor_b", None, guess={"side": second}),
+        ]
+    run = _make_run(tmp_path, records)
+    for index in range(5):
+        blind = run / "blind" / f"g{index}-s1"
+        blind.mkdir(parents=True)
+        (blind / "sealed-mapping.json").write_text(
+            json.dumps({"A": "treatment", "B": "baseline"})
+        )
+    _write_jsonl(run / "reviews.jsonl", reviews)
+    text = _build(run)
+    assert "90.0% (9/10)" in text
+    assert "CONFOUNDED" not in text
+
+
+def test_review_of_an_earlier_blinding_is_ignored(tmp_path: Path) -> None:
+    run = _make_run(tmp_path)
+    sealed = run / "blind" / "t1-s1" / "sealed-mapping.json"
+    mapping = json.loads(sealed.read_text())
+    sealed.write_text(json.dumps({**mapping, "blind_id": "new"}))
+    old = _review("t1-s1", "auditor_a", STALE, guess={"side": "A"})
+    old["blind_id"] = "old"
+    _write_jsonl(run / "reviews.jsonl", [old])
+    text = _build(run)
+    assert "No guesses recorded." in text
+    assert "| auditor_a | correctness |" not in text
+
+
+def test_fallback_to_standard_stripping_is_reported(tmp_path: Path) -> None:
+    run = _make_run(tmp_path)
+    sealed = run / "blind" / "t1-s1" / "sealed-mapping.json"
+    mapping = json.loads(sealed.read_text())
+    mapping.update(
+        strip_mode="standard",
+        requested_strip_mode="code-only",
+        strip_fallback=["treatment G4_tests: PASS became FAIL"],
+    )
+    sealed.write_text(json.dumps(mapping))
+    text = _build(run)
+    assert "code-only was asked for but 1 pair(s) fell back to standard" in text
+    assert "- t1-s1: treatment G4_tests: PASS became FAIL" in text

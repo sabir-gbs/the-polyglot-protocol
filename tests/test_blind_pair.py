@@ -604,3 +604,175 @@ def test_unparsable_file_is_kept_unchanged_and_recorded(tmp_path: Path) -> None:
             "src/broken.py",
             "src/open.c",
         ]
+
+
+# --- deep scan: stripping must not delete or change code -----------------------
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "pub struct S {\n    pub a: u8,\n    #[cfg(test)]\n    pub probe: u8,\n"
+        "    pub b: u8,\n}\npub fn keep() {}\n",
+        "enum E {\n    A,\n    #[cfg(test)]\n    Probe,\n    B,\n}\nfn keep() {}\n",
+        "fn f(x: u8) -> u8 {\n    match x {\n        #[cfg(test)]\n        9 => 1,\n"
+        "        _ => 2,\n    }\n}\nfn keep() {}\n",
+    ],
+)
+def test_rust_cfg_test_on_a_part_of_an_item_keeps_the_code(source: str) -> None:
+    assert blind.strip_source("lib.rs", source) == source
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "use crate::{a, b};\n",
+        "pub(crate) struct Probe {\n    a: u8,\n}\n",
+        "#[derive(Debug)]\nenum Probe {\n    A,\n}\n",
+        "mod tests;\n",
+    ],
+)
+def test_rust_cfg_test_items_are_removed_whole(item: str) -> None:
+    source = f"#[cfg(test)]\n{item}fn keep() {{}}\n"
+    assert blind.strip_source("lib.rs", source) == "fn keep() {}\n"
+
+
+def test_c_comment_inside_a_define_keeps_the_directive_on_one_line() -> None:
+    source = "#define TOTAL 1 /* one\n   two */ + 2\nint x = TOTAL;\n"
+    first = blind.strip_source("a.c", source).splitlines()[0]
+    assert first.split() == ["#define", "TOTAL", "1", "+", "2"]
+
+
+@pytest.mark.parametrize(
+    ("name", "source", "expected"),
+    [
+        (
+            "a.js",
+            "const n = i++ / 2; // half\n",
+            "const n = i++ / 2;\n",
+        ),
+        (
+            "a.js",
+            "function f() {}\n/ab[//]c/.test(s); // x\n",
+            "function f() {}\n/ab[//]c/.test(s);\n",
+        ),
+        ("a.ts", "const r = a! / 2; // half\n", "const r = a! / 2;\n"),
+        (
+            "a.tsx",
+            "const id = <T,>(x: T) => x; // id\n",
+            "const id = <T,>(x: T) => x;\n",
+        ),
+        (
+            "a.rs",
+            'let s = "a\nb // text";\n// gone\n',
+            'let s = "a\nb // text";\n',
+        ),
+        (
+            "a.c",
+            "// a \\\r\nint hidden;\r\nint kept;\r\n",
+            "int kept;\n",  # the stripper ends every file with one newline
+        ),
+        ("a.c", "// a \\\nint hidden;\nint kept;\n", "int kept;\n"),
+        (
+            "a.cpp",
+            'auto s = R"x(// text)x"; // c\n',
+            'auto s = R"x(// text)x";\n',
+        ),
+        ("a.js", "const re = /\\/\\//; // c\n", "const re = /\\/\\//;\n"),
+        ("a.py", "﻿# c\nx = 1\n", "x = 1\n"),
+        (
+            "tool.py",
+            "#!/usr/bin/env python3\nprint(1)  # c\n",
+            "#!/usr/bin/env python3\nprint(1)\n",
+        ),
+    ],
+)
+def test_stripping_keeps_the_code_intact(name: str, source: str, expected: str) -> None:
+    assert blind.strip_source(name, source) == expected
+
+
+def test_python_docstrings_the_code_reads_are_kept() -> None:
+    module = '"""Usage: tool FILE"""\nprint(__doc__)\n'
+    assert "Usage: tool FILE" in blind.strip_source("a.py", module)
+    function = 'def f():\n    """help text"""\n\n\nprint(f.__doc__)\n'
+    assert "help text" in blind.strip_source("a.py", function)
+
+
+def test_sql_nested_comment_is_refused_rather_than_guessed() -> None:
+    source = "/* outer /* inner */ DROP TABLE t; */\nSELECT 1;\n"
+    with pytest.raises(blind.StripError):
+        blind.strip_source("a.sql", source)
+
+
+def _pair(tmp_path: Path, files: dict[str, bytes], **options: object) -> Path:
+    """Blind two identical submissions in code-only mode; return one side."""
+    for arm in ("baseline", "treatment"):
+        for rel, data in files.items():
+            (tmp_path / arm / rel).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / arm / rel).write_bytes(data)
+    out = tmp_path / "out"
+    blind.blind_pair(
+        tmp_path / "baseline",
+        tmp_path / "treatment",
+        pair_id="p",
+        seed=1,
+        out_dir=out,
+        strip_mode="code-only",
+        **options,
+    )
+    return out / "A"
+
+
+def _kept(side: Path) -> list[str]:
+    return sorted(p.relative_to(side).as_posix() for p in side.rglob("*"))
+
+
+def test_code_only_removes_every_kind_of_test_and_note(tmp_path: Path) -> None:
+    gone = [
+        "src/tests.rs",
+        "test.py",
+        "tests.py",
+        "test.js",
+        "Tests/UnitCase.cs",
+        "spec/a.js",
+        "EDGE_CASES.txt",
+        ".coverage",
+        "coverage/lcov.info",
+        ".hypothesis/seed",
+        "docs/plan.md",
+    ]
+    keep = ["CMakeLists.txt", "requirements.txt", "src/main.py"]
+    files = dict.fromkeys([*gone, *keep], b"x = 1\n")
+    files["bin/tool"] = b"\x7fELF\0\0"
+    side = _pair(tmp_path, files)
+    assert _kept(side) == sorted([*keep, "src"])
+
+
+def test_code_only_can_keep_just_the_graded_files(tmp_path: Path) -> None:
+    files = dict.fromkeys(
+        ("src/main.py", "pyproject.toml", "design.txt", "run.sh"), b"x = 1\n"
+    )
+    side = _pair(tmp_path, files, keep=("src/**/*.py", "pyproject.toml"))
+    assert _kept(side) == ["pyproject.toml", "src", "src/main.py"]
+
+
+def test_a_file_that_cannot_be_stripped_puts_both_sides_in_standard_mode(
+    tmp_path: Path,
+) -> None:
+    for arm, body in (("baseline", "// note\n"), ("treatment", '"open\n')):
+        (tmp_path / arm).mkdir()
+        (tmp_path / arm / "a.c").write_text(body + "int x; // c\n", encoding="utf-8")
+    out = tmp_path / "out"
+    mapping = blind.blind_pair(
+        tmp_path / "baseline",
+        tmp_path / "treatment",
+        pair_id="p",
+        seed=1,
+        out_dir=out,
+        strip_mode="code-only",
+    )
+    assert mapping["strip_mode"] == "standard"
+    assert mapping["requested_strip_mode"] == "code-only"
+    assert "a.c" in json.dumps(mapping["strip_errors"])
+    for side in ("A", "B"):
+        assert "// c" in (out / side / "a.c").read_text(encoding="utf-8")

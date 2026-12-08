@@ -21,6 +21,7 @@ from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 from conftest import REPO_ROOT, load_script
@@ -363,6 +364,7 @@ class Harness:
         self.stub_dir.mkdir()
         self.blind_calls: list[dict[str, object]] = []
         self.strip_modes: list[str] = []
+        self.keeps: list[tuple[str, ...] | None] = []
         self.leaks: dict[str, list[str]] = {"A": [], "B": []}
         self._write_stubs(tmp_path / "bin", monkeypatch)
         self._write_run()
@@ -502,10 +504,12 @@ class Harness:
         seed: int,
         out_dir: Path,
         strip_mode: str = "standard",
+        keep: tuple[str, ...] | None = None,
     ) -> dict[str, object]:
         """Stand-in for Task 3's ``blind_pair``: treatment always goes to ``A``."""
         self.blind_calls.append({"pair_id": pair_id, "seed": seed})
         self.strip_modes.append(strip_mode)
+        self.keeps.append(keep)
         shutil.copytree(treatment, out_dir / "A")
         shutil.copytree(baseline, out_dir / "B")
         mapping: dict[str, object] = {
@@ -1687,3 +1691,137 @@ def test_bad_strip_mode_is_rejected_by_the_real_cli(harness: Harness) -> None:
     )
     assert done.returncode == 2
     assert "invalid choice" in done.stderr
+
+
+# --- deep scan: blinding stays honest across the review -------------------------
+
+
+def test_blinding_is_limited_to_the_graded_files(harness: Harness) -> None:
+    task_dir = harness.tasks_dir / TASK_ID
+    manifest = {"source_globs": ["src/**/*.py"], "required_files": ["src/main.py"]}
+    (task_dir / "task.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (task_dir / "scaffold").mkdir()
+    (task_dir / "scaffold" / "pyproject.toml").write_text("", encoding="utf-8")
+    assert harness.run() == 0
+    keep = harness.keeps[0]
+    assert keep is not None
+    assert set(keep) == {"src/**/*.py", "src/main.py", "pyproject.toml"}
+
+
+def test_reblinding_changed_code_reviews_it_again(harness: Harness) -> None:
+    assert harness.run() == 0
+    assert len(harness.calls()) == 3
+    shutil.rmtree(harness.run_dir / "blind")
+    assert harness.run() == 0
+    assert len(harness.calls()) == 3  # same code: the saved reviews still stand
+    shutil.rmtree(harness.run_dir / "blind")
+    workspace = harness.run_dir / "workspaces" / TASK_ID / PAIR_ID / "treatment"
+    (workspace / "src" / "main.py").write_text("print('new')\n", encoding="utf-8")
+    assert harness.run() == 0
+    assert len(harness.calls()) == 6
+
+
+def test_reviewer_gets_no_caller_folder(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CALLER_RUN_FOLDER", str(harness.run_dir))
+    monkeypatch.setenv("OLDPWD", str(harness.run_dir))
+    assert harness.run() == 0
+    for call in harness.calls():
+        env = call["env"]
+        assert isinstance(env, dict)
+        assert "CALLER_RUN_FOLDER" not in env
+        assert "OLDPWD" not in env
+    workdir = harness.run_dir.parent / "private"
+    built = harness.mod.reviewer_env(harness.run_dir, workdir)
+    assert built["PWD"] == str(workdir)
+
+
+def _mini_pair(tmp_path: Path, mod: ModuleType, source: str) -> tuple[Any, Any]:
+    """A real one-file task whose hidden test needs the text ``# needed``."""
+    task = tmp_path / "tasks" / "mini"
+    for folder in ("scaffold", "hidden-tests"):
+        (task / folder).mkdir(parents=True)
+    (task / "hidden-tests" / "check.py").write_text(
+        "import sys\n"
+        "nonce = sys.stdin.readline().strip()\n"
+        "text = open('app.py').read()\n"
+        "if 'NEEDED' in text and '# needed' not in text:\n"
+        "    sys.exit(1)\n"
+        "print('HIDDEN_OK ' + nonce)\n",
+        encoding="utf-8",
+    )
+    manifest = {
+        "id": "mini",
+        "cards": ["docs/languages/python.md"],
+        "required_files": ["app.py"],
+        "source_globs": ["app.py"],
+        "locked_files": [],
+        "banned_patterns": [],
+        "gates": {
+            "G1_build": {"applicable": True, "command": "python3 -m py_compile app.py"},
+            "G2_lint": {"applicable": False, "command": ""},
+            "G3_types_sanitizers": {"applicable": False, "command": ""},
+            "G4_tests": {"applicable": True, "command": "python3 check.py"},
+        },
+    }
+    (task / "task.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (task / "prompt.md").write_text("Write app.py.\n", encoding="utf-8")
+    grader = load_script("grade-eval.py")
+    workspaces, records = {}, {}
+    for arm in ("baseline", "treatment"):
+        workspaces[arm] = tmp_path / "run" / "workspaces" / "mini" / "mini-s1" / arm
+        workspaces[arm].mkdir(parents=True)
+        (workspaces[arm] / "app.py").write_text(source, encoding="utf-8")
+        records[arm] = grader.grade_submission(
+            task, workspaces[arm], arm=arm, seed=1, pair_id="mini-s1"
+        )
+        assert records[arm]["gates"]["G4_tests"]["status"] == "PASS"
+    ctx = mod.ReviewContext(
+        run_dir=tmp_path / "run",
+        tasks_dir=tmp_path / "tasks",
+        roles={},
+        blind_fn=load_script("blind-pair.py").blind_pair,
+        templates={},
+        measurements=[],
+        existing={},
+        verify_fn=mod.verify_stripped,
+    )
+    pair = mod.Pair("mini", "mini-s1", 1, records, workspaces)
+    return ctx, pair
+
+
+@pytest.mark.parametrize(
+    ("source", "used"),
+    [
+        ("x = 1  # plain note\n", "code-only"),
+        ("x = 1  # needed\nFLAG = 'NEEDED'\n", "standard"),
+    ],
+)
+def test_stripped_copy_that_behaves_differently_is_not_used(
+    tmp_path: Path, source: str, used: str
+) -> None:
+    mod = _mod()
+    ctx, pair = _mini_pair(tmp_path, mod, source)
+    _, mapping = mod.ensure_blinded(ctx, pair)
+    assert mapping["strip_mode"] == used
+    assert mapping["requested_strip_mode"] == "code-only"
+    assert ("strip_fallback" in mapping) is (used == "standard")
+    # A second look reads the sealed mapping and accepts it unchanged.
+    assert mod.ensure_blinded(ctx, pair)[1] == mapping
+
+
+def test_command_line_checks_the_stripped_copies(tmp_path: Path) -> None:
+    mod = _mod()
+    ctx, pair = _mini_pair(tmp_path, mod, "x = 1  # needed\nFLAG = 'NEEDED'\n")
+    (ctx.run_dir / "records.jsonl").write_text(
+        "".join(json.dumps(pair.records[arm]) + "\n" for arm in pair.records),
+        encoding="utf-8",
+    )
+    argv = ["--run-dir", str(ctx.run_dir), "--profile", str(PROFILE)]
+    argv += ["--tasks-dir", str(ctx.tasks_dir), "--budget-usd", "1", "--dry-run"]
+    assert mod.main(argv) == 0
+    sealed = ctx.run_dir / "blind" / "mini-s1" / "sealed-mapping.json"
+    mapping = json.loads(sealed.read_text(encoding="utf-8"))
+    assert mapping["strip_mode"] == "standard"
+    assert mapping["strip_fallback"]

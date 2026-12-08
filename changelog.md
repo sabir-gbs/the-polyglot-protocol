@@ -104,6 +104,13 @@ remediation PRD.
   pair once (sealed-mapping leaks included), states the strip mode, drops
   code-only `tests` scores, and warns when the guess rate is above 70% with
   binomial p < 0.05.
+- `HIGH-01` follow-up (deep scan, 2026-12-07): code-only blinding no longer
+  deletes or changes code (Rust fields and match arms under test attributes,
+  regexes after a block, TypeScript `!`, multi-line strings, docstrings the
+  code reads). Stripped copies are graded again, and any difference or
+  unparseable file puts both sides in `standard` mode. Only graded files are
+  shown. A pair blinded again with other code is reviewed again, the report
+  takes the last review and record, and its blinding test counts a pair once.
 - `HIGH-02`: the builder and the default roles run isolated.
   `claude-trial-agent.py` passes `--strict-mcp-config` and drops
   `POLYGLOT_USAGE_FILE` and every `EVAL_*` variable from the builder's

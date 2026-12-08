@@ -8,14 +8,16 @@ folders. Leaks are only reported, never edited out.
 ``--strip-mode`` picks how much is removed:
 
 - ``standard`` (the default here) keeps the source text as written.
-- ``code-only`` also removes the builder's own test files and prose notes,
-  and strips comments and docstrings from source files without changing what
-  the code does (Python files are re-printed from their syntax tree). A file
-  that cannot be parsed safely is copied unchanged and listed under
-  ``strip_errors`` in the sealed mapping. This hides the style of tests and
-  comments, the main tells of which side followed a written process.
+- ``code-only`` also removes the builder's own test files, binaries and prose
+  notes, and strips comments and docstrings from source files without changing
+  what the code does (Python files are re-printed from their syntax tree).
+  When any file cannot be stripped safely, both sides are copied in
+  ``standard`` mode and the file is listed under ``strip_errors``. This hides
+  the style of tests and comments, the main tells of which side followed a
+  written process.
 
-The mapping records ``strip_mode`` so the report can state it.
+The mapping records the ``strip_mode`` used and the ``requested_strip_mode``
+so the report can state them.
 """
 
 from __future__ import annotations
@@ -28,7 +30,7 @@ import random
 import re
 import shutil
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
 MAPPING_NAME = "sealed-mapping.json"
@@ -89,7 +91,13 @@ LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
 # --------------------------------------------------------------------------- #
 
 # Folders that hold builder tests, removed at any depth in code-only mode.
-TEST_DIR_NAMES: frozenset[str] = frozenset({"test", "tests", "__tests__"})
+TEST_DIR_NAMES: frozenset[str] = frozenset(
+    {"test", "tests", "__tests__", "spec", "specs"}
+)
+# Tool output a test run leaves behind, removed in code-only mode.
+RUN_OUTPUT_DIRS: frozenset[str] = frozenset(
+    {".hypothesis", ".nyc_output", "coverage", "htmlcov"}
+)
 TEST_DIR_GLOBS: tuple[str, ...] = ("*.Tests", "*.Test")
 # Builder test files by name, in any folder, removed in code-only mode.
 TEST_FILE_GLOBS: tuple[str, ...] = (
@@ -102,6 +110,13 @@ TEST_FILE_GLOBS: tuple[str, ...] = (
     "*Tests.java",
     "*Test.cs",
     "*Tests.cs",
+    ".coverage*",
+)
+# ``.txt`` files that build tools read; every other one is treated as a note.
+BUILD_TEXT_GLOBS: tuple[str, ...] = (
+    "CMakeLists.txt",
+    "requirements*.txt",
+    "constraints*.txt",
 )
 # Prose files, removed in code-only mode: notes can describe the process.
 DOC_SUFFIXES: frozenset[str] = frozenset({".md", ".markdown", ".rst", ".adoc"})
@@ -116,6 +131,14 @@ RUST_TEST_ATTR_RE = re.compile(
     r"#\[\s*(?:cfg\s*\(\s*test\s*\)|(?:[A-Za-z_]\w*\s*::\s*)*test)\s*\]"
 )
 RUST_TEST_FILE_RE = re.compile(r"#!\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+# Whole items a test attribute can be removed with. Anything else it can sit on
+# (a field, a variant, a match arm, a statement) is left alone.
+RUST_ITEM_RE = re.compile(
+    r"(?:\s*#\[(?:[^\[\]]|\[[^\[\]]*\])*\])*"
+    r"\s*(?:pub(?:\s*\([^)]*\))?\s+)?"
+    r"(?:(?:async|unsafe|const|extern(?:\s+_+)?)\s+)*"
+    r"(?P<kind>fn|mod|impl|use|struct|enum|union|trait|macro_rules)\b"
+)
 # After one of these tokens ``/`` divides and ``<`` compares; after any other
 # token they start a JavaScript regular expression or a JSX element.
 VALUE_TOKENS: frozenset[str] = frozenset({"ident", "num", "str", "close"})
@@ -147,6 +170,8 @@ BLANK_REST_RE = re.compile(r"[ \t]*(?:\r?\n|\Z)")
 CSHARP_PREFIX_RE = re.compile(r"[@$]+")
 DOLLAR_TAG_RE = re.compile(r"\$(?:[A-Za-z_]\w*)?\$")
 JSX_NAME_RE = re.compile(r"[\w$.:-]+")
+# ``<T,>``, ``<T = X>`` and ``<T extends X>`` open type parameters, not elements.
+TSX_GENERIC_RE = re.compile(r"<\s*[A-Za-z_$][\w$]*\s*(?:,|=(?!>)|extends\s+[^\s=])")
 XML_PART_RE = re.compile(r"<!\[CDATA\[.*?\]\]>|<!--.*?-->", re.DOTALL)
 BLANK_LINES_RE = re.compile(r"(?:[ \t]*\r?\n)*")
 # Comments a compiler or type checker reads are kept. GCC's
@@ -387,6 +412,7 @@ class _Lexer:
             self.identifier,
             self.prefixed,
             self.rust_quote,
+            self.postfix,
             self.regex,
             self.jsx,
         ):
@@ -411,7 +437,11 @@ class _Lexer:
         """Drop a comment that runs to the end of the line."""
         end = self.src.find("\n", self.i)
         # In C and C++ a backslash at the end of the line continues the comment.
-        while self.d.continuation and end > 0 and self.src[:end].endswith("\\"):
+        while (
+            self.d.continuation
+            and end > 0
+            and self.src.endswith(("\\", "\\\r"), 0, end)
+        ):
             end = self.src.find("\n", end + 1)
         end = len(self.src) if end < 0 else end
         if self.src[:end].endswith("\r"):
@@ -451,6 +481,9 @@ class _Lexer:
     def block_comment(self) -> None:
         """Drop a ``/* */`` comment, keeping lines and tokens apart."""
         end = self.block_end()
+        if self.d.sql and self.src.find("/*", self.i + 2, end) >= 0:
+            msg = "nested block comment: SQL engines disagree where it ends"
+            raise StripError(msg)
         if self.keep_comment(end):
             return
         spans_lines = "\n" in self.src[self.i : end]
@@ -464,6 +497,10 @@ class _Lexer:
             spaces = SPACES_RE.match(self.src, end)
             self.i = spaces.end() if spaces else end
             self.emit(indent)
+        elif spans_lines and self.d.continuation:
+            # C turns a comment into one space, so a ``#define`` stays whole.
+            if not BLANK_REST_RE.match(self.src, end):
+                self.emit(" ")
         elif spans_lines:
             self.emit("\n")  # a line break still ends a JS or Go statement
         elif _would_join(self.tail(1), self.peek()):
@@ -511,7 +548,8 @@ class _Lexer:
         ):
             end = self.triple_quoted(self.i)
         elif char in self.d.quotes:
-            end = self.scan_escaped(self.i + 1, char, multiline=False)
+            # Rust string literals may span lines.
+            end = self.scan_escaped(self.i + 1, char, multiline=self.d.rust)
         else:
             return False
         self.take(end, literal=True)
@@ -724,9 +762,29 @@ class _Lexer:
             index += 1
         return -1
 
+    def postfix(self, char: str) -> bool:
+        """Copy ``++``, ``--`` or a TS ``!`` after a value; it stays a value."""
+        if not self.d.regex or self.prev not in VALUE_TOKENS:
+            return False
+        if self.src.startswith(("++", "--"), self.i):
+            self.take(self.i + 2)
+            return True
+        if char == "!" and self.peek(1) != "=":
+            self.take(self.i + 1)
+            return True
+        return False
+
+    def after_block(self) -> bool:
+        """Return whether a ``}`` ended the previous line."""
+        tail = self.tail(200)
+        code = tail.rstrip()
+        return code.endswith("}") and "\n" in tail[len(code) :]
+
     def regex(self, char: str) -> bool:
         """Copy a JS regular expression literal where a value is expected."""
-        if not self.d.regex or char != "/" or self.prev in VALUE_TOKENS:
+        if not self.d.regex or char != "/":
+            return False
+        if self.prev in VALUE_TOKENS and not self.after_block():
             return False
         end = self.regex_end()
         if end < 0:
@@ -741,6 +799,8 @@ class _Lexer:
             return False
         following = self.peek(1)
         if not (following.isalpha() or following in {"_", "$", ">"}):
+            return False
+        if TSX_GENERIC_RE.match(self.src, self.i):
             return False
         self.jsx_element()
         self.prev = "close"
@@ -940,19 +1000,21 @@ def _reduce_jsdoc(text: str, indent: str) -> str | None:
     return f"/**\n{lines}{indent} */"
 
 
-def _item_end(mask: str, start: int) -> int:
-    """Return the end of the Rust item starting at ``start`` in ``mask``.
+def _item_end(mask: str, start: int, *, is_use: bool) -> int:
+    """Return the end of the Rust item that continues at ``start`` in ``mask``.
 
     An item ends at its first top-level ``;`` or at the ``}`` that closes its
-    first top-level ``{``. Literals are already masked out.
+    first top-level ``{``; the braces of a ``use`` list belong to its path, so
+    only its ``;`` ends it. Literals are already masked out.
     """
+    openers, closers = ("([{", ")]}") if is_use else ("([", ")]")
     depth = 0
     index = start
     while index < len(mask):
         char = mask[index]
-        if char in "([":
+        if char in openers:
             depth += 1
-        elif char in ")]":
+        elif char in closers:
             depth -= 1
         elif char == ";" and depth == 0:
             return index + 1
@@ -981,10 +1043,14 @@ def _drop_rust_tests(text: str, mask: str) -> str:
     """Remove ``#[cfg(test)]`` and ``#[test]`` items from stripped Rust code."""
     if RUST_TEST_FILE_RE.search(mask):
         return ""
-    while match := RUST_TEST_ATTR_RE.search(mask):
+    position = 0
+    while match := RUST_TEST_ATTR_RE.search(mask, position):
         start = match.start()
-        # The item may carry more attributes after the test one.
-        end = _item_end(mask, match.end())
+        item = RUST_ITEM_RE.match(mask, match.end())
+        if item is None:
+            position = match.end()
+            continue
+        end = _item_end(mask, item.end(), is_use=item["kind"] == "use")
         line_start = text.rfind("\n", 0, start) + 1
         if not text[line_start:start].strip():
             start = line_start
@@ -1002,7 +1068,13 @@ def _strip_python(text: str) -> str:
     except (SyntaxError, ValueError) as error:
         msg = f"cannot parse: {error}"
         raise StripError(msg) from error
-    for node in ast.walk(tree):
+    nodes = list(ast.walk(tree))
+    # Code that reads a docstring keeps it: argparse help, for example.
+    reads_any = any(isinstance(n, ast.Attribute) and n.attr == "__doc__" for n in nodes)
+    reads_module = any(isinstance(n, ast.Name) and n.id == "__doc__" for n in nodes)
+    for node in [] if reads_any else nodes:
+        if reads_module and isinstance(node, ast.Module):
+            continue
         if not isinstance(
             node, ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef
         ):
@@ -1022,6 +1094,8 @@ def _strip_python(text: str) -> str:
     except RecursionError as error:
         msg = "too deeply nested to re-print"
         raise StripError(msg) from error
+    if text.startswith("#!"):
+        printed = f"{text.splitlines()[0]}\n{printed}".rstrip("\n")
     return printed + "\n" if printed else ""
 
 
@@ -1109,6 +1183,7 @@ def strip_source(name: str, text: str) -> str:
         O(N).
     """
     suffix = Path(name).suffix.lower()
+    text = text.removeprefix("\ufeff")
     if suffix in PYTHON_SUFFIXES:
         return _strip_python(text)
     if suffix in TOML_SUFFIXES:
@@ -1150,11 +1225,13 @@ def is_test_or_note(rel: Path, *, is_dir: bool) -> bool:
     """
     name = rel.name
     if is_dir:
-        return name in TEST_DIR_NAMES or any(
+        return name.lower() in TEST_DIR_NAMES | RUN_OUTPUT_DIRS or any(
             fnmatch.fnmatchcase(name, g) for g in TEST_DIR_GLOBS
         )
-    if rel.suffix.lower() in DOC_SUFFIXES:
+    if rel.suffix.lower() in DOC_SUFFIXES or rel.stem.lower() in {"test", "tests"}:
         return True
+    if rel.suffix.lower() == ".txt":
+        return not any(fnmatch.fnmatchcase(name, g) for g in BUILD_TEXT_GLOBS)
     return any(fnmatch.fnmatchcase(name, g) for g in TEST_FILE_GLOBS)
 
 
@@ -1204,9 +1281,14 @@ def _is_stripped(path: Path, *, at_root: bool) -> bool:
 
 
 def _copy_file(entry: Path, target: Path, rel: str, *, log: _CopyLog | None) -> None:
-    """Copy one file; with a ``log`` (code-only mode) strip its comments."""
+    """Copy one file; with a ``log`` (code-only mode) strip its comments.
+
+    Code-only mode leaves binary files out: they are build or run output.
+    """
     data = entry.read_bytes()
-    if log is not None and b"\0" not in data:
+    if log is not None and b"\0" in data:
+        return
+    if log is not None:
         try:
             text = data.decode("utf-8")
             stripped = strip_source(entry.name, text)
@@ -1226,6 +1308,7 @@ def _copy_clean(
     root: Path,
     log: _CopyLog,
     code_only: bool,
+    keep: tuple[str, ...] | None,
     at_root: bool = True,
 ) -> None:
     """Copy ``source`` into ``dest`` while skipping stripped names.
@@ -1236,6 +1319,8 @@ def _copy_clean(
         root: Submission root, used to name skipped entries.
         log: Receives skipped symlinks and files that could not be stripped.
         code_only: Also drop tests and notes and strip comments.
+        keep: In code-only mode, globs of the only files to copy; None keeps
+            every file that is not dropped.
         at_root: True for the submission root, where build folders are removed.
 
     Returns:
@@ -1264,9 +1349,21 @@ def _copy_clean(
         target = dest / entry.name
         if entry.is_dir():
             _copy_clean(
-                entry, target, root=root, log=log, code_only=code_only, at_root=False
+                entry,
+                target,
+                root=root,
+                log=log,
+                code_only=code_only,
+                keep=keep,
+                at_root=False,
             )
-        else:
+            if code_only and not any(target.iterdir()):
+                target.rmdir()
+        elif (
+            not code_only
+            or keep is None
+            or any(PurePosixPath(rel.as_posix()).full_match(g) for g in keep)
+        ):
             _copy_file(entry, target, rel.as_posix(), log=log if code_only else None)
 
 
@@ -1304,6 +1401,30 @@ def scan_leaks(folder: Path) -> list[str]:
     return found
 
 
+def _copy_sides(
+    sources: dict[str, Path],
+    folders: dict[str, Path],
+    *,
+    code_only: bool,
+    keep: tuple[str, ...] | None,
+) -> dict[str, _CopyLog]:
+    """Replace each side's folder with a fresh copy; return what was skipped."""
+    logs: dict[str, _CopyLog] = {}
+    for side, dest in folders.items():
+        if dest.exists():
+            shutil.rmtree(dest)
+        logs[side] = _CopyLog([], [])
+        _copy_clean(
+            sources[side],
+            dest,
+            root=sources[side],
+            log=logs[side],
+            code_only=code_only,
+            keep=keep,
+        )
+    return logs
+
+
 def blind_pair(
     baseline: Path,
     treatment: Path,
@@ -1312,6 +1433,7 @@ def blind_pair(
     seed: int,
     out_dir: Path,
     strip_mode: str = "standard",
+    keep: tuple[str, ...] | None = None,
 ) -> dict[str, object]:
     """Build the blinded ``A/`` and ``B/`` folders and the sealed mapping.
 
@@ -1322,6 +1444,13 @@ def blind_pair(
         seed: Run seed.
         out_dir: Output folder; receives ``A/``, ``B/`` and the mapping.
         strip_mode: ``standard`` or ``code-only`` (see the module docstring).
+        keep: In code-only mode, globs of the only files to copy, usually the
+            task's graded files.
+
+    A file that cannot be stripped safely puts both sides in ``standard``
+    mode, so the two are always treated alike; the mapping then has
+    ``strip_mode`` ``standard``, ``requested_strip_mode`` ``code-only``, and
+    the ``strip_errors``.
 
     Returns:
         The mapping that was written to ``out_dir/sealed-mapping.json``.
@@ -1342,31 +1471,24 @@ def blind_pair(
     sides = assign_sides(pair_id, seed)
     sources = {"baseline": baseline, "treatment": treatment}
     out_dir.mkdir(parents=True, exist_ok=True)
-    leaks: dict[str, list[str]] = {}
-    logs: dict[str, _CopyLog] = {}
-    for side in ("A", "B"):
-        dest = out_dir / side
-        if dest.exists():
-            shutil.rmtree(dest)
-        source = sources[sides[side]]
-        logs[side] = _CopyLog([], [])
-        _copy_clean(
-            source,
-            dest,
-            root=source,
-            log=logs[side],
-            code_only=strip_mode == "code-only",
-        )
-        leaks[side] = scan_leaks(dest)
+    folders = {side: out_dir / side for side in ("A", "B")}
+    sides_sources = {side: sources[sides[side]] for side in folders}
+    used = strip_mode
+    logs = _copy_sides(sides_sources, folders, code_only=used == "code-only", keep=keep)
+    errors = {side: log.strip_errors for side, log in logs.items()}
+    if any(errors.values()):
+        used = "standard"
+        logs = _copy_sides(sides_sources, folders, code_only=False, keep=None)
     mapping: dict[str, object] = {
         "pair_id": pair_id,
         "seed": seed,
         "A": sides["A"],
         "B": sides["B"],
-        "strip_mode": strip_mode,
-        "leaks": leaks,
+        "strip_mode": used,
+        "requested_strip_mode": strip_mode,
+        "leaks": {side: scan_leaks(folder) for side, folder in folders.items()},
         "skipped_symlinks": {side: log.skipped for side, log in logs.items()},
-        "strip_errors": {side: log.strip_errors for side, log in logs.items()},
+        "strip_errors": errors,
     }
     (out_dir / MAPPING_NAME).write_text(
         json.dumps(mapping, indent=2, sort_keys=True) + "\n", encoding="utf-8"

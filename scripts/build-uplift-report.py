@@ -18,10 +18,12 @@ count only pairs in the uplift: a ``BLOCKED``, missing, or mismatched arm
 leaves the pair out, and so does a leak, whether ``review-pairs.py`` wrote a
 ``LEAK`` record or only the sealed mapping lists it; each leaking pair is
 listed once, counted per arm. A pair blinded with ``--strip-mode code-only``
-had its tests removed, so its ``tests`` scores are not counted. When auditors
-name the protocol side in more than 70% of guesses and a one-sided binomial
-test gives p < 0.05, the report warns that the blinding failed and the rubric
-scores are confounded.
+had its tests removed, so its ``tests`` scores are not counted. Only the last
+review of each pair and role counts, and only if it saw the files that are
+sealed now (``blind_id``); the last record of a repeated arm counts too. When
+auditors name the protocol side in more than 70% of guesses and a one-sided
+binomial test over the pairs whose auditors agree gives p < 0.05, the report
+warns that the blinding failed and the rubric scores are confounded.
 Runtime and KPI comparisons use only pairs where both arms passed ``G4``, and
 each measurement's median over its repeats. Total spend adds builder usage
 from ``records.jsonl`` (a trial with unknown cost is charged
@@ -228,8 +230,9 @@ def _split_pairs(
             )
             continue
         if arm in grouped[(model, task, pair_id)]:
-            excluded.append((f"{pair_id} ({model}) {arm}", "duplicate record"))
-            continue
+            excluded.append(
+                (f"{pair_id} ({model}) {arm}", "duplicate record; the last counts")
+            )
         grouped[(model, task, pair_id)][arm] = record
     eligible: dict[PairKey, dict[str, Record]] = {}
     for key in sorted(grouped):
@@ -648,6 +651,23 @@ def _mappings(sealed: list[Record]) -> dict[str, dict[str, str]]:
     }
 
 
+def _current_reviews(reviews: list[Record], sealed: list[Record]) -> list[Record]:
+    """Keep each pair and role's last review, if it saw what is sealed now."""
+    sealed_ids = {_str(row.get("pair_id")): row.get("blind_id") for row in sealed}
+    latest = {(_str(r.get("pair_id")), _str(r.get("role"))): r for r in reviews}
+    return [
+        row
+        for (pair_id, _), row in latest.items()
+        if pair_id not in sealed_ids or row.get("blind_id") == sealed_ids[pair_id]
+    ]
+
+
+def _latest_arms(records: list[Record]) -> list[Record]:
+    """Return the last record of every model, task, pair, and arm."""
+    names = ("model_id", "task_id", "pair_id", "arm")
+    return list({tuple(_str(r.get(n)) for n in names): r for r in records}.values())
+
+
 def _leak_pairs(
     reviews: list[Record], sealed: list[Record] | None = None
 ) -> dict[str, dict[str, list[str]]]:
@@ -873,7 +893,7 @@ def _guess_section(
         if key in tally:
             lines.append(f"- {key}: {_pct(tally[key][0], tally[key][1])}")
     lines += ["", "Near 50% means the blinding held.", ""]
-    warning = _confounded_warning(*tally["all"])
+    warning = _confounded_warning(*_guess_tally(reviews, mappings))
     return [*lines, f"> {warning}", ""] if warning else lines
 
 
@@ -904,38 +924,52 @@ def binomial_p(right: int, total: int) -> float:
     return tail / (1 << total)
 
 
-def _confounded_warning(right: int, total: int) -> str:
+def _confounded_warning(
+    right: int, total: int, pair_right: int, pair_total: int
+) -> str:
     """Return the blinding-failure warning, or an empty string.
 
     The warning is given when auditors named the protocol side in more than
-    70% of guesses and that is unlikely by chance (one-sided binomial
-    p < 0.05).
+    70% of guesses and that is unlikely by chance. Two auditors of one pair
+    see the same files, so they are not two trials: the one-sided binomial
+    test (p < 0.05) counts each pair whose auditors agree once.
     """
     if total <= 0:
         return ""
-    p_value = binomial_p(right, total)
+    p_value = binomial_p(pair_right, pair_total)
     if right / total <= CONFOUNDED_ACCURACY or p_value >= CONFOUNDED_P:
         return ""
     return (
         f"WARNING: BLINDING CONFOUNDED. Auditors named the protocol side in "
-        f"{_pct(right, total)} of guesses (one-sided binomial p = {p_value:.4f} "
-        f"< {CONFOUNDED_P}). They could tell the arms apart, so the rubric scores "
-        "may reflect the arm rather than the code; treat them as confounded."
+        f"{_pct(right, total)} of guesses, and in {pair_right} of the "
+        f"{pair_total} pair(s) where they agreed (one-sided binomial "
+        f"p = {p_value:.4f} < {CONFOUNDED_P}). They could tell the arms apart, "
+        "so the rubric scores may reflect the arm rather than the code; treat "
+        "them as confounded."
     )
 
 
 def _guess_tally(
     reviews: list[Record], mappings: dict[str, dict[str, str]]
-) -> tuple[int, int]:
-    """Return ``(guesses naming the protocol side, all guesses)``."""
-    right = total = 0
+) -> tuple[int, int, int, int]:
+    """Count guesses, and pairs whose auditors all guessed the same arm.
+
+    Returns:
+        ``(guesses naming the protocol side, all guesses, agreeing pairs that
+        named it, all agreeing pairs)``.
+    """
+    guesses: dict[str, list[str]] = defaultdict(list)
     for review in _ok_reviews(reviews, AUDITOR_ROLES):
+        pair_id = _str(review.get("pair_id"))
         side = _str(_dict(review.get("guess")).get("side"))
-        arm = mappings.get(_str(review.get("pair_id")), {}).get(side)
+        arm = mappings.get(pair_id, {}).get(side)
         if arm in ARMS:
-            total += 1
-            right += 1 if arm == "treatment" else 0
-    return right, total
+            guesses[pair_id].append(str(arm))
+    named = [arm == "treatment" for arms in guesses.values() for arm in arms]
+    agreed = [
+        arms[0] == "treatment" for arms in guesses.values() if len(set(arms)) == 1
+    ]
+    return sum(named), len(named), sum(agreed), len(agreed)
 
 
 def _severity_key(severity: str) -> tuple[int, str]:
@@ -1418,9 +1452,9 @@ def _limits(
         if unmapped
         else ["None."]
     )
-    lines += ["", "### Files shown unstripped in code-only blinding", ""]
-    unstripped = _strip_errors(sealed)
-    lines += [f"- {entry}" for entry in unstripped] if unstripped else ["None."]
+    lines += ["", "### Why code-only blinding fell back to standard", ""]
+    reasons = _strip_errors(sealed)
+    lines += [f"- {entry}" for entry in reasons] if reasons else ["None."]
     return [*lines, ""]
 
 
@@ -1441,13 +1475,26 @@ def _strip_mode_line(sealed: list[Record]) -> str:
         if CODE_ONLY in modes
         else ""
     )
+    fell_back = sum(
+        row.get("requested_strip_mode") == CODE_ONLY
+        and row.get("strip_mode") != CODE_ONLY
+        for row in sealed
+    )
+    if fell_back:
+        note += (
+            f"; code-only was asked for but {fell_back} pair(s) fell back to "
+            "standard on both sides (reasons below)"
+        )
     return f"- Blinding strip mode: {', '.join(parts)}{note}."
 
 
 def _strip_errors(sealed: list[Record]) -> list[str]:
-    """List files code-only blinding could not strip, per pair and side."""
+    """List why pairs fell back: unstrippable files or changed behaviour."""
     found: list[str] = []
     for row in sealed:
+        problems = row.get("strip_fallback")
+        for problem in problems if isinstance(problems, list) else []:
+            found.append(f"{_str(row.get('pair_id'))}: {problem}")
         errors = _dict(row.get("strip_errors"))
         for side in ("A", "B"):
             items = errors.get(side)
@@ -1578,8 +1625,8 @@ def build_report(
     _spend.require_run_dirs(earlier_dirs)
     records = _read_jsonl(run_dir / "records.jsonl")
     measurements = _read_jsonl(run_dir / "measurements.jsonl")
-    reviews = _read_jsonl(run_dir / "reviews.jsonl")
     sealed = _load_sealed(run_dir)
+    reviews = _current_reviews(_read_jsonl(run_dir / "reviews.jsonl"), sealed)
     mappings = _mappings(sealed)
     eligible, excluded = _split_pairs(records)
     lines = [f"# Protocol Uplift Report: {run_dir.name}", ""]
@@ -1609,7 +1656,9 @@ def build_report(
     # (BLOCKED, missing, or mismatched arm) is not a fair comparison: none of
     # their reviews count.
     leak_ids = set(_leak_pairs(reviews, sealed))
-    blocked_ids = {_str(r.get("pair_id")) for r in records if _is_blocked(r)}
+    blocked_ids = {
+        _str(r.get("pair_id")) for r in _latest_arms(records) if _is_blocked(r)
+    }
     paired_ids = {key[2] for key in eligible} - blocked_ids
     reviewed = [r for r in reviews if _str(r.get("pair_id")) in paired_ids - leak_ids]
     unpaired_reviews = {_str(r.get("pair_id")) for r in reviews} - paired_ids - leak_ids
