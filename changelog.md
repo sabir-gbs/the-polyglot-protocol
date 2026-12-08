@@ -15,6 +15,10 @@ task noted under known limits, and adds eight eval tasks.
   grader, measure step, trials, suites and stripped-copy check now stop unless
   `POLYGLOT_ALLOW_UNJAILED=1`; the eval Docker image sets it. On a host without
   bubblewrap, including macOS, set it only inside a disposable container or VM.
+- A run directory from someone else can no longer reach outside itself: a
+  `task_id` must be a plain name, stored review paths and the run's own links
+  must stay inside it, reviewers get no links, and a `task.json` path with `..`
+  or a leading `/` stops grading.
 
 ### Known limits
 

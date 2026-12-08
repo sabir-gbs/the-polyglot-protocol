@@ -18,9 +18,15 @@ Run directories written before this layout keep their folders: the ``find_*``
 helpers fall back to the old ``workspaces/<task>/<pair>/<arm>/`` and
 ``blind/<pair>/`` paths when only those exist.
 
+A run directory may come from someone else, so nothing stored in it, a path
+or a link, may lead the scripts outside it (``path_in_run``,
+``refuse_outward_links``). Links a builder left inside its kept workspace are
+the exception: the readers of workspaces skip links.
+
 This module is imported by the scripts above; it has no command line.
 """
 
+import os
 import re
 from collections.abc import Iterable
 from pathlib import Path
@@ -125,6 +131,68 @@ def legacy_owner(
     return without.pop() if len(without) == 1 else None
 
 
+def _inside(run_dir: Path, path: Path) -> bool:
+    """Return whether ``path``, with every link followed, is in ``run_dir``."""
+    return path.resolve().is_relative_to(run_dir.resolve())
+
+
+def path_in_run(run_dir: Path, stored: str) -> Path:
+    """Return a path read from a run's records, if it stays in the run.
+
+    Args:
+        run_dir: Run directory.
+        stored: Path as recorded, relative to ``run_dir``.
+
+    Returns:
+        ``run_dir / stored``.
+
+    Raises:
+        RuntimeError: If it leads outside the run directory.
+
+    Time complexity:
+        O(L) for the path length.
+
+    Space complexity:
+        O(L).
+    """
+    path = run_dir / stored
+    if not _inside(run_dir, path):
+        msg = f"stored path {stored!r} points outside the run directory"
+        raise RuntimeError(msg)
+    return path
+
+
+def refuse_outward_links(run_dir: Path) -> None:
+    """Refuse a run whose own files or folders link outside it.
+
+    Checks every entry at the top of the run and everything under ``blind/``
+    and ``reviews/``: the places the scripts write to and send to reviewers.
+
+    Args:
+        run_dir: Run directory.
+
+    Returns:
+        None.
+
+    Raises:
+        ValueError: If one of those entries is a link out of the run.
+
+    Time complexity:
+        O(E) for E entries checked.
+
+    Space complexity:
+        O(E).
+    """
+    entries = list(run_dir.iterdir()) if run_dir.is_dir() else []
+    for part in (BLIND_DIR, REVIEWS_DIR):
+        for folder, dirnames, filenames in os.walk(run_dir / part):
+            entries += [Path(folder) / name for name in (*dirnames, *filenames)]
+    for entry in entries:
+        if entry.is_symlink() and not _inside(run_dir, entry):
+            msg = f"{entry} links outside the run directory"
+            raise ValueError(msg)
+
+
 def find_workspace(
     run_dir: Path,
     model_id: str,
@@ -151,20 +219,23 @@ def find_workspace(
         otherwise the old path.
 
     Raises:
-        None.
+        ValueError: If a link makes the folder lie outside the run directory.
 
     Time complexity:
-        O(L) plus two ``stat`` calls.
+        O(L) plus a few ``stat`` calls.
 
     Space complexity:
         O(L).
     """
     root = run_dir / WORKSPACES_DIR
-    current = workspace_dir(root, model_id, task_id, pair_id, arm)
+    found = workspace_dir(root, model_id, task_id, pair_id, arm)
     legacy = root / task_id / pair_id / arm
-    if current.is_dir() or not legacy_allowed or not _is_child_dir(root, legacy):
-        return current
-    return legacy
+    if not found.is_dir() and legacy_allowed and _is_child_dir(root, legacy):
+        found = legacy
+    if found.exists() and not _inside(run_dir, found):
+        msg = f"{found} lies outside the run directory"
+        raise ValueError(msg)
+    return found
 
 
 def pair_dir(root: Path, model_id: str, pair_id: str) -> Path:

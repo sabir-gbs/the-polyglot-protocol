@@ -1100,8 +1100,9 @@ def _check_trial_record(record: object, where: str) -> None:
     """Require the fields a measurement row is keyed by.
 
     Raises:
-        ValueError: If ``task_id`` or ``pair_id`` is missing or blank, or
-            ``seed`` is not an integer or null.
+        ValueError: If ``task_id`` or ``pair_id`` is missing or blank,
+            ``task_id`` is not a plain folder name, or ``seed`` is not an
+            integer or null.
     """
     if not isinstance(record, dict):
         msg = f"{where}: not a JSON object"
@@ -1111,6 +1112,10 @@ def _check_trial_record(record: object, where: str) -> None:
         if not isinstance(value, str) or not value.strip():
             msg = f"{where}: needs a non-empty {key}"
             raise ValueError(msg)
+    task_id = str(record["task_id"])
+    if _paths.safe_dir_slug(task_id) != task_id:
+        msg = f"{where}: unsafe task_id {task_id!r}"
+        raise ValueError(msg)
     seed = record.get("seed")
     if isinstance(seed, bool) or not isinstance(seed, int | None):
         msg = f"{where}: seed must be an integer or null, got {seed!r}"
@@ -1153,6 +1158,7 @@ def measure_run_dir(
     seen = set(done or ())
     text = (run_dir / "records.jsonl").read_text(encoding="utf-8")
     records = [json.loads(line) for line in text.splitlines() if line.strip()]
+    _paths.refuse_outward_links(run_dir)
     # Check every row first, so a bad one stops the run before any work.
     for number, record in enumerate(records, start=1):
         _check_trial_record(record, f"{run_dir / 'records.jsonl'} record {number}")

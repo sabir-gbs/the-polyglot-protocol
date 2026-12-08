@@ -1126,6 +1126,23 @@ def _overlay_directory(src: Path, dst: Path) -> None:
             shutil.copy2(item, target)
 
 
+def _task_paths(manifest: dict[str, object], key: str) -> list[str]:
+    """Return the manifest's ``key`` paths or globs.
+
+    Raises:
+        ValueError: If one is absolute or holds ``..``, so it could name a
+            file outside the folder it is joined to.
+    """
+    raw = manifest.get(key, [])
+    names = [str(name) for name in raw] if isinstance(raw, list) else []
+    for name in names:
+        path = PurePosixPath(name)
+        if path.is_absolute() or ".." in path.parts:
+            msg = f"unsafe path in task.json: {name!r}"
+            raise ValueError(msg)
+    return names
+
+
 def _restore_locked_files(
     scaffold_dir: Path, stage: Path, locked_files: list[str]
 ) -> None:
@@ -1835,17 +1852,14 @@ def grade_submission(
     scaffold_dir = task_dir / "scaffold"
     hidden_dir = task_dir / "hidden-tests"
 
-    raw_locked = manifest.get("locked_files", [])
-    locked_files = [str(f) for f in raw_locked] if isinstance(raw_locked, list) else []
+    locked_files = _task_paths(manifest, "locked_files")
+    source_globs = _task_paths(manifest, "source_globs")
+    required_files = _task_paths(manifest, "required_files")
     is_full_workspace = arm not in {"reference", "faulty"}
     tamper_issues = detect_locked_file_tampering(
         scaffold_dir, submission_dir, locked_files, require_present=is_full_workspace
     )
     hidden_rel_paths = _list_relative_files(hidden_dir)
-    raw_globs = manifest.get("source_globs", [])
-    source_globs = [str(g) for g in raw_globs] if isinstance(raw_globs, list) else []
-    raw_req = manifest.get("required_files", [])
-    required_files = [str(f) for f in raw_req] if isinstance(raw_req, list) else []
     graded_files, ignored_files = collect_submission_files(
         submission_dir, required_files, source_globs
     )
