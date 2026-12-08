@@ -251,58 +251,33 @@ def current_git_sha(root: Path = ROOT) -> str:
 
 
 HIDDEN_NONCE_ENV = "POLYGLOT_HIDDEN_NONCE"
-# A caller's own Cargo folders are read-only in the jail, so no gate gets them.
-CARGO_FOLDER_ENV = frozenset(
-    {"CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"}
-)
-SECRET_ENV_NAME_RE = re.compile(
-    r"KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE", re.IGNORECASE
-)
-SECRET_ENV_PREFIXES: tuple[str, ...] = (
-    "ANTHROPIC_",
-    "OPENAI_",
-    "AWS_",
-    "AZURE_",
-    "GOOGLE_",
-    "GEMINI_",
-    "GH_",
-    "GITHUB_",
-    "HF_",
-)
-
-
-def is_secret_env_name(name: str) -> bool:
-    """Return True when an environment variable name looks like a credential.
-
-    Args:
-        name: Environment variable name.
-
-    Returns:
-        True for credential-like names that must never reach submission code.
-
-    Raises:
-        None.
-
-    Time complexity:
-        O(N), where N is the length of ``name``.
-
-    Space complexity:
-        O(1).
-    """
-    upper = name.upper()
-    return upper.startswith(SECRET_ENV_PREFIXES) or bool(
-        SECRET_ENV_NAME_RE.search(name)
-    )
+# The host variables a gate command gets, besides ``LC_*``: the shell basics,
+# where toolchains live, and the one test database a task asks for. Submitted
+# code can print whatever it sees into gate evidence, which goes back to the
+# builder and into saved records, so nothing else passes. Cargo's build folder
+# settings are left out too, so cargo builds inside the stage.
+GATE_ENV_NAMES: frozenset[str] = frozenset(
+    {
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TMPDIR", "TZ",
+        "LANG", "LANGUAGE", "CC", "CXX", "LD_LIBRARY_PATH", "PKG_CONFIG_PATH",
+        "CARGO_HOME", "CARGO_NET_OFFLINE", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN",
+        "CGO_ENABLED", "GOCACHE", "GOFLAGS", "GOMODCACHE", "GOPATH", "GOROOT",
+        "GOTOOLCHAIN", "JAVA_HOME", "NODE_OPTIONS", "NODE_PATH", "VIRTUAL_ENV",
+        "PYTHONUNBUFFERED", "UV_PYTHON_INSTALL_DIR", "NUGET_PACKAGES",
+        "DOTNET_ROOT", "DOTNET_CLI_HOME", "DOTNET_CLI_TELEMETRY_OPTOUT",
+        "DOTNET_NOLOGO", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE",
+        "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "TEST_DATABASE_URL",
+    }
+)  # fmt: skip
 
 
 def _build_env(root: Path) -> dict[str, str]:
-    """Build a credential-free subprocess environment with repo ``.venv/bin``.
+    """Build the gate subprocess environment, with repo ``.venv/bin`` first.
 
-    Untrusted submission code runs inside every gate, so credential-like
-    variables (API keys, tokens, passwords) are removed. The hidden-test nonce
+    Untrusted submission code runs inside every gate, so only
+    ``GATE_ENV_NAMES`` and ``LC_*`` come from the host. The hidden-test nonce
     never goes into any environment: the hidden ``G4`` phase gets it on
-    standard input (see ``_evaluate_tests_gate``). The ``CARGO_FOLDER_ENV``
-    settings are removed too, so cargo builds inside the stage.
+    standard input (see ``_evaluate_tests_gate``).
 
     Args:
         root: Repository root containing optional ``.venv/bin``.
@@ -322,9 +297,7 @@ def _build_env(root: Path) -> dict[str, str]:
     env = {
         name: value
         for name, value in os.environ.items()
-        if not is_secret_env_name(name)
-        and name != HIDDEN_NONCE_ENV
-        and name not in CARGO_FOLDER_ENV
+        if name in GATE_ENV_NAMES or name.startswith("LC_")
     }
     venv_bin = root / ".venv" / "bin"
     if venv_bin.is_dir():

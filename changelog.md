@@ -19,6 +19,9 @@ task noted under known limits, and adds eight eval tasks.
   `task_id` must be a plain name, stored review paths and the run's own links
   must stay inside it, reviewers get no links, and a `task.json` path with `..`
   or a leading `/` stops grading.
+- Gate commands get only listed host variables. The old filter dropped names
+  that looked like keys, so `DATABASE_URL`, `DOCKER_HOST` and the like reached
+  submitted code, and from there gate evidence, the builder and saved records.
 
 ### Known limits
 

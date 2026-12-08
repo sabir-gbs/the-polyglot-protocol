@@ -176,10 +176,10 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   `POLYGLOT_ALLOW_UNJAILED=1` lets them run unjailed (the harness warns and the
   field is `false`); do that only in a disposable container or VM, as the eval
   Docker image does, because submissions can then read its files and processes.
-- **Credential scrubbing**: gate subprocesses receive the host environment
-  minus credential-like variables (names containing `KEY`, `TOKEN`, `SECRET`,
-  `PASSWORD`, `CREDENTIAL`, `AUTH`, `COOKIE`, or prefixed `ANTHROPIC_`,
-  `OPENAI_`, `AWS_`, `AZURE_`, `GOOGLE_`, `GEMINI_`, `GH_`, `GITHUB_`, `HF_`).
+- **Gate environment**: gate subprocesses receive only listed host variables
+  (`GATE_ENV_NAMES` in `scripts/grade-eval.py`, and `LC_*`): shell basics,
+  toolchain locations, and `TEST_DATABASE_URL` for the Postgres task. API keys,
+  tokens and other URLs never reach submitted code or its output.
 - **Trial tamper check**: `scripts/run-trial.py` fingerprints the task
   directory (including `node_modules` and symlink targets), `scripts/`, and
   `evals/task-inventory.json` before the agent runs and after every attempt;

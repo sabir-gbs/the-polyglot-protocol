@@ -179,6 +179,47 @@ def test_gate_environment_strips_credentials(
     assert rec["gates"]["G1_build"]["status"] == "PASS", rec["gates"]["G1_build"]
 
 
+PRIVATE_NAMES = (
+    "DATABASE_URL",
+    "REDIS_URL",
+    "SENTRY_DSN",
+    "MYSQL_PWD",
+    "DB_PASS",
+    "PIP_INDEX_URL",
+    "SLACK_WEBHOOK_URL",
+    "CI_JOB_JWT",
+    "DOCKER_HOST",
+    "KUBECONFIG",
+    "SOMETHING_NOBODY_LISTED",
+    "POLYGLOT_ALLOW_UNJAILED",
+)
+
+
+def test_gate_commands_get_only_listed_variables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in PRIVATE_NAMES:
+        monkeypatch.setenv(name, f"private-{name.lower()}")
+
+    result = grader._run_shell_gate("env", tmp_path, grader._build_env(REPO_ROOT))
+
+    assert result["status"] == "PASS", result["evidence"]
+    assert "private-" not in result["evidence"]
+    assert "PATH=" in result["evidence"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["HOME", "CC", "GOFLAGS", "DOTNET_ROOT", "NUGET_PACKAGES", "JAVA_HOME", "LC_ALL"],
+)
+def test_gate_commands_keep_toolchain_settings(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(name, "kept-value")
+
+    assert grader._build_env(REPO_ROOT)[name] == "kept-value"
+
+
 FLOAT_RULE = [{"pattern": r"\bfloat\s*\(", "reason": "no float"}]
 STRCPY_RULE = [{"pattern": r"\bstrcpy\s*\(", "reason": "no strcpy"}]
 EVAL_RULE = [{"pattern": r"\beval\s*\(", "reason": "no eval"}]
