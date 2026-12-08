@@ -141,9 +141,10 @@ If you have to ask for these things manually, you need a protocol.
   red-first tests, real entrypoint runs, and a three-mutant probe so code that
   compiles also gives the right output
 - `docs/languages/`: individualized guidance for **24 languages, runtimes, and
-  frameworks** — **14 Tier-1 2026 priority cards** (with small-model failure
-  traps, idiomatic Bad-vs-Good code patterns, runnable verification gates, and
-  a strict `<= 260`-line compact limit) + 10 Tier-2 guides
+  frameworks** — **14 Tier-1 2026 priority cards** and 10 Tier-2 cards, each
+  with small-model failure traps, idiomatic Bad-vs-Good code patterns, an
+  edge-case checklist, a runnable verification gate, and a strict
+  `<= 260`-line compact limit
 - `docs/languages/universal-guardrails.md`: shared test-first, refactoring,
   senior decision, final guardrail, and LLM coding guardrail standards
 - `docs/languages/<language>/readme.md`: human-readable quality,

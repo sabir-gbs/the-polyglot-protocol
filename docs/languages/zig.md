@@ -31,6 +31,50 @@ contracts, and target assumptions. Comment comptime behavior, ownership,
 sentinel and alignment assumptions, error-set intent, and FFI boundaries. Avoid
 comments that restate simple declarations.
 
+## Small-Model Failure Traps
+
+| Trap | Why It Fails | Exact Fix |
+|---|---|---|
+| `catch unreachable` on input errors | Panics in safe builds, undefined behavior in `ReleaseFast` | `try`, or handle the error |
+| An allocation with no `errdefer` | Leaks when a later step fails | `errdefer allocator.free(buffer)` |
+| `std.ArrayList(T).init(allocator)` | Removed from the standard library | `var list: std.ArrayList(T) = .empty;` and pass the allocator |
+| Returning a slice of a local array | Dangling pointer | Allocate, or fill a caller's buffer |
+| `@intCast` on an outside value | Panics or undefined behavior when it does not fit | `std.math.cast`, which returns `null` |
+
+## Idiomatic Code Patterns
+
+```zig
+// BAD: leaks on the error path and crashes on bad input
+fn badParse(allocator: std.mem.Allocator, text: []const u8) ![]u32 {
+    const out = try allocator.alloc(u32, 1);
+    out[0] = std.fmt.parseInt(u32, text, 10) catch unreachable;
+    return out;
+}
+```
+
+GOOD:
+
+```zig
+const std = @import("std");
+
+/// Parses comma-separated numbers; the caller frees the result. Empty text
+/// is an error.
+fn parseList(allocator: std.mem.Allocator, text: []const u8) ![]u32 {
+    var out: std.ArrayList(u32) = .empty;
+    errdefer out.deinit(allocator);
+    var parts = std.mem.splitScalar(u8, text, ',');
+    while (parts.next()) |part| {
+        try out.append(allocator, try std.fmt.parseInt(u32, part, 10));
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+test "bad input frees everything" {
+    const result = parseList(std.testing.allocator, "1,x");
+    try std.testing.expectError(error.InvalidCharacter, result);
+}
+```
+
 ## Best Practice Examples
 
 - Bad: allocate without documenting ownership. Good: pass allocators explicitly,
@@ -74,6 +118,31 @@ hidden allocation.
 ## Concurrency Parallelism And Hardware Acceleration
 
 Use threads, event loops, atomics, and async patterns only with explicit ownership, allocator strategy, cancellation, and shutdown behavior. Bound worker queues and avoid hidden allocation. Use SIMD, GPU APIs, or accelerators only after profiling and when transfer and setup costs are justified. Test races, memory safety, and platform-specific paths.
+
+## Edge-Case Checklist
+
+Add these rows to the edge-case matrix in
+`docs/workflow/edge-case-protocol.md`. Each names an input to test and the
+runtime bug it catches.
+
+- An empty slice, one item, and an index equal to `len`.
+- `len - 1` on an empty slice overflows `usize`.
+- Out of memory at each allocation: use
+  `std.testing.checkAllAllocationFailures`.
+- `ReleaseFast` removes safety checks: also test `-O ReleaseSafe` and keep
+  checks explicit.
+- A C boundary needs `[:0]const u8`, not a plain slice.
+- Other targets change byte order, `usize` width, and path separators.
+
+## Verification Gate
+
+Run all applicable gates (if `GATES.md` exists, it replaces this section):
+
+```sh
+zig fmt --check .
+zig build
+zig build test
+```
 
 ## Universal Guardrails
 

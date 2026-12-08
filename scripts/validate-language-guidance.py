@@ -126,11 +126,14 @@ def load_expected_eval_tasks(root: Path = ROOT) -> frozenset[str]:
 
 EXPECTED_EVAL_TASKS: frozenset[str] = load_expected_eval_tasks(ROOT)
 
-MAX_TIER_1_LINES = 260
-MIN_TRAP_ROWS = 3
+MAX_CARD_LINES = 260
+MIN_TRAP_ROWS = 4
 MIN_EDGE_CASE_ITEMS = 5
 FENCED_BLOCK_PATTERN = re.compile(r"```[^\n]*\n(.*?)```", re.DOTALL)
-PLACEHOLDER_ELLIPSIS_PATTERN = re.compile(r"(?:^|\s)\.\.\.(?:\s|$)")
+# A bare ellipsis, a made-up path, or an angle-bracket slot.
+PLACEHOLDER_PATTERN = re.compile(
+    r"(?:^|\s)\.\.\.(?:\s|$)|path/to/|<[A-Za-z][A-Za-z0-9_-]*>"
+)
 
 REQUIRED_LANGUAGE_SECTIONS: tuple[str, ...] = (
     "## Tooling",
@@ -145,7 +148,7 @@ REQUIRED_LANGUAGE_SECTIONS: tuple[str, ...] = (
     "## Universal Guardrails",
 )
 
-REQUIRED_TIER_1_SECTIONS: tuple[str, ...] = (
+REQUIRED_CARD_SECTIONS: tuple[str, ...] = (
     "## Small-Model Failure Traps",
     "## Idiomatic Code Patterns",
     "## Edge-Case Checklist",
@@ -389,9 +392,9 @@ def _check_verification_gate_body(name: str, gate_body: str) -> list[str]:
             if not stripped or stripped.startswith("#"):
                 continue
             executable_lines.append(stripped)
-            if PLACEHOLDER_ELLIPSIS_PATTERN.search(stripped):
+            if PLACEHOLDER_PATTERN.search(stripped):
                 errors.append(
-                    f"{name}: Verification Gate contains placeholder ellipsis: "
+                    f"{name}: Verification Gate contains a placeholder or ellipsis: "
                     f"{stripped!r}"
                 )
 
@@ -430,20 +433,20 @@ def _check_edge_case_body(name: str, edge_body: str) -> list[str]:
     return []
 
 
-def check_tier_1_card(
+def check_card_sections(
     name: str,
     text: str,
     sections: dict[str, list[str]],
 ) -> list[str]:
-    """Enforce scoped small-model sections and compact line limit on a Tier-1 card.
+    """Enforce scoped small-model sections and the compact line limit on a card.
 
     Args:
         name: Language card filename (e.g., ``python.md``).
-        text: Full UTF-8 contents of the Tier-1 card.
+        text: Full UTF-8 contents of the card.
         sections: Pre-parsed ``## `` section bodies.
 
     Returns:
-        List of Tier-1 contract violations for ``name``.
+        List of card contract violations for ``name``.
 
     Raises:
         None.
@@ -456,13 +459,13 @@ def check_tier_1_card(
     """
     errors: list[str] = []
     line_count = len(text.splitlines())
-    if line_count > MAX_TIER_1_LINES:
+    if line_count > MAX_CARD_LINES:
         errors.append(
-            f"{name}: exceeds Tier-1 compact line limit "
-            f"({line_count} > {MAX_TIER_1_LINES} lines)"
+            f"{name}: exceeds the compact line limit "
+            f"({line_count} > {MAX_CARD_LINES} lines)"
         )
 
-    for section in REQUIRED_TIER_1_SECTIONS:
+    for section in REQUIRED_CARD_SECTIONS:
         count = len(sections.get(section, []))
         if count != 1:
             errors.append(f"{name}: expected one {section!r}, found {count}")
@@ -502,7 +505,7 @@ def check_tier_1_card(
 
 
 def _check_single_language_file(name: str, path: Path) -> list[str]:
-    """Validate required sections, guardrail link, and Tier-1 rules for one guide.
+    """Validate required sections, guardrail link, and card rules for one guide.
 
     Args:
         name: Filename under ``docs/languages``.
@@ -529,13 +532,12 @@ def _check_single_language_file(name: str, path: Path) -> list[str]:
             errors.append(f"{name}: expected one {section!r}, found {count}")
     if "universal-guardrails.md" not in text:
         errors.append(f"{name}: missing reference to 'universal-guardrails.md'")
-    if name in TIER_1_FILES:
-        errors.extend(check_tier_1_card(name, text, sections))
+    errors.extend(check_card_sections(name, text, sections))
     return errors
 
 
 def check_language_files(lang_dir: Path) -> list[str]:
-    """Validate naming, headings, sections, Tier-1 limits, and guardrail links.
+    """Validate naming, headings, sections, card limits, and guardrail links.
 
     Args:
         lang_dir: Path to ``docs/languages``.
@@ -623,7 +625,7 @@ def _validate_manifest_gates(task_id: str, raw_gates: object) -> list[str]:
         if applicable and (
             not isinstance(cmd, str)
             or not cmd.strip()
-            or PLACEHOLDER_ELLIPSIS_PATTERN.search(cmd)
+            or PLACEHOLDER_PATTERN.search(cmd)
         ):
             errors.append(
                 f"eval task {task_id}: invalid/placeholder command in {gate_name}"

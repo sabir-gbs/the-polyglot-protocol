@@ -107,7 +107,7 @@ def test_tier_1_line_budget_is_enforced(tmp_path: Path) -> None:
     py_path.write_text(bloated, encoding="utf-8")
 
     errors: list[str] = vlg.validate_language_guidance(tmp_path)
-    assert any("exceeds Tier-1 compact line limit" in err for err in errors)
+    assert any("exceeds the compact line limit" in err for err in errors)
 
 
 def test_tier_1_missing_small_model_sections_are_reported(tmp_path: Path) -> None:
@@ -232,3 +232,68 @@ def test_measure_task_without_bench_files_is_reported(tmp_path: Path) -> None:
     assert vlg._validate_eval_task_package(REPO_ROOT, name, task)[0] == expected
     (task / "bench" / "empty").mkdir(parents=True)
     assert vlg._validate_eval_task_package(REPO_ROOT, name, task)[0] == expected
+
+
+TIER_2 = sorted(vlg.TIER_2_FILES)
+
+
+def _card_errors(tmp_path: Path, name: str, old: str, new: str) -> list[str]:
+    shutil.copytree(REPO_ROOT / "docs", tmp_path / "docs")
+    card = tmp_path / "docs" / "languages" / name
+    text = card.read_text(encoding="utf-8")
+    assert old in text, (name, old)
+    card.write_text(text.replace(old, new, 1), encoding="utf-8")
+    errors: list[str] = vlg.validate_language_guidance(tmp_path)
+    return [error for error in errors if error.startswith(f"{name}:")]
+
+
+@pytest.mark.parametrize("name", TIER_2)
+def test_every_tier_2_card_has_the_small_model_sections(name: str) -> None:
+    text = (REPO_ROOT / "docs" / "languages" / name).read_text(encoding="utf-8")
+    sections = vlg.parse_h2_sections(text)
+    for section in vlg.REQUIRED_CARD_SECTIONS:
+        assert len(sections.get(section, [])) == 1, section
+    assert vlg.check_card_sections(name, text, sections) == []
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "message"),
+    [
+        ("## Edge-Case Checklist", "## Edge Notes", "expected one"),
+        ("git ls-files -z '*.rb'", "ruby -c path/to/file.rb", "placeholder"),
+        ("git ls-files -z '*.rb'", "ruby -c <file>", "placeholder"),
+    ],
+)
+def test_tier_2_cards_are_held_to_the_card_contract(
+    tmp_path: Path, old: str, new: str, message: str
+) -> None:
+    errors = _card_errors(tmp_path, "ruby.md", old, new)
+    assert any(message in error for error in errors), errors
+
+
+def test_card_line_limit_covers_tier_2(tmp_path: Path) -> None:
+    padding = "\n" * 261 + "## Tooling"
+    errors = _card_errors(tmp_path, "zig.md", "## Tooling", padding)
+    assert any("compact line limit" in error for error in errors), errors
+
+
+def test_trap_table_needs_four_rows(tmp_path: Path) -> None:
+    shutil.copytree(REPO_ROOT / "docs", tmp_path / "docs")
+    card = tmp_path / "docs" / "languages" / "go.md"
+    head, rest = card.read_text(encoding="utf-8").split("|---|---|---|\n", 1)
+    rows, tail = rest.split("\n\n", 1)
+    kept = "\n".join(rows.splitlines()[:3])
+    card.write_text(f"{head}|---|---|---|\n{kept}\n\n{tail}", encoding="utf-8")
+    errors = vlg.validate_language_guidance(tmp_path)
+    assert any("go.md" in error and "4 rows" in error for error in errors), errors
+
+
+def test_edge_case_checklists_are_not_copied_between_cards() -> None:
+    seen: dict[str, str] = {}
+    for name in sorted(vlg.LANGUAGE_FILES):
+        text = (REPO_ROOT / "docs" / "languages" / name).read_text(encoding="utf-8")
+        body = vlg.parse_h2_sections(text)["## Edge-Case Checklist"][0]
+        for line in body.splitlines():
+            if line.startswith("- "):
+                assert line not in seen, (line, seen[line], name)
+                seen[line] = name

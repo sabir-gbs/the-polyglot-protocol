@@ -169,6 +169,10 @@ remediation PRD.
   submission), and a `measure` task needs a `bench/`. The container pins
   Node.js 26.14.0, Go 1.27.4 and Rust 1.100.1 to match the language baselines,
   and checks a published checksum for every download.
+- `HIGH-10`: the ten Tier-2 cards have the four sections the workflow tells a
+  builder to read: failure traps, bad and good code, an edge-case checklist and
+  a verification gate. The validator holds all 24 cards to that contract (at
+  least four traps, no placeholder commands, at most 260 lines).
 
 ## Unreleased: protocol uplift benchmark
 
