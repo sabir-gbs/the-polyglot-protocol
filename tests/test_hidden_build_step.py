@@ -126,7 +126,7 @@ def test_rust_build_step_finds_the_test_binary(
     gate = manifest["gates"]["G4_tests"]
     env = {"PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "LAYOUT": layout}
     if moved:
-        # A caller's own settings reach the gates.
+        # The step pins its folders itself, whatever the environment says.
         env["CARGO_TARGET_DIR"] = str(tmp_path / "elsewhere")
         env["CARGO_BUILD_BUILD_DIR"] = str(tmp_path / "elsewhere-build")
     for command in (gate["hidden_build_command"], gate["command"]):
@@ -140,6 +140,18 @@ def test_rust_build_step_finds_the_test_binary(
         )
         assert done.returncode == 0, done.stderr
     assert done.stdout.startswith("hidden_"), done.stdout
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"],
+)
+def test_a_callers_cargo_folder_does_not_reach_the_gates(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str
+) -> None:
+    # The jail is read-only outside the stage, so a cargo gate would fail there.
+    monkeypatch.setenv(name, str(tmp_path / "elsewhere"))
+    assert name not in grader._build_env(REPO_ROOT)
 
 
 C_TASKS = sorted(

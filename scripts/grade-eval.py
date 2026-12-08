@@ -251,6 +251,10 @@ def current_git_sha(root: Path = ROOT) -> str:
 
 
 HIDDEN_NONCE_ENV = "POLYGLOT_HIDDEN_NONCE"
+# A caller's own Cargo folders are read-only in the jail, so no gate gets them.
+CARGO_FOLDER_ENV = frozenset(
+    {"CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"}
+)
 SECRET_ENV_NAME_RE = re.compile(
     r"KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE", re.IGNORECASE
 )
@@ -297,7 +301,8 @@ def _build_env(root: Path) -> dict[str, str]:
     Untrusted submission code runs inside every gate, so credential-like
     variables (API keys, tokens, passwords) are removed. The hidden-test nonce
     never goes into any environment: the hidden ``G4`` phase gets it on
-    standard input (see ``_evaluate_tests_gate``).
+    standard input (see ``_evaluate_tests_gate``). The ``CARGO_FOLDER_ENV``
+    settings are removed too, so cargo builds inside the stage.
 
     Args:
         root: Repository root containing optional ``.venv/bin``.
@@ -317,7 +322,9 @@ def _build_env(root: Path) -> dict[str, str]:
     env = {
         name: value
         for name, value in os.environ.items()
-        if not is_secret_env_name(name) and name != HIDDEN_NONCE_ENV
+        if not is_secret_env_name(name)
+        and name != HIDDEN_NONCE_ENV
+        and name not in CARGO_FOLDER_ENV
     }
     venv_bin = root / ".venv" / "bin"
     if venv_bin.is_dir():

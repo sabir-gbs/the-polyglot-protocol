@@ -287,6 +287,9 @@ task noted under known limits, and adds eight eval tasks.
 - Fifth release review, for regressions only: a C or C++ solution that exported
   a variable of its own API failed the symbol check, and a caller's
   `CARGO_TARGET_DIR` made every Rust hidden build fail. Both are fixed.
+- Sixth release review, of those fixes: a caller's Cargo folder settings could
+  still fail the other Rust gates, which are read-only outside their stage. No
+  gate receives them now.
 
 ## Unreleased: protocol uplift benchmark
 
