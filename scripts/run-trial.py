@@ -630,8 +630,9 @@ def build_bwrap_sandbox_cmd(
 ) -> list[str]:
     """Wrap ``inner_cmd`` so the builder cannot see the repository.
 
-    The kernel keyring calls are refused (see ``jail.keyring_filter``), so a
-    builder cannot read the caller's keys.
+    The kernel keyring calls are refused (see ``jail.syscall_filter``) and the
+    key listings in ``/proc`` are blank, so a builder cannot read the caller's
+    keys.
 
     The host root is mounted read-only, then the paths from
     ``jail.masked_paths`` are replaced by empty tmpfs mounts, so
@@ -667,6 +668,7 @@ def build_bwrap_sandbox_cmd(
         "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
         "--unshare-pid", "--unshare-ipc", "--die-with-parent", "--new-session",
     ]  # fmt: skip
+    cmd += jail.blank_key_listings()
     for path in masked:
         cmd += ["--tmpfs", str(path)]
     ro_dirs = [d.resolve() for d in [root / ".venv", *read_only_mounts] if d.is_dir()]

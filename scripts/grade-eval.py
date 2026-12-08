@@ -1239,9 +1239,12 @@ def _evaluate_tests_gate(
     Phase 1 runs ``builder_command`` (the builder's own tests) with no nonce in
     a staging copy that has no hidden tests, so it cannot read them. Phase 2
     always runs next, in a fresh staging copy made after phase 1 ended (so
-    phase 1 cannot rewrite hidden tests or plant build output), and gets the
-    nonce only on standard input. The gate passes when both phases exit 0 and
-    the hidden phase printed ``HIDDEN_OK <nonce>``.
+    phase 1 cannot rewrite hidden tests or plant build output). It first runs
+    ``hidden_build_command``, if the task has one, with no standard input: a
+    compiler can open files by name, so nothing may be compiled while the nonce
+    can be read. Then ``command`` runs the tests and gets the nonce on standard
+    input. The gate passes when every step exits 0 and the tests printed
+    ``HIDDEN_OK <nonce>``.
 
     Args:
         spec: The ``G4_tests`` block of ``task.json``.
@@ -1254,13 +1257,13 @@ def _evaluate_tests_gate(
 
     Returns:
         The combined ``G4_tests`` result, and the hidden phase's own result
-        (None when the gate could not run).
+        (the build step's, if that failed; None when the gate could not run).
 
     Raises:
         OSError: If the hidden staging copy cannot be created.
 
     Time complexity:
-        O(T), dominated by the two commands.
+        O(T), dominated by the commands.
 
     Space complexity:
         O(O) for captured output O.
@@ -1281,24 +1284,45 @@ def _evaluate_tests_gate(
             read_only=read_only,
             timeout_seconds=timeout,
         )
-    hidden = _run_shell_gate(
-        command,
-        make_hidden_stage(),
-        env,
-        root=root,
-        read_only=read_only,
-        timeout_seconds=timeout,
-        required_token=f"HIDDEN_OK {nonce}",
-        stdout_sink=stdout_sink,
-        stdin_text=f"{nonce}\n",
-    )
+    build_command = str(spec.get("hidden_build_command", "")).strip()
+    hidden_stage = make_hidden_stage()
+    built: GateResult | None = None
+    if build_command:
+        built = _run_shell_gate(
+            build_command,
+            hidden_stage,
+            env,
+            root=root,
+            read_only=read_only,
+            timeout_seconds=timeout,
+        )
+    if built is not None and built["status"] != "PASS":
+        hidden = built
+    else:
+        hidden = _run_shell_gate(
+            command,
+            hidden_stage,
+            env,
+            root=root,
+            read_only=read_only,
+            timeout_seconds=timeout,
+            required_token=f"HIDDEN_OK {nonce}",
+            stdout_sink=stdout_sink,
+            stdin_text=f"{nonce}\n",
+        )
     if builder is None:
         return hidden, hidden
     both_passed = builder["status"] == "PASS" and hidden["status"] == "PASS"
     failed = hidden if builder["status"] == "PASS" else builder
     combined = GateResult(
         status="PASS" if both_passed else "FAIL",
-        command=f"builder tests: {builder_command}\nhidden tests: {command}",
+        command="\n".join(
+            [
+                f"builder tests: {builder_command}",
+                *([f"hidden build: {build_command}"] if build_command else []),
+                f"hidden tests: {command}",
+            ]
+        ),
         exit_code=0 if both_passed else failed["exit_code"],
         evidence=_clip_evidence(
             f"builder tests ({builder['status']}): {builder['evidence']}\n"
@@ -1831,7 +1855,15 @@ def grade_submission(
         return stage
 
     with tempfile.TemporaryDirectory(prefix="polyglot-grade-") as tmp:
-        stage = make_stage(Path(tmp), "workspace")
+
+        def fresh_stage(*, with_hidden: bool) -> Path:
+            parent = Path(tempfile.mkdtemp(dir=tmp))
+            return make_stage(parent, "workspace", with_hidden=with_hidden)
+
+        # G1-G3 can run the submission's own code, so only a gate that needs the
+        # hidden tests gets a copy that has them.
+        stage = fresh_stage(with_hidden=False)
+        stage_with_hidden = fresh_stage(with_hidden=True)
 
         raw_gates = manifest.get("gates", {})
         gates_spec = raw_gates if isinstance(raw_gates, dict) else {}
@@ -1843,18 +1875,21 @@ def grade_submission(
         for gate_name in ("G1_build", "G2_lint", "G3_types_sanitizers"):
             raw_spec = gates_spec.get(gate_name, {})
             spec = raw_spec if isinstance(raw_spec, dict) else {}
+            needs_hidden = spec.get("needs_hidden_tests") is True
             results[gate_name] = _evaluate_command_gate(
-                spec, stage, env, root=root, read_only=deps
+                spec,
+                stage_with_hidden if needs_hidden else stage,
+                env,
+                root=root,
+                read_only=deps,
             )
         raw_g4 = gates_spec.get("G4_tests", {})
         g4_spec = raw_g4 if isinstance(raw_g4, dict) else {}
         g4_result, hidden_result = _evaluate_tests_gate(
             g4_spec,
             stage,
-            lambda: make_stage(
-                Path(tempfile.mkdtemp(dir=tmp)), "workspace", with_hidden=False
-            ),
-            lambda: make_stage(Path(tempfile.mkdtemp(dir=tmp)), "workspace"),
+            lambda: fresh_stage(with_hidden=False),
+            lambda: fresh_stage(with_hidden=True),
             env,
             nonce,
             g4_stdout,
@@ -1877,11 +1912,13 @@ def grade_submission(
             if isinstance(raw_banned, list)
             else []
         )
+        # Nothing ran in this copy, so no gate could have rewritten a source.
+        as_submitted = fresh_stage(with_hidden=True)
         results["G5_safety"] = evaluate_safety_gate(
-            stage, source_globs, banned, excluded_rel_paths=hidden_rel_paths
+            as_submitted, source_globs, banned, excluded_rel_paths=hidden_rel_paths
         )
         results["G6_hygiene"] = evaluate_hygiene_gate(
-            stage,
+            as_submitted,
             required_files,
             source_globs,
             tamper_issues,

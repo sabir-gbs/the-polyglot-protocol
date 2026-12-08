@@ -19,6 +19,8 @@ task noted under known limits, and adds eight eval tasks.
 - Zig has no eval task. The Bash, PHP and Ruby tasks have no type-check gate, and
   the eval image's PHP and Ruby are older than their cards' baselines.
 - The harness has run on Linux only, and the grading jail exposes no GPU.
+- A measured program that ignores `SIGCHLD` hides its children's CPU time and
+  memory from the figures.
 
 ### Changes
 
@@ -269,6 +271,14 @@ task noted under known limits, and adds eight eval tasks.
   `hidden-tests/`. Task `15`'s benchmark is a non-dumpable Python harness (its
   binary could write the timing), work left to an orphaned process now counts
   in CPU and memory, and `25` accepts `ANALYZE` in `index.sql`.
+- Third release review: on compiled tasks the compiler could read the nonce off
+  the gate shell's standard input, so a faulty C submission passed `G4`. Hidden
+  tests are now built by a step that gets no nonce. The keyring change had also
+  left `SIGPIPE` ignored in every sandbox, which broke shell pipelines; the
+  sandboxes now pass on default signals and an unchanged environment, blank the
+  key listings and refuse `cachestat`. `G1`–`G3` run without `hidden-tests/`
+  unless they need them, `G5` and `G6` scan an unexecuted copy, and task `15`'s
+  benchmark times output that a child writes after the binary exits.
 
 ## Unreleased: protocol uplift benchmark
 

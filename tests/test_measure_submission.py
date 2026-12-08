@@ -1129,6 +1129,47 @@ def test_process_tree_without_proc_is_the_root_alone(
         child.wait()
 
 
+# Hands the work to a child and exits at once. Given a results file, it swaps
+# it for a FIFO, which a reader opens only after the clock has stopped.
+LATE_TEXTDIFF = """\
+#!/bin/sh
+emit() {
+    echo '--- a'
+    echo '+++ b'
+    i=0
+    while [ $i -lt 400 ]; do echo '+x'; i=$((i+1)); done
+}
+if [ -f bench/diff.out ]; then
+    rm bench/diff.out
+    mkfifo bench/diff.out
+    (sleep 2; emit > bench/diff.out) > /dev/null &
+else
+    (sleep 2; emit) &
+fi
+exit 1
+"""
+
+
+def test_diff_bench_times_work_a_child_finishes_later(tmp_path: Path) -> None:
+    bench = REPO_ROOT / "evals" / "tasks" / "15-rust-text-diff" / "bench"
+    shutil.copytree(bench, tmp_path / "bench")
+    binary = tmp_path / "target" / "release" / "textdiff"
+    binary.parent.mkdir(parents=True)
+    binary.write_text(LATE_TEXTDIFF, encoding="utf-8")
+    binary.chmod(0o755)
+    done = subprocess.run(
+        [sys.executable, "-I", "bench/run-diff.py"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    (timing,) = [x for x in done.stdout.splitlines() if x.startswith("KPI diff_ms ")]
+    assert float(timing.split()[2]) >= 1900, done.stdout
+
+
 def test_diff_bench_runs_without_gnu_date(tmp_path: Path) -> None:
     bench = REPO_ROOT / "evals" / "tasks" / "15-rust-text-diff" / "bench"
     shutil.copytree(bench, tmp_path / "bench")

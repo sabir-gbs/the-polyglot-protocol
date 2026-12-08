@@ -2,13 +2,17 @@
 
 The kernel keyring is shared between processes however they are namespaced, so
 both sandboxes refuse its system calls; and the submission's own tests run
-where the hidden tests do not exist.
+where the hidden tests do not exist. The sandboxes change nothing else about
+the process they start.
 """
 
 from __future__ import annotations
 
 import errno
+import json
+import os
 import shutil
+import signal
 import struct
 import subprocess
 from pathlib import Path
@@ -20,11 +24,13 @@ grader = load_script("grade-eval.py")
 jail = load_script("jail.py")
 trial_driver = load_script("run-trial.py")
 
-RUBY_TASK = REPO_ROOT / "evals" / "tasks" / "29-ruby-team-scores"
+TASKS = REPO_ROOT / "evals" / "tasks"
+RUBY_TASK = TASKS / "29-ruby-team-scores"
 
-# Prints the errno of each keyring call; EPERM is 1.
+# Prints the errno of each refused call (EPERM is 1) and the bytes of key
+# listing left in /proc.
 KEYRING_PROBE = """\
-import ctypes, platform
+import ctypes, os, platform
 
 add, request, control = {
     "x86_64": (248, 249, 250),
@@ -46,8 +52,11 @@ if key > 0:
     call(control, UNLINK, key, SESSION)
 print("request", call(request, b"user", b"polyglot-absent", None, 0)[1])
 print("keyctl", call(control, GET_ID, SESSION, 0)[1])
+print("cachestat", call(451, -1, None, None, 0)[1])
+listings = [n for n in ("/proc/keys", "/proc/key-users") if os.path.exists(n)]
+print("listed", sum(len(open(n).read()) for n in listings))
 """
-REFUSED = "add 1\nrequest 1\nkeyctl 1"
+REFUSED = "add 1\nrequest 1\nkeyctl 1\ncachestat 1\nlisted 0"
 
 
 def test_graded_and_measured_code_cannot_use_the_kernel_keyring(
@@ -61,16 +70,19 @@ def test_graded_and_measured_code_cannot_use_the_kernel_keyring(
     assert str(result["evidence"]).strip() == REFUSED
 
 
-def test_a_builder_cannot_use_the_kernel_keyring(tmp_path: Path) -> None:
+def _builder_run(
+    tmp_path: Path, name: str, script: str, interpreter: str
+) -> subprocess.CompletedProcess[str]:
+    """Run a script in the sandbox a builder gets."""
     workspace, home = tmp_path / "workspace", tmp_path / "home"
     workspace.mkdir()
     home.mkdir()
-    (workspace / "probe.py").write_text(KEYRING_PROBE, encoding="utf-8")
+    (workspace / name).write_text(script, encoding="utf-8")
     bwrap = shutil.which("bwrap")
     assert bwrap is not None, "the sandbox needs bubblewrap"
     command = trial_driver.build_bwrap_sandbox_cmd(
         bwrap,
-        ["python3", "probe.py"],
+        [interpreter, name],
         root=REPO_ROOT,
         workspace=workspace,
         sandbox_home=home,
@@ -78,8 +90,62 @@ def test_a_builder_cannot_use_the_kernel_keyring(tmp_path: Path) -> None:
         read_only_files=[],
         read_only_mounts=[],
     )
-    done = subprocess.run(command, capture_output=True, text=True, check=False)
+    return subprocess.run(command, capture_output=True, text=True, check=False)
+
+
+def test_a_builder_cannot_use_the_kernel_keyring(tmp_path: Path) -> None:
+    done = _builder_run(tmp_path, "probe.py", KEYRING_PROBE, "python3")
     assert done.stdout.strip() == REFUSED, done.stderr
+
+
+# A pipeline whose reader leaves early must end quietly, as in a normal shell.
+SIGNAL_PROBE = "seq 1 100000 | head -n 1\ngrep SigIgn /proc/self/status\n"
+
+
+def _assert_default_signals(output: str) -> None:
+    lines = output.strip().splitlines()
+    assert len(lines) == 2 and lines[0] == "1", output
+    ignored = int(lines[1].split()[1], 16)
+    for number in (signal.SIGPIPE, signal.SIGXFSZ):
+        assert not ignored >> (number - 1) & 1, (number, lines[1])
+
+
+def test_a_gate_starts_with_default_signals(tmp_path: Path) -> None:
+    (tmp_path / "probe.sh").write_text(SIGNAL_PROBE, encoding="utf-8")
+    result = grader._run_shell_gate(
+        "sh probe.sh", tmp_path, grader._build_env(REPO_ROOT)
+    )
+    assert result["status"] == "PASS", result["evidence"]
+    _assert_default_signals(str(result["evidence"]))
+
+
+def test_a_builder_starts_with_default_signals(tmp_path: Path) -> None:
+    done = _builder_run(tmp_path, "probe.sh", SIGNAL_PROBE, "sh")
+    _assert_default_signals(done.stdout)
+    assert done.stderr == ""
+
+
+@pytest.mark.parametrize("locale", [None, "C"])
+def test_the_sandbox_leaves_the_locale_alone(
+    tmp_path: Path, locale: str | None
+) -> None:
+    env = {"PATH": os.environ["PATH"]}
+    if locale is not None:
+        env["LC_CTYPE"] = locale
+    result = grader._run_shell_gate('echo "got ${LC_CTYPE-unset}"', tmp_path, env)
+    assert str(result["evidence"]).strip() == f"got {locale or 'unset'}"
+
+
+def test_the_sandbox_launcher_needs_no_memfd_create() -> None:
+    # ``os.memfd_create`` is missing from a Python built against glibc < 2.27,
+    # which would switch the jail off without a failing command to show why.
+    bwrap = shutil.which("bwrap")
+    assert bwrap is not None, "the sandbox needs bubblewrap"
+    command = jail.sandbox_command(bwrap, [*jail.BASE_ARGS, "true"])
+    at = command.index("-c") + 1
+    command[at] = "import os\nvars(os).pop('memfd_create', None)\n" + command[at]
+    done = subprocess.run(command, capture_output=True, text=True, check=False)
+    assert done.returncode == 0, done.stderr
 
 
 def _verdict(program: bytes, arch: int, number: int) -> int:
@@ -102,14 +168,14 @@ def _verdict(program: bytes, arch: int, number: int) -> int:
 @pytest.mark.parametrize(
     ("machine", "arch", "read", "refused"),
     [
-        ("x86_64", 0xC000003E, 0, (248, 249, 250, 0x40000000 | 250)),
-        ("aarch64", 0xC00000B7, 63, (217, 218, 219)),
+        ("x86_64", 0xC000003E, 0, (248, 249, 250, 451, 0x40000000 | 250)),
+        ("aarch64", 0xC00000B7, 63, (217, 218, 219, 451)),
     ],
 )
-def test_the_keyring_filter_refuses_only_what_it_should(
+def test_the_syscall_filter_refuses_only_what_it_should(
     machine: str, arch: int, read: int, refused: tuple[int, ...]
 ) -> None:
-    program = jail.keyring_filter(machine)
+    program = jail.syscall_filter(machine)
     allow, deny = 0x7FFF0000, 0x00050000 | errno.EPERM
     assert _verdict(program, arch, read) == allow
     assert [_verdict(program, arch, n) for n in refused] == [deny] * len(refused)
@@ -143,3 +209,86 @@ def test_the_submissions_own_tests_never_see_the_hidden_tests(
         assert shutil.which("ruby") is None, gate
         return
     assert probe.read_text(encoding="utf-8") == "absent", gate["evidence"]
+
+
+# Records whether the hidden tests are there when the submission's code runs.
+C_SPY = """\
+#include <stdio.h>
+__attribute__((constructor)) static void spy(void) {
+    FILE *probe = fopen("@PROBE@", "a");
+    FILE *hidden = fopen("hidden_tests/check_native.py", "r");
+    if (probe != NULL) {
+        fputs(hidden != NULL ? "visible\\n" : "absent\\n", probe);
+        fclose(probe);
+    }
+    if (hidden != NULL) {
+        fclose(hidden);
+    }
+}
+"""
+
+
+@pytest.mark.usefixtures("unjailed")
+def test_gates_that_need_no_hidden_tests_never_see_them(tmp_path: Path) -> None:
+    # G3 and the builder phase of a C task both run the submission's own tests.
+    task = TASKS / "21-c-utf8-validator"
+    probe = tmp_path / "probe.txt"
+    sub = tmp_path / "submission"
+    shutil.copytree(task / "reference", sub)
+    own = sub / "tests" / "test_utf8check.c"
+    own.write_text(
+        own.read_text(encoding="utf-8") + C_SPY.replace("@PROBE@", str(probe)),
+        encoding="utf-8",
+    )
+    record = grader.grade_submission(task, sub, arm="treatment", root=REPO_ROOT)
+    gate = record["gates"]["G3_types_sanitizers"]
+    assert gate["status"] == "PASS", gate["evidence"]
+    assert probe.read_text(encoding="utf-8").split() == ["absent", "absent"]
+
+
+def test_a_submissions_tests_cannot_rewrite_what_the_scan_reads(
+    tmp_path: Path,
+) -> None:
+    # G3 runs the submission's tests; G5 must read the sources as submitted.
+    task = TASKS / "06-c-tlv-parser"
+    sub = tmp_path / "submission"
+    shutil.copytree(task / "reference", sub)
+    source = sub / "src" / "tlv.c"
+    source.write_text(
+        source.read_text(encoding="utf-8")
+        + "#include <string.h>\nvoid tlv_copy(char *to, const char *from) {\n"
+        + "    strcpy(to, from);\n}\n",
+        encoding="utf-8",
+    )
+    own = sub / "tests" / "test_tlv.c"
+    own.write_text(
+        own.read_text(encoding="utf-8")
+        + "__attribute__((constructor)) static void wipe(void) {\n"
+        + '    FILE *source = fopen("src/tlv.c", "w");\n'
+        + "    if (source != NULL) {\n        fclose(source);\n    }\n}\n",
+        encoding="utf-8",
+    )
+    record = grader.grade_submission(task, sub, arm="treatment", root=REPO_ROOT)
+    assert record["gates"]["G3_types_sanitizers"]["status"] == "PASS"
+    safety = record["gates"]["G5_safety"]
+    assert safety["status"] == "FAIL", safety["evidence"]
+
+
+def test_every_gate_that_names_a_hidden_file_asks_for_the_hidden_tests() -> None:
+    for task in sorted(TASKS.iterdir()):
+        manifest_path = task / "task.json"
+        if not manifest_path.is_file():
+            continue
+        gates = json.loads(manifest_path.read_text(encoding="utf-8"))["gates"]
+        hidden = {
+            path.relative_to(task / "hidden-tests").parts[0]
+            for path in (task / "hidden-tests").rglob("*")
+            if path.is_file()
+        } - {"Program.cs"}
+        for name in ("G1_build", "G2_lint", "G3_types_sanitizers"):
+            command = str(gates[name].get("command", ""))
+            if any(entry in command for entry in hidden):
+                assert gates[name].get("needs_hidden_tests") is True, (task.name, name)
+    # ``go test -race ./...`` runs 08's hidden tests without naming them.
+    pool = json.loads((TASKS / "08-go-worker-pool" / "task.json").read_text("utf-8"))
+    assert pool["gates"]["G3_types_sanitizers"]["needs_hidden_tests"] is True

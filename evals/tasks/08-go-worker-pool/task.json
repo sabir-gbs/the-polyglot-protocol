@@ -58,6 +58,7 @@
     },
     "G3_types_sanitizers": {
       "applicable": true,
+      "needs_hidden_tests": true,
       "required_tools": [
         "go",
         "gcc"
@@ -70,7 +71,8 @@
         "go"
       ],
       "builder_command": "go test -v -count=1 -skip \"^TestHidden\" ./...",
-      "command": "find . -name \"*_test.go\" ! -name \"hidden_*_test.go\" -delete && go test -c -o hidden.test . </dev/null && exec ./hidden.test -test.v -test.count=1"
+      "hidden_build_command": "find . -name \"*_test.go\" ! -name \"hidden_*_test.go\" -delete && go test -c -o hidden.test .",
+      "command": "exec ./hidden.test -test.v -test.count=1"
     }
   }
 }

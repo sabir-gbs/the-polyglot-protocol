@@ -70,7 +70,8 @@
         "dotnet-sdk>=10"
       ],
       "builder_command": "dotnet build MoneyEval.csproj -warnaserror",
-      "command": "dotnet build MoneyEval.csproj -warnaserror </dev/null && exec dotnet bin/Debug/net10.0/MoneyEval.dll"
+      "hidden_build_command": "dotnet build MoneyEval.csproj -warnaserror",
+      "command": "exec dotnet bin/Debug/net10.0/MoneyEval.dll"
     }
   }
 }

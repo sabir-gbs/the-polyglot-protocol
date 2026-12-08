@@ -48,6 +48,7 @@
     },
     "G2_lint": {
       "applicable": true,
+      "needs_hidden_tests": true,
       "required_tools": [
         "python3"
       ],
@@ -55,6 +56,7 @@
     },
     "G3_types_sanitizers": {
       "applicable": true,
+      "needs_hidden_tests": true,
       "required_tools": [
         "python3"
       ],

@@ -65,7 +65,8 @@
         "cargo"
       ],
       "builder_command": "if [ -f src/lib.rs ]; then lib=--lib; else lib=; fi; cargo test $lib --bins --test public_cli",
-      "command": "cargo test --no-run --test hidden_diff </dev/null && exec cargo test --quiet --test hidden_diff -- --nocapture --test-threads=1",
+      "hidden_build_command": "cargo test --no-run --test hidden_diff && cp \"$(find target -type f -perm -u+x -name 'hidden_diff-*')\" hidden.test",
+      "command": "exec ./hidden.test --quiet --nocapture --test-threads=1",
       "expected_edge_cases": 27,
       "timeout_seconds": 300
     }

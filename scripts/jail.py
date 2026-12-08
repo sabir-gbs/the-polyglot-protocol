@@ -4,8 +4,10 @@ Graded and measured commands run untrusted code. Inside the jail the
 repository, the home folder, temporary folders, and ``/run`` are empty, there
 is no network, and a new process namespace hides every host process and ends
 background ones with the command. Only the named folders come back. The kernel
-keyring calls are refused, because keyrings are not namespaced and would carry
-data from one run to the next (and show the caller's own keys).
+keyring calls are refused and the key listings in ``/proc`` are blank, because
+keyrings are not namespaced and would carry data from one run to the next (and
+show the caller's own keys). ``cachestat`` is refused too: it reports what an
+earlier run left in the shared page cache.
 
 Where bubblewrap cannot start (for example inside the eval Docker image),
 callers run the command as is and record that it was not jailed.
@@ -46,27 +48,40 @@ BASE_ARGS: tuple[str, ...] = (
     "--unshare-pid", "--unshare-ipc", "--unshare-net",
     "--die-with-parent", "--new-session",
 )  # fmt: skip
-# Per machine: audit architecture, then add_key, request_key and keyctl.
-KEYRING_CALLS: dict[str, tuple[int, int, int, int]] = {
-    "x86_64": (0xC000003E, 248, 249, 250),
-    "aarch64": (0xC00000B7, 217, 218, 219),
+# Per machine: audit architecture, then add_key, request_key, keyctl, cachestat.
+REFUSED_CALLS: dict[str, tuple[int, ...]] = {
+    "x86_64": (0xC000003E, 248, 249, 250, 451),
+    "aarch64": (0xC00000B7, 217, 218, 219, 451),
 }
 X32_SYSCALL_BIT = 0x40000000
 # Classic BPF: load a word, jump if equal or at least, return a verdict.
 BPF_LOAD, BPF_EQUAL, BPF_AT_LEAST, BPF_RETURN = 0x20, 0x15, 0x35, 0x06
 SECCOMP_ALLOW, SECCOMP_ERRNO = 0x7FFF0000, 0x00050000
-# Puts the filter in a memory file and hands its descriptor to bwrap.
+# Files that list the keys without a system call the filter would see.
+KEY_LISTINGS: tuple[str, ...] = ("/proc/keys", "/proc/key-users")
+# Hands the filter to bwrap through a pipe (it is far smaller than the buffer).
+# Python ignores two signals and may set LC_CTYPE as it starts, so both are put
+# back: the command gets the signals and environment this process was given.
 SECCOMP_LAUNCHER = """
-import os, sys
-fd = os.memfd_create("seccomp", 0)
-os.write(fd, bytes.fromhex(sys.argv[1]))
-os.lseek(fd, 0, 0)
-os.execv(sys.argv[2], [sys.argv[2], "--seccomp", str(fd), *sys.argv[3:]])
+import os, signal, sys
+reader, writer = os.pipe()
+os.write(writer, bytes.fromhex(sys.argv[1]))
+os.close(writer)
+os.set_inheritable(reader, True)
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+with open("/proc/self/environ", "rb") as given:
+    pairs = [entry.partition(b"=") for entry in given.read().split(b"\\0") if entry]
+os.execve(
+    sys.argv[2],
+    [sys.argv[2], "--seccomp", str(reader), *sys.argv[3:]],
+    {name: value for name, _, value in pairs},
+)
 """
 
 
-def keyring_filter(machine: str) -> bytes | None:
-    """Return a seccomp program that refuses the kernel keyring calls.
+def syscall_filter(machine: str) -> bytes | None:
+    """Return a seccomp program that refuses the calls in ``REFUSED_CALLS``.
 
     Calls made for another architecture (32-bit or x32) are refused as well,
     because their numbers differ; such programs cannot run in a sandbox.
@@ -87,7 +102,7 @@ def keyring_filter(machine: str) -> bytes | None:
     Space complexity:
         O(1).
     """
-    calls = KEYRING_CALLS.get(machine)
+    calls = REFUSED_CALLS.get(machine)
     if calls is None:
         return None
     arch, *numbers = calls
@@ -106,7 +121,7 @@ def keyring_filter(machine: str) -> bytes | None:
 
 
 def sandbox_command(bwrap: str, args: list[str]) -> list[str]:
-    """Return the command that runs ``bwrap`` with the keyring calls refused.
+    """Return the command that runs ``bwrap`` with ``REFUSED_CALLS`` refused.
 
     Args:
         bwrap: Path of the ``bwrap`` executable.
@@ -125,10 +140,20 @@ def sandbox_command(bwrap: str, args: list[str]) -> list[str]:
     Space complexity:
         O(A).
     """
-    program = keyring_filter(platform.machine())
+    program = syscall_filter(platform.machine())
     if program is None:
         return [bwrap, *args]
     return [sys.executable, "-I", "-c", SECCOMP_LAUNCHER, program.hex(), bwrap, *args]
+
+
+def blank_key_listings() -> list[str]:
+    """Return mounts, after ``--proc``, that leave ``KEY_LISTINGS`` empty."""
+    return [
+        argument
+        for path in KEY_LISTINGS
+        if Path(path).exists()
+        for argument in ("--dev-bind", "/dev/null", path)
+    ]
 
 
 def masked_paths(root: Path) -> list[Path]:
@@ -272,7 +297,7 @@ def wrap(
     if bwrap is None:
         return argv
     masked = masked_paths(root)
-    cmd = [*BASE_ARGS]
+    cmd = [*BASE_ARGS, *blank_key_listings()]
     for path in masked:
         cmd += ["--tmpfs", str(path)]
     shared = [

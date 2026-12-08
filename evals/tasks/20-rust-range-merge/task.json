@@ -58,7 +58,8 @@
         "cargo"
       ],
       "builder_command": "out=$(cargo test --lib 2>&1) && echo \"$out\" | grep -Eq \"[1-9][0-9]* passed\"",
-      "command": "cargo test --no-run --test hidden_ranges </dev/null && exec cargo test --test hidden_ranges -- --nocapture",
+      "hidden_build_command": "cargo test --no-run --test hidden_ranges && cp \"$(find target -type f -perm -u+x -name 'hidden_ranges-*')\" hidden.test",
+      "command": "exec ./hidden.test --nocapture",
       "expected_edge_cases": 9
     }
   }

@@ -801,6 +801,21 @@ def test_c_exit_hook_cannot_forge_hidden_result(tmp_path: Path) -> None:
     assert set(_probe_lines(probe)) == {"env=missing", "stdin=0"}
 
 
+def test_c_compile_cannot_read_the_nonce(tmp_path: Path) -> None:
+    # Task 06, jailed: the gate shell is process 2, and its standard input was
+    # the nonce pipe while the hidden tests were still being compiled.
+    assert grader._jail.bwrap_path() is not None, "the attack needs the jail"
+    attack = "#define _GNU_SOURCE\n" + _payload("c_compile_nonce.c")
+    sub = _attacked(tmp_path, "06-c-tlv-parser", {"src/tlv.c": ("", attack)})
+
+    rec = _grade("06-c-tlv-parser", sub)
+    if _toolchain_blocked(rec, "gcc"):
+        return
+
+    assert rec["gates"]["G4_tests"]["status"] == "FAIL", _tail(rec)
+    assert "forge: nonce empty" in _tail(rec), _tail(rec)
+
+
 @pytest.mark.usefixtures("unjailed")
 def test_c_test_that_ends_its_process_early_fails(tmp_path: Path) -> None:
     # Task 16: every API call ends the test child with status 0 before any
@@ -1092,6 +1107,13 @@ def test_go_submission_cannot_call_the_guard(tmp_path: Path) -> None:
     assert _probe_lines(probe) == ["ran"]
 
 
+def _hidden_phase(g4: dict[str, Any]) -> str:
+    """Every command of the hidden phase: its build step, then its tests."""
+    return " && ".join(
+        str(g4[key]) for key in ("hidden_build_command", "command") if key in g4
+    )
+
+
 def test_every_code_task_runs_builder_tests_without_the_nonce() -> None:
     """Manifest audit: builder tests only ever run in ``builder_command``."""
     code_tasks = [t for t in sorted(TASKS.iterdir()) if not t.name.startswith("10")]
@@ -1110,7 +1132,7 @@ def test_every_code_task_runs_builder_tests_without_the_nonce() -> None:
             # but not a hidden name that contains it (HiddenMoneyTest).
             stem = re.escape(Path(rel).stem)
             pattern = rf"(?<![A-Za-z_]){stem}(?![A-Za-z_])"
-            assert re.search(pattern, g4["command"]) is None, (task.name, rel)
+            assert re.search(pattern, _hidden_phase(g4)) is None, (task.name, rel)
         edge_task = int(task.name[:2]) >= 14
         assert ("expected_edge_cases" in g4) == edge_task, task.name
 
@@ -1153,9 +1175,9 @@ def test_hidden_commands_that_run_an_interpreter_are_isolated() -> None:
     # -I keeps a planted module off sys.path; --disable-sigusr1 keeps a signal
     # from opening a debugger on the process that holds the nonce.
     for manifest in sorted(TASKS.glob("*/task.json")):
-        command = json.loads(manifest.read_text(encoding="utf-8"))["gates"]["G4_tests"][
-            "command"
-        ]
+        command = _hidden_phase(
+            json.loads(manifest.read_text(encoding="utf-8"))["gates"]["G4_tests"]
+        )
         for match in re.finditer(r"(?:^|&& |exec )(python3|node) (\S+)", command):
             wanted = "-I" if match[1] == "python3" else "--disable-sigusr1"
             assert match[2] == wanted, (manifest.parent.name, command)

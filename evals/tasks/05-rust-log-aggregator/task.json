@@ -58,7 +58,8 @@
         "cargo"
       ],
       "builder_command": "cargo test --lib -- --nocapture && doc_out=$(cargo test --doc) && echo \"$doc_out\" | grep -Eq 'running [1-9][0-9]* test'",
-      "command": "cargo test --no-run --test hidden_acceptance </dev/null && exec cargo test --test hidden_acceptance -- --nocapture"
+      "hidden_build_command": "cargo test --no-run --test hidden_acceptance && cp \"$(find target -type f -perm -u+x -name 'hidden_acceptance-*')\" hidden.test",
+      "command": "exec ./hidden.test --nocapture"
     }
   }
 }

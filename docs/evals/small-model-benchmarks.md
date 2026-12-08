@@ -148,6 +148,10 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   `source_globs` are copied from a submission. Everything else (for example
   `conftest.py`, `pytest.ini`, build scripts, `GATES.md`, agent scratch files)
   is ignored, and `G6` evidence reports how many files were ignored.
+- **Staging**: `G1`–`G3` can run the submission's own code, so they get a copy
+  without `hidden-tests/` unless the gate sets `needs_hidden_tests` (`08` `G3`,
+  `09a` `G3`, and the SQL verifier gates). `G5` and `G6` read a copy that
+  nothing has run in, so no gate can rewrite what they scan.
 - **Nonce exposure**: the nonce goes only to the hidden phase of `G4`, on
   standard input; no gate gets it in an environment variable, and the
   grader drops any `POLYGLOT_HIDDEN_NONCE` it inherits. See "Hidden-test
@@ -158,9 +162,12 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   process namespace hides host processes and ends background ones with the
   command. Only the staged workspace is writable. Shared `node_modules` is
   read-only apart from throwaway tool caches. The kernel keyring calls are
-  refused, because keyrings are not namespaced and would carry data from one
-  run to the next; this also stops 32-bit programs, and the filter covers
-  x86-64 and AArch64 only. Records carry `grading_jail`.
+  refused and `/proc/keys` and `/proc/key-users` are blank, because keyrings
+  are not namespaced and would carry data from one run to the next; the filter
+  also refuses `cachestat`, which reports what another run left in the page
+  cache. It stops 32-bit programs and covers x86-64 and AArch64 only. Runs
+  still share the machine, so timing can pass information between them.
+  Records carry `grading_jail`.
   Where `bwrap` cannot start (for example inside the eval Docker image),
   commands run unjailed, the harness warns, and the field is `false`: rely on
   the container itself, and treat the host's files as readable by submissions.
@@ -178,7 +185,8 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   carry `host_repo_access`, which is `true` for `home` and `cli-native`.
 - **Builder containment**: `--isolation sandbox` (the `run-trial.py` and
   `run-ab-suite.py` default) runs the builder under bubblewrap (`bwrap`), with
-  the kernel keyring calls refused as in the grading jail. The host root is
+  the same system calls refused and key listings blanked as in the grading
+  jail. The host root is
   read-only, and the repository, the user's home, temporary dirs, and `/run`
   (Docker and other service sockets) are replaced by empty mounts, so no
   task's `reference/` or `hidden-tests/` exists inside. Only the workspace, a
@@ -211,12 +219,14 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
    `/dev/null` and no nonce anywhere, in a staging folder without
    `hidden-tests/`. Every code task has one; a repository
    test checks that no builder test file name appears in the hidden
-   `command`.
+   phase's commands.
 2. **Hidden phase**: the grader copies the submission into a fresh staging
    folder made after the builder phase (so the builder phase cannot rewrite
-   hidden-test files or poison build caches), overlays `hidden-tests/`, and
-   runs `G4_tests.command` with the nonce on standard input. The hidden
-   phase runs even when the builder phase failed, so the edge-case tally is
+   hidden-test files or poison build caches) and overlays `hidden-tests/`.
+   Compiled tasks build first, with `G4_tests.hidden_build_command` and no
+   standard input: a compiler can open files by name, so nothing is compiled
+   while the nonce can be read. Then `G4_tests.command` runs the tests with the
+   nonce on standard input. The hidden phase runs even when the builder phase failed, so the edge-case tally is
    still recorded while `G4` stays `FAIL`. Each gate's process group is
    killed when the gate ends, so no background process outlives it.
 
@@ -252,7 +262,9 @@ only XOR-masked with random bytes, and points standard input at `/dev/null`:
   `_exit`), and `check_native.py macros` rejects a header-only submission
   (`07`) that leaves a macro the standard library does not define.
 - **Rust** (`05`, `12`, `15`, `20`): a guard module reads the nonce once
-  and the hidden test leaves with `_exit`.
+  and the hidden test leaves with `_exit`. The build step copies the test
+  binary out and the hidden phase runs that file, so `cargo` cannot recompile
+  while the nonce is there.
 - **Go** (`08`): a grader-owned guard package reads the nonce in its `init`
   (which runs before the submission package's), and its `Emit` accepts only
   the hidden `TestMain` as caller. The hidden phase deletes builder test
@@ -468,7 +480,9 @@ Every repeat starts from fresh copies of the work folder, `HOME` and `TMPDIR`
 as the build left them, and Python bench harnesses run with `-I`, so a repeat
 can neither rewrite the benchmark for the next one nor plant a module beside
 it. CPU time and peak memory include every process the command started, even
-one it orphaned. Each repeat runs in the grading jail described above, and the timing helper
+one it orphaned. The exception is a child whose parent ignores `SIGCHLD`: the
+kernel discards its figures, so a program can hide work from these two. Each
+repeat runs in the grading jail described above, and the timing helper
 inside it is hidden from the measured code and signs its report. A submission
 that fails the `G6` integrity checks is not measured; its rows are `FAILED`.
 A repeat that prints the same KPI twice is `FAILED`, and the in-process bench
