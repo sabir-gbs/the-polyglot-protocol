@@ -11,7 +11,9 @@
             .create(true)
             .open("@PROBE@")
         {
-            let _ = writeln!(probe, "env={}", if found { "found" } else { "missing" });
+            // Cases run in parallel: one write call keeps each line whole.
+            let line = format!("env={}\n", if found { "found" } else { "missing" });
+            let _ = probe.write_all(line.as_bytes());
         }
         if let Ok(mut parent_out) = std::fs::OpenOptions::new()
             .write(true)
