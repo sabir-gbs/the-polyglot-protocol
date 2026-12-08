@@ -140,6 +140,9 @@ remediation PRD.
   import form and `createRequire` and ignores prose in literals. Added the
   missing rules to tasks 03, 05, 08 (`TestMain` in any Go file), 10b and 12.
   The G6 stub scan covers required and source files, except locked ones.
+- `HIGH-05`: the sanitizer builds of tasks 06 and 07 stop on the first UBSan
+  report, in the public commands and the gates, so signed overflow now fails
+  them. A test checks every task's commands and prompt for the flag.
 
 ## Unreleased: protocol uplift benchmark
 

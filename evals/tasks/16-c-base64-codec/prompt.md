@@ -7,7 +7,8 @@ Implement `src/b64.c` against the frozen public header `include/b64.h`
 tests in `tests/test_b64.c` (a `main` that uses `CHECK` from `test_check.h`).
 The code must build with
 `gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion` and run
-clean under `-fsanitize=address,undefined` (no leaks, no out-of-bounds access).
+clean under `-fsanitize=address,undefined -fno-sanitize-recover=all` (no leaks,
+no out-of-bounds access, no undefined behaviour).
 Do not allocate memory in the codec; callers own every buffer. Do not use
 `strcpy`, `strcat`, `sprintf`, `gets`, or pointer casts such as
 `*(uint32_t *)p` on byte buffers.
