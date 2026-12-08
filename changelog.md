@@ -289,7 +289,11 @@ task noted under known limits, and adds eight eval tasks.
   `CARGO_TARGET_DIR` made every Rust hidden build fail. Both are fixed.
 - Sixth release review, of those fixes: a caller's Cargo folder settings could
   still fail the other Rust gates, which are read-only outside their stage. No
-  gate receives them now.
+  gate receives them now. The C++ symbol check also
+  failed correct code in the API namespace (explicit template specializations,
+  virtual-function thunks, `thread_local` variables and reference temporaries),
+  accepted a function outside it that returned a type from it, and listed an
+  outside variable twice.
 
 ## Unreleased: protocol uplift benchmark
 

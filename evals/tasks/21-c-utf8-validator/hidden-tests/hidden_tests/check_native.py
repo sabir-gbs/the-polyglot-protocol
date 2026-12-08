@@ -25,6 +25,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import re
 import subprocess
 import sys
 
@@ -40,7 +41,13 @@ CXX_WRAPPERS = (
     "vtable for ",
     "VTT for ",
     "guard variable for ",
+    "TLS init function for ",
+    "non-virtual thunk to ",
+    "virtual thunk to ",
+    "covariant return thunk to ",
 )
+# As in "reference temporary #0 for ns::name".
+REFERENCE_TEMPORARY = re.compile(r"^reference temporary #\d+ for ")
 
 
 def _run(argv: list[str], stdin_text: str | None = None) -> str:
@@ -71,10 +78,14 @@ def defined_globals(obj: str) -> list[tuple[str, str]]:
 
 
 def demangle(names: list[str]) -> list[str]:
-    """Demangle C++ symbol names with c++filt (one per line, same order)."""
+    """Demangle C++ symbol names with c++filt (one per line, same order).
+
+    ``-p`` leaves out parameter and return types, so a function's own name
+    comes first.
+    """
     if not names:
         return []
-    return _run(["c++filt"], "\n".join(names) + "\n").splitlines()
+    return _run(["c++filt", "-p"], "\n".join(names) + "\n").splitlines()
 
 
 def symbol_violations(
@@ -83,9 +94,13 @@ def symbol_violations(
     """List the symbols that fall outside the API, the allow list and weak C++."""
     bad = []
     strong_cxx = []
+    defined = {found for found, _ in symbols}
     for found, kind in symbols:
-        # An indicator is judged by the variable it belongs to.
+        # An indicator is judged by the variable it belongs to: here if that
+        # variable is missing, else when the variable's own turn comes.
         name = found.removeprefix(ASAN_INDICATOR_PREFIX)
+        if name != found and name in defined:
+            continue
         if kind in WEAK_TYPES and name.startswith(COMPILER_WEAK_PREFIXES):
             continue
         if name.startswith("_Z"):
@@ -94,7 +109,7 @@ def symbol_violations(
         elif name not in allow and not name.startswith(tuple(api)):
             bad.append(f"{name} ({kind})")
     for name, readable in zip(strong_cxx, demangle(strong_cxx), strict=True):
-        plain = readable
+        plain = REFERENCE_TEMPORARY.sub("", readable)
         for wrapper in CXX_WRAPPERS:
             plain = plain.removeprefix(wrapper)
         if not plain.startswith(tuple(api)):
