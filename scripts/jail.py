@@ -228,12 +228,7 @@ def bwrap_path() -> str | None:
 
 
 def _toolchain_dirs(env: dict[str, str]) -> list[Path]:
-    """Return paths under ``HOME`` that ``env``'s toolchains need to read.
-
-    ``~/.dotnet`` is returned entry by entry. The .NET CLI creates first-run
-    files in it, so the folder itself must stay writable inside the jail (what
-    is written there is thrown away) while what it holds stays read-only.
-    """
+    """Return folders under ``HOME`` that ``env``'s toolchains need to read."""
     home = Path.home()
     found = [home / name for name in HOME_TOOLCHAIN_DIRS]
     for entry in env.get("PATH", "").split(os.pathsep):
@@ -243,10 +238,38 @@ def _toolchain_dirs(env: dict[str, str]) -> list[Path]:
         # A versioned install (``.../node/26/bin``) also needs its ``lib``.
         deep = path.name == "bin" and len(path.parent.relative_to(home).parts) >= 3
         found.append(path.parent if deep else path)
-    dotnet = home / ".dotnet"
-    if dotnet in found and dotnet.is_dir():
-        found = [path for path in found if path != dotnet] + list(dotnet.iterdir())
     return found
+
+
+def _split_dotnet(shared: list[Path]) -> tuple[list[Path], list[Path]]:
+    """Share ``~/.dotnet`` entry by entry.
+
+    The .NET CLI creates first-run files in it, so inside the jail the folder
+    itself must be writable (what is written there is thrown away) while what
+    it holds stays read-only. A link in it is recreated as a link, because
+    ``dotnet`` finds its install through one, and binding the target instead
+    would also bring back whatever the link points at. A link that ``shared``
+    names, or names something below, is left to that entry.
+
+    Args:
+        shared: Paths to bring back into the jail.
+
+    Returns:
+        The paths to bind and the links to recreate: ``shared`` and no links
+        when there is no ``~/.dotnet`` that can be listed.
+    """
+    dotnet = Path.home() / ".dotnet"
+    try:
+        entries = list(dotnet.iterdir())
+    except OSError:
+        return shared, []
+    named = [path for path in shared if path != dotnet]
+    links = [
+        entry
+        for entry in entries
+        if entry.is_symlink() and not any(p.is_relative_to(entry) for p in named)
+    ]
+    return named + [entry for entry in entries if not entry.is_symlink()], links
 
 
 def _scratch_caches(read_only: list[Path]) -> list[str]:
@@ -308,16 +331,16 @@ def wrap(
     cmd = [*BASE_ARGS, *blank_key_listings()]
     for path in masked:
         cmd += ["--tmpfs", str(path)]
-    shared = [
-        root / ".venv",
-        Path(sys.base_prefix),
-        *_toolchain_dirs(env),
-        *read_only,
-    ]
+    shared, links = _split_dotnet(
+        [root / ".venv", Path(sys.base_prefix), *_toolchain_dirs(env), *read_only]
+    )
     # Outer folders first, so a later bind never hides an earlier one.
     for path in sorted({p.absolute() for p in shared if p.exists()}):
         if any(path.is_relative_to(m) for m in masked) and path not in masked:
             cmd += ["--ro-bind", str(path.resolve()), str(path)]
+    for link in links:
+        if any(link.is_relative_to(m) for m in masked):
+            cmd += ["--symlink", str(link.readlink()), str(link)]
     cmd += _scratch_caches(read_only)
     for path in writable:
         cmd += ["--bind", str(path.resolve()), str(path.resolve())]

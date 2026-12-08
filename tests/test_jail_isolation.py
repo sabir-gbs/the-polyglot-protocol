@@ -160,6 +160,70 @@ def test_dotnet_may_write_its_first_run_markers(
     assert sorted(path.name for path in dotnet.iterdir()) == ["dotnet", "sdk"]
 
 
+def test_a_link_inside_dotnet_stays_a_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # ``dotnet`` linked from a system install finds its parts through the link,
+    # and a link into the home folder must not bring that folder back.
+    home = tmp_path / "home"
+    dotnet = home / ".dotnet"
+    dotnet.mkdir(parents=True)
+    (home / "private").mkdir()
+    (home / "private" / "note").write_text("hidden\n", encoding="utf-8")
+    (dotnet / "dotnet").symlink_to("/usr/bin/env")
+    (dotnet / "extra").symlink_to(home / "private")
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    command = (
+        'cd "$HOME/.dotnet" && test -L dotnet && test "$(readlink dotnet)" = '
+        "/usr/bin/env && ! cat extra/note && touch 11.toolpath.sentinel"
+    )
+    result = grader._run_shell_gate(command, stage, grader._build_env(REPO_ROOT))
+    assert result["status"] == "PASS", result["evidence"]
+
+
+@pytest.mark.parametrize(
+    "entry", ["tools", "sdks/current"], ids=["link", "below-a-link"]
+)
+def test_a_linked_dotnet_folder_on_the_path_is_still_shared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    home = tmp_path / "home"
+    dotnet = home / ".dotnet"
+    dotnet.mkdir(parents=True)
+    real = home / "elsewhere" / "current"
+    real.mkdir(parents=True)
+    (real / "version").write_text("shared-tool\n", encoding="utf-8")
+    (dotnet / "tools").symlink_to(real)
+    (dotnet / "sdks").symlink_to(real.parent)
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", f"{dotnet / entry}{os.pathsep}{os.environ['PATH']}")
+    result = grader._run_shell_gate(
+        f'cat "$HOME/.dotnet/{entry}/version"', stage, grader._build_env(REPO_ROOT)
+    )
+    assert result["status"] == "PASS", result["evidence"]
+    assert "shared-tool" in str(result["evidence"])
+
+
+def test_an_unreadable_dotnet_folder_does_not_stop_grading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dotnet = tmp_path / "home" / ".dotnet"
+    dotnet.mkdir(parents=True)
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    monkeypatch.setenv("HOME", str(dotnet.parent))
+    dotnet.chmod(0)
+    try:
+        result = grader._run_shell_gate("echo ran", stage, grader._build_env(REPO_ROOT))
+    finally:
+        dotnet.chmod(0o755)
+    assert result["status"] == "PASS", result["evidence"]
+
+
 def test_the_sandbox_launcher_needs_no_memfd_create() -> None:
     # ``os.memfd_create`` is missing from a Python built against glibc < 2.27,
     # which would switch the jail off without a failing command to show why.

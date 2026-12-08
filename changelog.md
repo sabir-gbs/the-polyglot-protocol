@@ -298,6 +298,8 @@ task noted under known limits, and adds eight eval tasks.
   CLI had not yet run for that SDK: the jail mounted `~/.dotnet` read-only and
   the CLI writes first-run files there. The folder is now writable inside the
   jail, its contents are not, and what is written is thrown away.
+  Links in the folder stay links, so a `dotnet` linked from a system install
+  still finds it, and a folder that cannot be listed is mounted whole.
 
 ## Unreleased: protocol uplift benchmark
 
