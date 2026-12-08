@@ -203,6 +203,10 @@ remediation PRD.
   `date`, peak memory is KiB on macOS too, GPU sampling copes without
   `/proc`, and the benchmark guide names Linux or the eval container as the
   supported host.
+- An end-to-end test runs the five uplift commands (build, measure, blind review,
+  report, spend) as real subprocesses with stub models and rebuilds the report
+  from its own rerun command. `uplift-spend.py` gained a command line that prints
+  the same totals the budget cap and the report use.
 
 ## Unreleased: protocol uplift benchmark
 
