@@ -12,7 +12,9 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import random
+import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
@@ -578,6 +580,37 @@ def run_ab_suite(
     return summary
 
 
+def _require_clean_git(root: Path) -> None:
+    """Refuse to start when the harness checkout has uncommitted changes.
+
+    Fails closed: raises ``ValueError`` when ``git status`` cannot run or lists
+    any change. Inherited ``GIT_DIR``/``GIT_WORK_TREE`` are dropped so that
+    ``root`` itself is the checkout inspected.
+    """
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name not in {"GIT_DIR", "GIT_WORK_TREE"}
+    }
+    command = ["git", "-C", str(root), "status", "--porcelain"]
+    # A user's ``status.showUntrackedFiles=no`` must not hide new files.
+    command.append("--untracked-files=normal")
+    try:
+        # Fixed git argv with no shell; the only variable part is this checkout.
+        proc = subprocess.run(  # noqa: S603
+            command, capture_output=True, text=True, check=False, env=env
+        )
+    except OSError as exc:
+        msg = f"--require-clean-git: git status failed: {exc}"
+        raise ValueError(msg) from exc
+    if proc.returncode != 0:
+        msg = f"--require-clean-git: git status failed: {proc.stderr.strip()}"
+        raise ValueError(msg)
+    if proc.stdout.strip():
+        msg = f"--require-clean-git: {root} has uncommitted changes:\n{proc.stdout}"
+        raise ValueError(msg.rstrip())
+
+
 def _positive_int(text: str) -> int:
     """Parse an argparse value that must be a whole number of at least 1."""
     value = int(text)
@@ -711,6 +744,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="minimal gives the baseline arms only the files, locked files and "
         "build and test commands (default: full)",
     )
+    parser.add_argument(
+        "--require-clean-git",
+        action="store_true",
+        help="stop (exit 2) before any trial if this checkout has uncommitted "
+        "or untracked files",
+    )
     return parser
 
 
@@ -722,6 +761,8 @@ def main(argv: list[str] | None = None) -> int:
     """
     args = build_parser().parse_args(argv)
     try:
+        if args.require_clean_git:
+            _require_clean_git(ROOT)
         summary = _run_from_args(args)
     except FileExistsError as exc:
         print(exc, file=sys.stderr)

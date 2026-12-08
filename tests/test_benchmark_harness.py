@@ -2184,3 +2184,113 @@ def test_suite_cli_records_temperature_as_uncontrolled(tmp_path: Path) -> None:
     assert code == 0
     rows = [json.loads(line) for line in out.read_text().splitlines()]
     assert [row["temperature"] for row in rows] == [None, None]
+
+
+# --- run-ab-suite.py --require-clean-git ------------------------------------
+
+
+GIT = shutil.which("git") or "git"
+
+
+def _git(checkout: Path, *args: str) -> None:
+    subprocess.run(
+        [GIT, "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@t.test",
+         "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+        check=True, capture_output=True,
+    )  # fmt: skip
+
+
+def _harness_copy(dest: Path) -> Path:
+    """Copy the tracked files, with their working-tree content, into ``dest``."""
+    listing = subprocess.run(
+        [GIT, "-C", str(REPO_ROOT), "ls-files", "-z"], check=True, capture_output=True
+    )
+    for name in listing.stdout.decode().split("\0"):
+        source = REPO_ROOT / name
+        if name and (source.is_file() or source.is_symlink()):
+            target = dest / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target, follow_symlinks=False)
+    return dest
+
+
+def _committed_harness(dest: Path) -> Path:
+    checkout = _harness_copy(dest)
+    _git(checkout, "init", "-q")
+    _git(checkout, "add", "-A")
+    _git(checkout, "commit", "-q", "-m", "snapshot")
+    return checkout
+
+
+def _run_suite_in(
+    checkout: Path, tmp_path: Path, *extra: str, env: dict[str, str] | None = None
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    out = tmp_path / "run" / "records.jsonl"
+    argv = _suite_argv(_priced_agent(tmp_path, 0.1), out, "--seeds", "0", *extra)
+    proc = subprocess.run(
+        [sys.executable, str(checkout / "scripts" / "run-ab-suite.py"), *argv],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "GIT_CEILING_DIRECTORIES": str(tmp_path), **(env or {})},
+    )
+    return proc, out
+
+
+def test_require_clean_git_runs_a_clean_checkout(tmp_path: Path) -> None:
+    checkout = _committed_harness(tmp_path / "checkout")
+    proc, out = _run_suite_in(checkout, tmp_path, "--require-clean-git")
+    assert proc.returncode == 0, proc.stderr
+    assert len(out.read_text(encoding="utf-8").splitlines()) == 2
+
+
+@pytest.mark.parametrize("change", ["untracked", "modified", "hidden-untracked"])
+def test_require_clean_git_refuses_a_dirty_checkout(
+    tmp_path: Path, change: str
+) -> None:
+    checkout = _committed_harness(tmp_path / "checkout")
+    name = "readme.md" if change == "modified" else "stray-notes.txt"
+    with (checkout / name).open("a", encoding="utf-8") as handle:
+        handle.write("local edit\n")
+    if change == "hidden-untracked":
+        _git(checkout, "config", "status.showUntrackedFiles", "no")
+    proc, out = _run_suite_in(checkout, tmp_path, "--require-clean-git")
+    assert proc.returncode == 2, proc.stderr
+    assert "--require-clean-git" in proc.stderr
+    assert name in proc.stderr
+    assert "Traceback" not in proc.stderr
+    assert not out.exists()
+
+
+def test_require_clean_git_ignores_an_inherited_git_dir(tmp_path: Path) -> None:
+    checkout = _committed_harness(tmp_path / "checkout")
+    (checkout / "stray-notes.txt").write_text("local edit\n", encoding="utf-8")
+    other = tmp_path / "other"
+    other.mkdir()
+    _git(other, "init", "-q")
+    proc, out = _run_suite_in(
+        checkout,
+        tmp_path,
+        "--require-clean-git",
+        env={"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)},
+    )
+    assert proc.returncode == 2, proc.stderr
+    assert "stray-notes.txt" in proc.stderr
+    assert not out.exists()
+
+
+def test_require_clean_git_fails_closed_without_a_repository(tmp_path: Path) -> None:
+    checkout = _harness_copy(tmp_path / "checkout")
+    proc, out = _run_suite_in(checkout, tmp_path, "--require-clean-git")
+    assert proc.returncode == 2, proc.stderr
+    assert "git status failed" in proc.stderr
+    assert "Traceback" not in proc.stderr
+    assert not out.exists()
+
+
+def test_without_require_clean_git_a_dirty_checkout_still_runs(tmp_path: Path) -> None:
+    checkout = _committed_harness(tmp_path / "checkout")
+    (checkout / "stray-notes.txt").write_text("local edit\n", encoding="utf-8")
+    proc, out = _run_suite_in(checkout, tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    assert len(out.read_text(encoding="utf-8").splitlines()) == 2

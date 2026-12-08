@@ -222,6 +222,10 @@ remediation PRD.
   from it, reports `EDGE_CASES`, and has a `measure` benchmark. The eval image
   adds ShellCheck, PHP and Ruby. Measuring now uses the image's preinstalled
   Node dependencies. Zig still has no task.
+- `run-ab-suite.py --require-clean-git` stops with exit 2 before the first trial
+  when the checkout has changed or untracked files, or when `git status` cannot
+  run. `.gitignore` now covers agent, harness and editor folders and
+  background-run `.out` and `.pid` scratch files.
 
 ## Unreleased: protocol uplift benchmark
 

@@ -364,6 +364,10 @@ python3 scripts/build-uplift-report.py --run-dir evals/results/<run> \
   --builder-effort medium --timeout-seconds 900 --budget-run-dirs <earlier run dirs>
 ```
 
+Add `--require-clean-git` to the suite when the records must match a commit: it
+exits 2 before the first trial if `git status` lists any change or untracked
+file, an earlier run's uncommitted records included.
+
 The builder runs inside its trial workspace, so `--agent-cmd` names repository
 scripts as `{repo_root}/scripts/...`; `{model}` is the `--model-id` value.
 `claude-trial-agent.py` starts the builder with `--strict-mcp-config` (no MCP
