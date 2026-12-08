@@ -1122,6 +1122,8 @@ def test_go_verdict_needs_the_hidden_test_to_have_run(tmp_path: Path) -> None:
     if _toolchain_blocked(rec, "go"):
         return
     assert rec["gates"]["G4_tests"]["status"] == "FAIL", _tail(rec)
+    # The build passed and the tests were skipped, not something else broken.
+    assert "no tests to run" in _tail(rec), _tail(rec)
 
 
 # Adds to the class that top-level statements generate, and reports whether its

@@ -224,10 +224,13 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
 2. **Hidden phase**: the grader copies the submission into a fresh staging
    folder made after the builder phase (so the builder phase cannot rewrite
    hidden-test files or poison build caches) and overlays `hidden-tests/`.
-   Compiled tasks build first, with `G4_tests.hidden_build_command` and no
-   standard input: a compiler can open files by name, so nothing is compiled
-   while the nonce can be read. Then `G4_tests.command` runs the tests with the
-   nonce on standard input. The hidden phase runs even when the builder phase failed, so the edge-case tally is
+   A compiler can open files by name, so nothing is compiled while the nonce can
+   be read: compiled tasks whose tests share a process with the submission
+   build first, with `G4_tests.hidden_build_command` and no standard input, and
+   program tasks build inside `blackbox.py` after it has taken the nonce off
+   standard input. Then `G4_tests.command` runs the tests with the nonce on
+   standard input. The build step and the test run each get the gate's full
+   timeout. The hidden phase runs even when the builder phase failed, so the edge-case tally is
    still recorded while `G4` stays `FAIL`. Each gate's process group is
    killed when the gate ends, so no background process outlives it.
 

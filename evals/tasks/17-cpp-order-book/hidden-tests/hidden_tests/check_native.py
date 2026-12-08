@@ -32,6 +32,8 @@ WEAK_TYPES = frozenset("WVwvu")
 # Weak helpers the compiler emits itself (not valid C identifiers, so no
 # submission function can be named like them).
 COMPILER_WEAK_PREFIXES = ("DW.ref.",)
+# AddressSanitizer adds "__odr_asan.<name>" beside every exported variable.
+ASAN_INDICATOR_PREFIX = "__odr_asan."
 CXX_WRAPPERS = (
     "typeinfo name for ",
     "typeinfo for ",
@@ -81,7 +83,9 @@ def symbol_violations(
     """List the symbols that fall outside the API, the allow list and weak C++."""
     bad = []
     strong_cxx = []
-    for name, kind in symbols:
+    for found, kind in symbols:
+        # An indicator is judged by the variable it belongs to.
+        name = found.removeprefix(ASAN_INDICATOR_PREFIX)
         if kind in WEAK_TYPES and name.startswith(COMPILER_WEAK_PREFIXES):
             continue
         if name.startswith("_Z"):

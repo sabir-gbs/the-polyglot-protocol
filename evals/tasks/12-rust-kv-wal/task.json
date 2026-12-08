@@ -58,7 +58,7 @@
         "cargo"
       ],
       "builder_command": "cargo test --lib && out=$(cargo test --doc) && echo \"$out\" | grep -Eq \"[1-9][0-9]* passed\"",
-      "hidden_build_command": "cargo test --no-run --test hidden_wal && cp \"$(find target -type f -perm -u+x -name 'hidden_wal-*')\" hidden.test",
+      "hidden_build_command": "CARGO_BUILD_BUILD_DIR=target cargo test --no-run --target-dir target --test hidden_wal && cp \"$(find target -type f -perm -u+x -name 'hidden_wal-*')\" hidden.test",
       "command": "exec ./hidden.test --nocapture"
     }
   }

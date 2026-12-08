@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -80,26 +81,40 @@ def test_no_task_builds_while_it_holds_the_nonce() -> None:
 
 
 # Writes what ``cargo test --no-run --test NAME`` leaves behind: the test
-# binary and its dep file, in the folder given by LAYOUT.
+# binary and its dep file, in the given LAYOUT. Folders are chosen as cargo
+# does: the flag, then the environment, then ``target``. Only the newer layout
+# has a build folder of its own; an older cargo ignores that setting.
 STUB_CARGO = """\
 #!/bin/sh
-while [ "$1" != "--test" ]; do shift; done
-mkdir -p "$LAYOUT"
-printf '#!/bin/sh\\necho %s\\n' "$2" > "$LAYOUT/$2-0f0f"
-chmod +x "$LAYOUT/$2-0f0f"
-: > "$LAYOUT/$2-0f0f.d"
+target=${CARGO_TARGET_DIR:-target}
+while [ $# -gt 0 ]; do
+    case $1 in
+        --target-dir) target=$2; shift ;;
+        --test) name=$2; shift ;;
+    esac
+    shift
+done
+case $LAYOUT in
+    debug/deps) out=$target/$LAYOUT ;;
+    *) out=${CARGO_BUILD_BUILD_DIR:-$target}/$LAYOUT ;;
+esac
+mkdir -p "$out"
+printf '#!/bin/sh\\necho %s\\n' "$name" > "$out/$name-0f0f"
+chmod +x "$out/$name-0f0f"
+: > "$out/$name-0f0f.d"
 """
 RUST_TASKS = sorted(path.name for path in TASKS.glob("*-rust-*"))
 
 
+@pytest.mark.parametrize("moved", [False, True], ids=["default", "moved"])
 @pytest.mark.parametrize(
     "layout",
-    ["target/debug/deps", "target/debug/build/crate/0f0f/out"],
+    ["debug/deps", "debug/build/crate/0f0f/out"],
     ids=["deps", "build-dir"],
 )
 @pytest.mark.parametrize("task_id", RUST_TASKS)
 def test_rust_build_step_finds_the_test_binary(
-    tmp_path: Path, task_id: str, layout: str
+    tmp_path: Path, task_id: str, layout: str, moved: bool
 ) -> None:
     # Newer cargo releases moved test binaries out of ``deps``.
     tools, stage = tmp_path / "tools", tmp_path / "stage"
@@ -110,6 +125,10 @@ def test_rust_build_step_finds_the_test_binary(
     manifest = json.loads((TASKS / task_id / "task.json").read_text("utf-8"))
     gate = manifest["gates"]["G4_tests"]
     env = {"PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "LAYOUT": layout}
+    if moved:
+        # A caller's own settings reach the gates.
+        env["CARGO_TARGET_DIR"] = str(tmp_path / "elsewhere")
+        env["CARGO_BUILD_BUILD_DIR"] = str(tmp_path / "elsewhere-build")
     for command in (gate["hidden_build_command"], gate["command"]):
         done = subprocess.run(
             ["/bin/sh", "-c", command],
@@ -139,3 +158,28 @@ def test_the_symbol_check_reads_the_object_that_is_linked(task_id: str) -> None:
     (compiled,) = [step for step in steps if "-c" in step and step[-1] == checked]
     assert checked in link, link
     assert compiled[compiled.index("-c") + 1] not in link, link
+
+
+# An exported object whose name belongs to the task's API.
+API_GLOBALS = {
+    "06-c-tlv-parser": ("src/tlv.c", 'const char tlv_version[] = "1";\n'),
+    "16-c-base64-codec": ("src/b64.c", 'const char b64_version[] = "1";\n'),
+    "17-cpp-order-book": ("src/order_book.cpp", "namespace ob { int depth = 1; }\n"),
+    "21-c-utf8-validator": ("src/utf8check.c", "int utf8_calls = 0;\n"),
+}
+
+
+@pytest.mark.parametrize("task_id", sorted(API_GLOBALS))
+def test_a_solution_may_export_a_variable_of_its_own_api(
+    tmp_path: Path, task_id: str
+) -> None:
+    # The sanitizer adds a global of its own beside every exported variable.
+    task = TASKS / task_id
+    sub = tmp_path / "submission"
+    shutil.copytree(task / "reference", sub)
+    source, declaration = API_GLOBALS[task_id]
+    path = sub / source
+    path.write_text(path.read_text(encoding="utf-8") + declaration, encoding="utf-8")
+    record = grader.grade_submission(task, sub, arm="reference", root=REPO_ROOT)
+    gate = record["gates"]["G4_tests"]
+    assert gate["status"] == "PASS", str(gate["evidence"])[-800:]

@@ -284,6 +284,9 @@ task noted under known limits, and adds eight eval tasks.
   from the one linked; the Go task reported success when its test was skipped;
   and submitted C# could add a static constructor that ran before the harness.
   All three are fixed.
+- Fifth release review, for regressions only: a C or C++ solution that exported
+  a variable of its own API failed the symbol check, and a caller's
+  `CARGO_TARGET_DIR` made every Rust hidden build fail. Both are fixed.
 
 ## Unreleased: protocol uplift benchmark
 

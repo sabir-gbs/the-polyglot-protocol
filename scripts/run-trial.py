@@ -285,9 +285,9 @@ def _format_gate_feedback(
     """Render deterministic repair feedback without leaking hidden-test internals.
 
     ``G4_tests`` evidence is never forwarded. Other gates forward their evidence
-    with diagnostics that point into hidden-test files removed, because build,
-    lint, and type gates (for example ``cargo clippy --all-targets`` or ``tsc``)
-    also compile the hidden tests and quote their source in errors.
+    with diagnostics that point into hidden-test files removed, because a gate
+    with ``needs_hidden_tests`` compiles or runs them and can quote their source
+    in errors.
     """
     tokens = hidden_tokens or []
     gates = record.get("gates", {})
