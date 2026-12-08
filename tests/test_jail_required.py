@@ -77,6 +77,15 @@ def test_grader_refuses_without_a_jail(arguments: list[str], bare_bin: Path) -> 
 
 
 def test_grader_runs_unjailed_only_when_allowed(bare_bin: Path, tmp_path: Path) -> None:
+    # The task's gate tools, which only a repo ``.venv`` would otherwise supply.
+    python = bare_bin / "python3"
+    python.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+    python.chmod(0o755)
+    for tool in ("ruff", "mypy", "pytest"):
+        found = shutil.which(tool, path=str(Path(sys.executable).parent))
+        found = found or shutil.which(tool)
+        assert found is not None, tool
+        (bare_bin / tool).symlink_to(found)
     out = tmp_path / "records.jsonl"
     result = _run(
         "grade-eval.py",
