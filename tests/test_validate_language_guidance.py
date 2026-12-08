@@ -308,3 +308,104 @@ def test_edge_case_checklists_are_not_copied_between_cards() -> None:
             if line.startswith("- "):
                 assert line not in seen, (line, seen[line], name)
                 seen[line] = name
+
+
+def _suite_copy(tmp_path: Path) -> Path:
+    skip = shutil.ignore_patterns("node_modules", "results", "__pycache__")
+    shutil.copytree(REPO_ROOT / "docs", tmp_path / "docs")
+    shutil.copytree(REPO_ROOT / "evals", tmp_path / "evals", ignore=skip)
+    return tmp_path
+
+
+def _rewrite_json(path: Path, key: str, value: object) -> None:
+    """Set ``key`` to ``value`` in the JSON object at ``path``; None removes it."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if value is None:
+        data.pop(key, None)
+    else:
+        data[key] = value
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def _split_errors(root: Path) -> list[str]:
+    errors: list[str] = vlg.check_eval_suite(root)
+    return [error for error in errors if "split" in error]
+
+
+@pytest.mark.parametrize("task_id", ["01-python-ledger-cli", "14-python-log-query"])
+def test_missing_split_is_reported(tmp_path: Path, task_id: str) -> None:
+    root = _suite_copy(tmp_path)
+    _rewrite_json(root / "evals" / "tasks" / task_id / "task.json", "split", None)
+    errors = _split_errors(root)
+    assert len(errors) == 1, errors
+    assert task_id in errors[0]
+
+
+@pytest.mark.parametrize(
+    ("task_id", "split"),
+    [
+        ("01-python-ledger-cli", "held-out"),
+        ("14-python-log-query", "core"),
+        ("19-python-word-rank", "held-out"),
+        ("11-python-cron-window", "heldout"),
+    ],
+)
+def test_mismatched_split_is_reported(tmp_path: Path, task_id: str, split: str) -> None:
+    root = _suite_copy(tmp_path)
+    _rewrite_json(root / "evals" / "tasks" / task_id / "task.json", "split", split)
+    errors = _split_errors(root)
+    assert len(errors) == 1, errors
+    assert task_id in errors[0]
+    assert repr(split) in errors[0]
+
+
+def test_split_list_naming_an_unknown_task_is_reported(tmp_path: Path) -> None:
+    root = _suite_copy(tmp_path)
+    inventory = root / "evals" / "task-inventory.json"
+    listed = json.loads(inventory.read_text(encoding="utf-8"))["edge_case_tasks"]
+    _rewrite_json(inventory, "edge_case_tasks", [*listed, "99-gone"])
+    errors = _split_errors(root)
+    assert len(errors) == 1, errors
+    assert "99-gone" in errors[0]
+
+
+def test_task_in_two_split_lists_is_reported(tmp_path: Path) -> None:
+    root = _suite_copy(tmp_path)
+    inventory = root / "evals" / "task-inventory.json"
+    listed = json.loads(inventory.read_text(encoding="utf-8"))["held_out_tasks"]
+    _rewrite_json(inventory, "held_out_tasks", [*listed, "19-python-word-rank"])
+    errors = _split_errors(root)
+    assert len(errors) == 1, errors
+    assert "19-python-word-rank" in errors[0]
+    assert "more than one split list" in errors[0]
+
+
+@pytest.mark.parametrize("content", [None, "{not json", "[]"])
+def test_unreadable_inventory_is_reported(tmp_path: Path, content: str | None) -> None:
+    root = _suite_copy(tmp_path)
+    inventory = root / "evals" / "task-inventory.json"
+    if content is None:
+        inventory.unlink()
+    else:
+        inventory.write_text(content, encoding="utf-8")
+    errors: list[str] = vlg.check_eval_suite(root)
+    assert any("cannot read evals/task-inventory.json" in e for e in errors), errors
+
+
+def test_every_manifest_declares_its_inventory_split() -> None:
+    inventory = json.loads(
+        (REPO_ROOT / "evals" / "task-inventory.json").read_text(encoding="utf-8")
+    )
+    expected = dict.fromkeys(inventory["tasks"], "core")
+    expected.update(dict.fromkeys(inventory["held_out_tasks"], "held-out"))
+    expected.update(dict.fromkeys(inventory["edge_case_tasks"], "edge-case"))
+    declared = {
+        task_id: json.loads(
+            (REPO_ROOT / "evals" / "tasks" / task_id / "task.json").read_text(
+                encoding="utf-8"
+            )
+        ).get("split")
+        for task_id in inventory["tasks"]
+    }
+    assert declared == expected
+    assert sum(split == "core" for split in declared.values()) == 12

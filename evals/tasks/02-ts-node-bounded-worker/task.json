@@ -1,6 +1,7 @@
 {
   "id": "02-ts-node-bounded-worker",
   "title": "TypeScript + Node.js Bounded-Concurrency Fetch Worker",
+  "split": "core",
   "cards": [
     "docs/languages/typescript.md",
     "docs/languages/nodejs.md"

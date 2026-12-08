@@ -1,6 +1,7 @@
 {
   "id": "09a-java-money-service",
   "title": "Java Immutable Multi-Currency Money Service",
+  "split": "core",
   "cards": [
     "docs/languages/java.md"
   ],

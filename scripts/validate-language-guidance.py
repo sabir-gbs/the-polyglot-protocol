@@ -134,6 +134,12 @@ def load_expected_eval_tasks(root: Path = ROOT) -> frozenset[str]:
 
 EXPECTED_EVAL_TASKS: frozenset[str] = load_expected_eval_tasks(ROOT)
 
+# Splits the inventory names; every task in neither list is ``core``.
+SPLIT_LISTS: dict[str, str] = {
+    "held-out": "held_out_tasks",
+    "edge-case": "edge_case_tasks",
+}
+
 MAX_CARD_LINES = 260
 MIN_TRAP_ROWS = 4
 MIN_EDGE_CASE_ITEMS = 5
@@ -784,6 +790,55 @@ def _validate_measure_block(task_id: str, raw_measure: object) -> list[str]:
     return errors
 
 
+def _load_inventory(root: Path) -> dict[str, object] | None:
+    """Return ``evals/task-inventory.json`` as an object, or None if unusable."""
+    path = root / "evals" / "task-inventory.json"
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _id_list(inventory: dict[str, object], key: str) -> set[str]:
+    value = inventory.get(key)
+    return {str(item) for item in value} if isinstance(value, list) else set()
+
+
+def _validate_manifest_split(root: Path, task_id: str, split: object) -> list[str]:
+    """Require ``task.json["split"]`` to match the split the inventory gives."""
+    inventory = _load_inventory(root)
+    if inventory is None:
+        return [f"eval task {task_id}: cannot read evals/task-inventory.json"]
+    named = [
+        name for name, key in SPLIT_LISTS.items() if task_id in _id_list(inventory, key)
+    ]
+    if len(named) > 1:
+        return [f"task-inventory.json: {task_id} is in more than one split list"]
+    expected = named[0] if named else "core"
+    if split != expected:
+        return [
+            f"eval task {task_id}: task.json split is {split!r}, "
+            f"task-inventory.json says {expected!r}"
+        ]
+    return []
+
+
+def _check_split_lists(root: Path) -> list[str]:
+    """Report split lists that name a task missing from the inventory's tasks."""
+    inventory = _load_inventory(root)
+    if inventory is None:
+        return []  # reported once per task by _validate_manifest_split
+    known = _id_list(inventory, "tasks")
+    return [
+        f"task-inventory.json: split list {key} names unknown task {task_id!r}"
+        for key in SPLIT_LISTS.values()
+        for task_id in sorted(_id_list(inventory, key) - known)
+    ]
+
+
 def _validate_eval_manifest(
     root: Path, task_id: str, manifest: dict[str, object]
 ) -> tuple[list[str], set[str]]:
@@ -793,6 +848,7 @@ def _validate_eval_manifest(
         errors.extend(_validate_measure_block(task_id, manifest["measure"]))
     if manifest.get("id") != task_id:
         errors.append(f"eval task {task_id}: task.json id mismatch")
+    errors.extend(_validate_manifest_split(root, task_id, manifest.get("split")))
 
     card_errors, covered_cards = _validate_manifest_cards(
         root, task_id, manifest.get("cards")
@@ -926,6 +982,7 @@ def check_eval_suite(root: Path) -> list[str]:
         errors.append("missing evals/tasks/ directory")
         return errors
 
+    errors.extend(_check_split_lists(root))
     errors.extend(_check_eval_task_directories(root, tasks_dir))
     return errors
 

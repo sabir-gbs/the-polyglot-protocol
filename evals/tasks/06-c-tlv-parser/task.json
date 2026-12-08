@@ -1,6 +1,7 @@
 {
   "id": "06-c-tlv-parser",
   "title": "C23 Bounds-Checked Binary TLV Frame Parser",
+  "split": "core",
   "cards": [
     "docs/languages/c.md"
   ],

@@ -1,6 +1,7 @@
 {
   "id": "09b-csharp-money-service",
   "title": "C# Immutable Multi-Currency Money Service",
+  "split": "core",
   "cards": [
     "docs/languages/c-sharp.md"
   ],

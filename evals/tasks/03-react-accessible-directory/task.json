@@ -1,6 +1,7 @@
 {
   "id": "03-react-accessible-directory",
   "title": "React + TypeScript + HTML + CSS Accessible User Directory",
+  "split": "core",
   "cards": [
     "docs/languages/react.md",
     "docs/languages/typescript.md",

@@ -226,6 +226,9 @@ remediation PRD.
   when the checkout has changed or untracked files, or when `git status` cannot
   run. `.gitignore` now covers agent, harness and editor folders and
   background-run `.out` and `.pid` scratch files.
+- Tasks `01` to `10b` now declare `"split": "core"`, and
+  `validate-language-guidance.py` fails on a `task.json` split that is missing or
+  differs from `evals/task-inventory.json`, or a split list naming an unknown task.
 
 ## Unreleased: protocol uplift benchmark
 

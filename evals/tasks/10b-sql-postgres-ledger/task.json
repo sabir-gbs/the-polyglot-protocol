@@ -1,6 +1,7 @@
 {
   "id": "10b-sql-postgres-ledger",
   "title": "PostgreSQL Idempotent Migration & Keyset-Paginated Report",
+  "split": "core",
   "cards": [
     "docs/languages/sql.md"
   ],

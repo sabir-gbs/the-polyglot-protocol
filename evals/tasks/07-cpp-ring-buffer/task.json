@@ -1,6 +1,7 @@
 {
   "id": "07-cpp-ring-buffer",
   "title": "C++23 RAII Bounded RingBuffer Template",
+  "split": "core",
   "cards": [
     "docs/languages/cpp.md"
   ],

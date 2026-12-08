@@ -1,6 +1,7 @@
 {
   "id": "01-python-ledger-cli",
   "title": "Python Fault-Tolerant Ledger CSV CLI",
+  "split": "core",
   "cards": [
     "docs/languages/python.md"
   ],

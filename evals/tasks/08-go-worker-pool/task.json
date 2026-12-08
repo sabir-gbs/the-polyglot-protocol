@@ -1,6 +1,7 @@
 {
   "id": "08-go-worker-pool",
   "title": "Go Context-Aware Bounded Worker Pool",
+  "split": "core",
   "cards": [
     "docs/languages/go.md"
   ],

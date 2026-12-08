@@ -1,6 +1,7 @@
 {
   "id": "05-rust-log-aggregator",
   "title": "Rust Zero-Panic Streaming Log Aggregator",
+  "split": "core",
   "cards": [
     "docs/languages/rust.md"
   ],

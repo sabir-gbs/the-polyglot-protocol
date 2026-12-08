@@ -1,6 +1,7 @@
 {
   "id": "04-js-safe-config-merger",
   "title": "JavaScript Prototype-Safe NDJSON Config Merger",
+  "split": "core",
   "cards": [
     "docs/languages/javascript.md",
     "docs/languages/nodejs.md"

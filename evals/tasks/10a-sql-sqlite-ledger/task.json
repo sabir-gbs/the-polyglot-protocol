@@ -1,6 +1,7 @@
 {
   "id": "10a-sql-sqlite-ledger",
   "title": "SQLite Idempotent Migration & Keyset-Paginated Report",
+  "split": "core",
   "cards": [
     "docs/languages/sql.md"
   ],
