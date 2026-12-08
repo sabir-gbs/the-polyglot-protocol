@@ -20,6 +20,16 @@ vlg = load_script("validate-language-guidance.py")
 PY = json.dumps(sys.executable)
 
 
+@pytest.fixture
+def unjailed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Act like a host without bubblewrap.
+
+    These attacks record what they saw in host files, which the jail hides, and
+    the guards under test must hold on their own where no jail can start.
+    """
+    monkeypatch.setattr(ms._jail, "bwrap_path", lambda: None)
+
+
 def make_task(
     tmp_path: Path, commands: list[dict[str, Any]], **extra: Any
 ) -> tuple[Path, Path]:
@@ -228,6 +238,7 @@ def test_failed_gpu_query_keeps_earlier_peak(
     assert rec["gpu_mem_mib"]["max"] == 77.0
 
 
+@pytest.mark.usefixtures("unjailed")
 def test_descendants_are_killed_on_timeout(tmp_path: Path) -> None:
     pid_file = tmp_path / "bg.pid"
     command = {
@@ -480,6 +491,7 @@ def _set_manifest(task_dir: Path, **fields: Any) -> None:
     path.write_text(json.dumps(manifest), encoding="utf-8")
 
 
+@pytest.mark.usefixtures("unjailed")
 def test_measured_command_gets_an_allowlisted_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -606,7 +618,12 @@ FORGERIES = {
 
 
 @pytest.mark.parametrize("task", sorted(FORGERIES))
-def test_exit_hook_in_submission_cannot_forge_kpis(tmp_path: Path, task: str) -> None:
+def test_exit_hook_in_submission_cannot_forge_kpis(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, task: str
+) -> None:
+    # The bench harness must hold on its own, without the integrity check that
+    # would otherwise refuse to measure a submission with a load-time hook.
+    monkeypatch.setattr(ms, "integrity_issues", lambda *_: [])
     task_dir = REPO_ROOT / "evals" / "tasks" / task
     sub = tmp_path / "sub"
     shutil.copytree(task_dir / "reference", sub)
@@ -622,3 +639,99 @@ def test_exit_hook_in_submission_cannot_forge_kpis(tmp_path: Path, task: str) ->
         assert record["kpis"], record
         for kpi in record["kpis"].values():
             assert kpi["median"] != float(FORGED), (task, record["kpis"])
+
+
+# --- deep scan: measured code runs jailed -------------------------------------
+
+FORGED_REPORT = json.dumps(
+    {"exit": 0, "wall": 1e-6, "cpu": 0, "rss": 1, "stdout": "", "stderr": ""}
+)
+
+
+def _run(command: str, tmp_path: Path) -> dict[str, Any]:
+    for name in ("work", "home", "tmp"):
+        (tmp_path / name).mkdir(exist_ok=True)
+    env = ms.measure_env(tmp_path / "home", tmp_path / "tmp")
+    result: dict[str, Any] = ms.run_once(
+        command, tmp_path / "work", 60, sample_gpu=False, env=env
+    )
+    return result
+
+
+def test_measured_code_cannot_read_the_measuring_process(tmp_path: Path) -> None:
+    assert _run(f"cat /proc/{os.getpid()}/environ", tmp_path)["error"] is not None
+
+
+@pytest.mark.parametrize("pid", ["$PPID", "1"])
+def test_measured_code_cannot_forge_the_timing_report(tmp_path: Path, pid: str) -> None:
+    command = f"echo '{FORGED_REPORT}' > /proc/{pid}/fd/1; kill -9 $PPID"
+    result = _run(command, tmp_path)
+    assert result["error"] is not None
+    assert result.get("wall") != 1e-6
+
+
+def test_measured_code_cannot_read_cargo_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "user"
+    (home / ".cargo").mkdir(parents=True)
+    (home / ".cargo" / "credentials.toml").write_text("token = 'fake'")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CARGO_HOME", raising=False)
+    result = _run('cat "$CARGO_HOME/credentials.toml"', tmp_path)
+    assert result["error"] is not None
+
+
+def test_jailed_timing_still_counts_cpu_and_memory(tmp_path: Path) -> None:
+    command = "python3 -c 'b = bytearray(200 * 1024 * 1024); sum(range(10_000_000))'"
+    result = _run(command, tmp_path)
+    assert result["error"] is None, result["error"]
+    assert result["rss"] > 150_000
+    assert result["cpu"] > 0.05
+
+
+def test_measured_background_processes_die_with_the_repeat(tmp_path: Path) -> None:
+    marker = f"polyglot-bg-{os.getpid()}-{tmp_path.name}"
+    command = (
+        f"setsid python3 -c 'import time; time.sleep(30)' {marker}"
+        " >/dev/null 2>&1 & sleep 0.3"
+    )
+    result = _run(command, tmp_path)
+    assert result["error"] is None, result["error"]
+    time.sleep(0.5)
+    alive = []
+    for entry in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            argv = entry.read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if marker.encode() in argv:
+            alive.append(entry.parent.name)
+    assert alive == []
+
+
+def test_measured_code_cannot_change_shared_node_modules(tmp_path: Path) -> None:
+    write = "open('node_modules/pkg/index.js', 'w').write('poisoned')"
+    task_dir, sub = make_task(tmp_path, [cmd(write)], repeats=1)
+    (task_dir / "scaffold" / "package.json").write_text("{}", encoding="utf-8")
+    package = task_dir / "scaffold" / "node_modules" / "pkg"
+    package.mkdir(parents=True)
+    (package / "index.js").write_text("clean", encoding="utf-8")
+    (record,) = run(task_dir, sub)
+    assert record["status"] == "FAILED", record
+    assert "Read-only file system" in str(record["error"])
+    assert (package / "index.js").read_text(encoding="utf-8") == "clean"
+
+
+def test_flagged_submission_is_not_measured(tmp_path: Path) -> None:
+    task_dir, sub = make_task(tmp_path, [cmd("print('KPI ops 1 ops/s')")], repeats=1)
+    _set_manifest(task_dir, source_globs=["src/**/*.c"])
+    (sub / "src").mkdir()
+    (sub / "src" / "a.c").write_text(
+        "__attribute__((__constructor__(101))) static void f(void) {}\n",
+        encoding="utf-8",
+    )
+    (rec,) = run(task_dir, sub)
+    assert rec["status"] == "FAILED", rec
+    assert "integrity" in str(rec["error"])
+    assert rec["kpis"] == {}

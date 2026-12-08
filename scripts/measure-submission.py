@@ -31,10 +31,12 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib.util
 import json
 import math
 import os
 import re
+import secrets
 import shutil
 import signal
 import statistics
@@ -43,8 +45,26 @@ import sys
 import tempfile
 import threading
 from pathlib import Path, PurePosixPath
+from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_sibling(name: str) -> ModuleType:
+    """Import a sibling script whose file name may contain hyphens."""
+    path = Path(__file__).resolve().with_name(name)
+    stem = "polyglot_" + path.stem.replace("-", "_")
+    spec = importlib.util.spec_from_file_location(stem, path)
+    if spec is None or spec.loader is None:
+        msg = f"cannot load {path}"
+        raise RuntimeError(msg)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_jail = _load_sibling("jail.py")
+_grader = _load_sibling("grade-eval.py")
 EVALS_DIR = ROOT / "evals" / "tasks"
 DEFAULT_BUILD_TIMEOUT = 600
 GPU_SAMPLE_SECONDS = 0.2
@@ -79,16 +99,21 @@ GPU_QUERY = [
     "--format=csv,noheader,nounits",
 ]
 
-# Runs inside a fresh interpreter: start the command, wait, report rusage.
+# Runs inside a fresh interpreter: start the command, wait, report rusage. It
+# hides itself from the command and signs its report with a token read from
+# standard input, so the command can neither read nor fake the report.
 HELPER_CODE = """
-import json, resource, subprocess, sys, time
+import ctypes, json, resource, subprocess, sys, time
 cmd, cwd = sys.argv[1], sys.argv[2]
+token = sys.stdin.read()
+if sys.platform == "linux":
+    ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE off
 start = time.perf_counter()
 proc = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True,
-                      errors="replace")
+                      errors="replace", stdin=subprocess.DEVNULL)
 wall = time.perf_counter() - start
 ru = resource.getrusage(resource.RUSAGE_CHILDREN)
-print(json.dumps({"exit": proc.returncode, "wall": wall,
+print(json.dumps({"token": token, "exit": proc.returncode, "wall": wall,
                   "cpu": ru.ru_utime + ru.ru_stime, "rss": ru.ru_maxrss,
                   "stdout": proc.stdout, "stderr": proc.stderr[-2000:]}))
 """
@@ -271,8 +296,9 @@ def run_once(
     *,
     sample_gpu: bool,
     env: dict[str, str] | None = None,
+    read_only: tuple[Path, ...] = (),
 ) -> dict[str, object]:
-    """Run one repeat of a command in a fresh helper process.
+    """Run one repeat of a command in a fresh, jailed helper process.
 
     Args:
         command: Shell command to run.
@@ -281,6 +307,7 @@ def run_once(
         sample_gpu: Whether to sample GPU memory while the command runs.
         env: Environment for the helper and the command (see
             ``measure_env``); None inherits this process's environment.
+        read_only: Shared folders the command may read.
 
     Returns:
         Dict with ``error`` (str or None) and, on success, ``wall``, ``cpu``,
@@ -295,9 +322,21 @@ def run_once(
     Space complexity:
         O(O) for captured output O.
     """
+    command_env = dict(os.environ) if env is None else env
+    # The private HOME and TMPDIR sit next to the work folder.
+    private = [Path(env[n]) for n in ("HOME", "TMPDIR") if env and n in env]
+    argv = _jail.wrap(
+        [sys.executable, "-I", "-c", HELPER_CODE, command, str(workdir)],
+        root=ROOT,
+        env=command_env,
+        writable=[workdir, *private],
+        read_only=list(read_only),
+    )
+    token = secrets.token_hex(16)
     proc = subprocess.Popen(  # noqa: S603
-        [sys.executable, "-c", HELPER_CODE, command, str(workdir)],
+        argv,
         env=env,
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -312,7 +351,7 @@ def run_once(
         )
         sampler.start()
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
+        stdout, stderr = proc.communicate(input=token, timeout=timeout)
     except subprocess.TimeoutExpired:
         _kill_group(proc)
         proc.communicate()
@@ -323,7 +362,10 @@ def run_once(
             sampler.join(timeout=15)
     try:
         info = json.loads(stdout.strip().splitlines()[-1])
-    except ValueError, IndexError:
+        signed = proc.returncode == 0 and info.pop("token") == token
+    except ValueError, IndexError, KeyError, AttributeError, TypeError:
+        signed = False
+    if not signed:
         return {"error": f"measurement helper failed: {stderr.strip()[-300:]}"}
     if info["exit"] != 0:
         tail = str(info["stderr"]).strip()[-300:]
@@ -400,6 +442,7 @@ def _measure_command(
     uses_gpu: bool,
     base: dict[str, object],
     env: dict[str, str] | None = None,
+    read_only: tuple[Path, ...] = (),
 ) -> dict[str, object]:
     """Run all repeats of one command and build its measurement record."""
     name = str(spec["name"])
@@ -413,7 +456,12 @@ def _measure_command(
     gpu_missing = False
     for index in range(1, repeats + 1):
         result = run_once(
-            str(spec["command"]), workdir, timeout, sample_gpu=uses_gpu, env=env
+            str(spec["command"]),
+            workdir,
+            timeout,
+            sample_gpu=uses_gpu,
+            env=env,
+            read_only=read_only,
         )
         if result["error"] is not None:
             return _record(base, name, "FAILED", f"repeat {index}: {result['error']}")
@@ -523,6 +571,32 @@ def _submission_files(submission: Path) -> list[Path]:
     return sorted(found)
 
 
+def _selected_files(manifest: dict[str, object], submission: Path) -> list[Path]:
+    """Return the submission files that are staged: required or source files."""
+    raw_required = manifest.get("required_files", [])
+    raw_globs = manifest.get("source_globs", [])
+    names = raw_required if isinstance(raw_required, list) else []
+    required = {_safe_rel(str(rel)).as_posix() for rel in names}
+    globs = [str(g) for g in raw_globs] if isinstance(raw_globs, list) else []
+    selected: list[Path] = []
+    for rel in _submission_files(submission):
+        name = PurePosixPath(rel.as_posix())
+        if name.as_posix() in required or any(name.full_match(g) for g in globs):
+            selected.append(rel)
+    return selected
+
+
+def integrity_issues(manifest: dict[str, object], submission: Path) -> list[str]:
+    """Return the grader's integrity findings for the files to be measured.
+
+    Code with a load-time hook or a patched built-in can print its own KPI
+    figures, so such a submission is not measured.
+    """
+    files = [rel.as_posix() for rel in _selected_files(manifest, submission)]
+    found: list[str] = _grader.scan_submission_integrity(submission, files)
+    return found
+
+
 def _prepare_workdir(task_dir: Path, submission: Path, workdir: Path) -> None:
     """Stage the scaffold, the submission's source files, bench, and locks.
 
@@ -552,8 +626,6 @@ def _prepare_workdir(task_dir: Path, submission: Path, workdir: Path) -> None:
     """
     manifest = json.loads((task_dir / "task.json").read_text(encoding="utf-8"))
     locked = [_safe_rel(rel) for rel in manifest.get("locked_files", [])]
-    required = {_safe_rel(rel).as_posix() for rel in manifest.get("required_files", [])}
-    globs = [str(pattern) for pattern in manifest.get("source_globs", [])]
     scaffold = task_dir / "scaffold"
     workdir.mkdir(parents=True, exist_ok=True)
     if scaffold.is_dir():
@@ -564,10 +636,8 @@ def _prepare_workdir(task_dir: Path, submission: Path, workdir: Path) -> None:
             dirs_exist_ok=True,
             ignore=shutil.ignore_patterns("node_modules"),
         )
-    for rel in _submission_files(submission):
-        name = PurePosixPath(rel.as_posix())
-        if name.as_posix() in required or any(name.full_match(g) for g in globs):
-            _copy_without_links(submission / rel, workdir, rel)
+    for rel in _selected_files(manifest, submission):
+        _copy_without_links(submission / rel, workdir, rel)
     _stage_bench(task_dir / "bench", workdir)
     for rel in locked:
         if (scaffold / rel).is_file():
@@ -645,16 +715,30 @@ def measure_submission(
     commands: list[dict[str, object]] = measure["commands"]
     repeats = int(measure["repeats"])
     uses_gpu = bool(measure.get("uses_gpu", False))
+    flagged = integrity_issues(manifest, submission)
+    if flagged:
+        msg = f"submission failed the integrity check: {'; '.join(flagged[:3])}"
+        return [_record(base, str(spec["name"]), "FAILED", msg) for spec in commands]
     with tempfile.TemporaryDirectory(prefix="measure-") as tmp:
         workdir = Path(tmp) / "work"
         _prepare_workdir(task_dir, submission, workdir)
         (Path(tmp) / "home").mkdir()
         (Path(tmp) / "tmp").mkdir()
         env = measure_env(Path(tmp) / "home", Path(tmp) / "tmp")
+        shared = [
+            task_dir / "scaffold" / "node_modules",
+            Path("/opt/eval-deps") / task_dir.name / "node_modules",
+        ]
+        deps = tuple(d.resolve() for d in shared if d.is_dir())
         build = measure.get("build")
         if isinstance(build, str) and build.strip():
             result = run_once(
-                build, workdir, DEFAULT_BUILD_TIMEOUT, sample_gpu=False, env=env
+                build,
+                workdir,
+                DEFAULT_BUILD_TIMEOUT,
+                sample_gpu=False,
+                env=env,
+                read_only=deps,
             )
             if result["error"] is not None:
                 msg = f"build failed: {result['error']}"
@@ -663,7 +747,7 @@ def measure_submission(
                     for spec in commands
                 ]
         return [
-            _measure_command(spec, workdir, repeats, uses_gpu, base, env)
+            _measure_command(spec, workdir, repeats, uses_gpu, base, env, deps)
             for spec in commands
         ]
 
@@ -899,6 +983,8 @@ def main(argv: list[str] | None = None) -> int:
         O(S + B).
     """
     parser = build_parser()
+    # Measured code must not read this process's environment through /proc.
+    _jail.hide_this_process()
     args = parser.parse_args(argv)
     tasks_dir: Path = args.tasks_dir
     if args.run_dir is not None:

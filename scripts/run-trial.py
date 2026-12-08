@@ -614,40 +614,6 @@ def require_sandbox() -> str:
     return bwrap
 
 
-def sandbox_masked_paths(root: Path) -> list[Path]:
-    """Return host paths the sandbox hides behind empty tmpfs mounts.
-
-    The repository, the user's home (agent logins, transcripts, other
-    clones), temporary dirs (other trials), and ``/run`` (the Docker socket,
-    D-Bus, and other service sockets) are hidden. A path inside another hidden
-    path is dropped, because it is already hidden.
-
-    Args:
-        root: Repository root.
-
-    Returns:
-        Resolved paths, outermost first.
-    """
-    # S108: these temp paths are hidden behind tmpfs here, never written to.
-    candidates = {
-        Path("/tmp"),  # noqa: S108
-        Path("/var/tmp"),  # noqa: S108
-        Path("/run"),
-        Path(tempfile.gettempdir()),
-        Path.home(),
-        root,
-    }
-    resolved = sorted(
-        {p.resolve() for p in candidates if p.exists() and len(p.resolve().parts) > 1},
-        key=lambda p: (len(p.parts), str(p)),
-    )
-    masked: list[Path] = []
-    for path in resolved:
-        if not any(path.is_relative_to(parent) for parent in masked):
-            masked.append(path)
-    return masked
-
-
 def build_bwrap_sandbox_cmd(
     bwrap: str,
     inner_cmd: list[str],
@@ -662,7 +628,7 @@ def build_bwrap_sandbox_cmd(
     """Wrap ``inner_cmd`` so the builder cannot see the repository.
 
     The host root is mounted read-only, then the paths from
-    ``sandbox_masked_paths`` are replaced by empty tmpfs mounts, so
+    ``jail.masked_paths`` are replaced by empty tmpfs mounts, so
     ``evals/tasks/*/reference`` and ``hidden-tests`` do not exist inside.
     Only these come back: the repo ``.venv`` and ``read_only_mounts`` (shared
     dependencies) read-only, ``read_only_files`` and files named on the agent
@@ -684,7 +650,7 @@ def build_bwrap_sandbox_cmd(
     Returns:
         The full ``bwrap`` argument list.
     """
-    masked = sandbox_masked_paths(root)
+    masked = _load_sibling("jail.py").masked_paths(root)
     evals_dir = (root / "evals").resolve()
 
     def hidden(path: Path) -> bool:

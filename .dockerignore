@@ -13,13 +13,19 @@
 **/*.pyc
 
 # Secrets
-**/.env
-**/.env.*
+**/.env*
+**/*.env
 !**/.env.example
+**/*.pem
+**/*.key
+**/.netrc
+**/.npmrc
+**/.aws
 
 # Local agent state, scratch work, and agent worktrees
 **/.claude
 **/.codex
+**/.cursor
 **/.opencode
 **/.superpowers
 

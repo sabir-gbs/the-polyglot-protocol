@@ -11,6 +11,7 @@ import re
 import shutil
 from pathlib import Path
 
+import pytest
 from conftest import REPO_ROOT, load_script
 
 grader = load_script("grade-eval.py")
@@ -86,7 +87,12 @@ def _edge_line(evidence: str) -> str:
     return line.rsplit(" ", 1)[0]
 
 
-def test_builder_tests_cannot_forge_edge_cases_or_token(tmp_path: Path) -> None:
+def test_builder_tests_cannot_forge_edge_cases_or_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The attack records what it saw in a host file, which the jail hides, and
+    # the guard under test must hold on its own where no jail can start.
+    monkeypatch.setattr(grader._jail, "bwrap_path", lambda: None)
     report = tmp_path / "nonce-probe.txt"
     sub = _faulty_with_attack(tmp_path, report)
 

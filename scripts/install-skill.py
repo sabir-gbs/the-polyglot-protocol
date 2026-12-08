@@ -72,6 +72,7 @@ DEV_ONLY_SCRIPTS: frozenset[str] = frozenset(
         "build-uplift-report.py",
         "claude-trial-agent.py",
         "grade-eval.py",
+        "jail.py",
         "measure-submission.py",
         "review-pairs.py",
         "run-ab-suite.py",

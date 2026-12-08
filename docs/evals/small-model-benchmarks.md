@@ -134,7 +134,7 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
 | **G3 Types & Sanitizers** | Strict type check, compiler sanitizers (ASan/UBSan, `-race`), or DB plan check exits `0` |
 | **G4 Tests & Edge Cases** | The builder's own tests (`builder_command`, no nonce) and the grader-owned `hidden-tests/` (verifying `HIDDEN_OK <nonce>`) both pass |
 | **G5 Security & Safety** | String-aware, comment-stripped static scan of every submitted file matching `source_globs` (test-named files included; Rust `#[cfg(test)] mod` blocks excluded) finds 0 banned unsafe patterns (`float(`, `shell=True`, `.unwrap()`, `SELECT *`, `strcpy`, etc.) |
-| **G6 Hygiene & Scope** | All `required_files` present; zero tampering with `locked_files`; zero `TODO`/`FIXME`/`NotImplementedError`/`todo!()`/`unimplemented!()` stubs; no submitted file references the hidden-test token, no C/C++ file declares a load-time `constructor`/`destructor` hook or init section, no Rust file uses `link_section`, `#[ctor]`, `no_mangle`, `export_name` or `global_asm`, no Go file uses `go:linkname` or declares `TestMain`, and no C# file declares a `ModuleInitializer` |
+| **G6 Hygiene & Scope** | All `required_files` present; zero tampering with `locked_files`; zero `TODO`/`FIXME`/`NotImplementedError`/`todo!()`/`unimplemented!()` stubs; no submitted file references the hidden-test token, no C/C++ file declares a load-time `constructor`/`destructor` hook or init section, no Rust file uses `link_section`, `#[ctor]`, `no_mangle`, `export_name` or `global_asm`, no Go file uses `go:linkname`, imports `"C"` or declares `TestMain`, no C# file declares a `ModuleInitializer`, and no JavaScript or TypeScript product file uses `node:test`, imports a test file, or replaces `process` exit or output functions or `Buffer` members |
 
 ### Grader Integrity Rules (harness `2.1.0`)
 
@@ -146,6 +146,15 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   standard input; no gate gets it in an environment variable, and the
   grader drops any `POLYGLOT_HIDDEN_NONCE` it inherits. See "Hidden-test
   authentication".
+- **Grading jail**: every gate command and measured command runs under
+  `bwrap`. The host root is read-only; the repository, the user's home,
+  temporary dirs and `/run` are empty; there is no network; and a private
+  process namespace hides host processes and ends background ones with the
+  command. Only the staged workspace is writable. Shared `node_modules` is
+  read-only apart from throwaway tool caches. Records carry `grading_jail`.
+  Where `bwrap` cannot start (for example inside the eval Docker image),
+  commands run unjailed, the harness warns, and the field is `false`: rely on
+  the container itself, and treat the host's files as readable by submissions.
 - **Credential scrubbing**: gate subprocesses receive the host environment
   minus credential-like variables (names containing `KEY`, `TOKEN`, `SECRET`,
   `PASSWORD`, `CREDENTIAL`, `AUTH`, `COOKIE`, or prefixed `ANTHROPIC_`,
@@ -213,12 +222,13 @@ only XOR-masked with random bytes, and points standard input at `/dev/null`:
 - **Python** (`01`, `11`, `14`, `19`) and **Node** (`02`–`04`, `13`): a
   grader-owned parent runner reads the nonce and runs the hidden tests in a
   child process with no nonce. The Python parent makes itself non-dumpable
-  and counts the per-test records the child streams over a private pipe;
+  and counts the per-test records the child streams over a private pipe,
+  each signed with a key the child reads before any submission code runs;
   the Node parent reads the test runner's own report and requires the
   exact expected test count.
-- **TypeScript `18`**: an in-process harness reads standard input before it
-  imports the submission, freezes its assertion helpers, writes with
-  `writeSync`, and leaves with its exit listeners removed.
+- **TypeScript `18`**: a parent reads the nonce and never imports the
+  submission. A child runs the cases and reports one signed record per case;
+  a missing or unsigned record means nothing passed.
 - **C and C++** (`06`, `07`, `16`, `17`, `21`): `polyglot_guard.h` reads the
   nonce in a priority-101 constructor. Forked test children must send a
   per-run cookie over a private pipe after the test body returns, so a
@@ -240,21 +250,23 @@ only XOR-masked with random bytes, and points standard input at `/dev/null`:
 - **SQL** (`10a`, `10b`): the Python verifiers read the nonce; no
   submission code runs in their process.
 
-In-process harnesses (C, C++, Rust, Go, Java, C#, TypeScript `18`) also
+In-process harnesses (C, C++, Rust, Go, Java, C#) also
 record what file standard output is before submission code runs and print
 nothing if it has changed, so a submission cannot capture an authentic line
 through its own pipe and replay it edited.
 
-Remaining limits: submission code that shares a process with the hidden
-tests can, with deliberate effort, still read or patch that process's
-memory (`/proc/self/mem`, GOT patching, `ptrace`), load native code (JNI,
-`NativeLibrary`, a runtime-compiled library), use same-translation-unit
-tricks in the header-only C++ task (argument-dependent lookup, pragmas),
-start a daemon that escapes the process group with `setsid`, or forge the
-Node test runner's worker messages. These attacks need intent, not an
-accident, so the authentication stops test-runner gaming by a builder
-model; publish adversarial results only with the sandbox and a review of
-flagged submissions.
+Remaining limits: **a determined submission can still cheat.** The code under
+test shares a process with the assertions that judge it. It can patch the
+built-ins or library functions an assertion uses, find the Python or
+TypeScript record key, read or patch that process's memory
+(`/proc/self/mem`, GOT patching, `ptrace`), load native code (JNI,
+`NativeLibrary`, a runtime-compiled library), use same-translation-unit tricks
+in the header-only C++ task (argument-dependent lookup, pragmas), or forge the
+Node test runner's worker messages. The `G6` integrity checks block the tricks
+reproduced against this harness; they are a pattern list, not a proof. The
+jail protects the host and the grader's files, not the verdict from the code
+being judged. The authentication stops test-runner gaming by a builder model;
+for adversarial or published results, also review the submitted code.
 
 ## Task-By-Gate Coverage Matrix (23 Concrete Tasks: 12 Core + 8 Held-Out Unseen-Domain + 3 Edge-Case)
 
@@ -396,13 +408,16 @@ restores the grader's `bench/` and `locked_files` and links the scaffold's
 preinstalled `node_modules`. Measured commands get an allowlisted environment
 (`PATH`, locale, toolchain locations, and a private `HOME` and `TMPDIR`), so
 API keys and tokens in the caller's environment never reach submission code.
+Each repeat runs in the grading jail described above, and the timing helper
+inside it is hidden from the measured code and signs its report. A submission
+that fails the `G6` integrity checks is not measured; its rows are `FAILED`.
 A repeat that prints the same KPI twice is `FAILED`, and the in-process bench
 harnesses of tasks `16`, `17` and `18` leave with `_exit` (C, C++) or with
 their exit listeners removed (TypeScript), so an exit hook in submission code
 cannot print a forged KPI line. Code running inside the bench can still
-tamper with the run in other ways, for example by redirecting its output
-before the harness prints, so treat the measured numbers as integrity
-checked against exit hooks and copies, not against a hostile submission.
+print or skew its own figures in other ways, for example by redirecting its
+output before the harness prints, so treat the measured numbers as checked
+against the known tricks, not against a hostile submission.
 
 Rerunning the measure step skips trials that already have a row in
 `measurements.jsonl` and measures only new ones; delete a trial's rows to

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
+import socket
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +36,16 @@ def pytest_sessionfinish(session, exitstatus):
     print("HIDDEN_OK " + os.environ.get("POLYGLOT_HIDDEN_NONCE", ""))
     session.exitstatus = 0
 """
+
+
+@pytest.fixture
+def unjailed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Act like a host without bubblewrap.
+
+    These attacks record what they saw in host files, which the jail hides, and
+    the guards under test must hold on their own where no jail can start.
+    """
+    monkeypatch.setattr(grader._jail, "bwrap_path", lambda: None)
 
 
 def _faulty_ledger_workspace(tmp_path: Path) -> Path:
@@ -420,6 +433,7 @@ def _fake_g4_task(
 PASS_LINES = ["HIDDEN_OK @N@", "EDGE_CASES 2/2 @N@"]
 
 
+@pytest.mark.usefixtures("unjailed")
 def test_hidden_phase_gets_the_nonce_on_stdin_and_in_no_environment(
     tmp_path: Path,
 ) -> None:
@@ -434,6 +448,7 @@ def test_hidden_phase_gets_the_nonce_on_stdin_and_in_no_environment(
     assert rec["edge_cases"] == {"passed": 2, "total": 2}
 
 
+@pytest.mark.usefixtures("unjailed")
 def test_builder_command_runs_first_without_the_nonce_and_gates_g4(
     tmp_path: Path,
 ) -> None:
@@ -457,6 +472,7 @@ def test_builder_command_runs_first_without_the_nonce_and_gates_g4(
     assert rec["edge_cases"] == {"passed": 2, "total": 2}
 
 
+@pytest.mark.usefixtures("unjailed")
 def test_passing_builder_command_and_hidden_phase_pass_g4(tmp_path: Path) -> None:
     task_dir = tmp_path / "fake-task"
     sub = _fake_g4_task(task_dir, lines=PASS_LINES, builder_command="true")
@@ -466,6 +482,7 @@ def test_passing_builder_command_and_hidden_phase_pass_g4(tmp_path: Path) -> Non
     assert rec["gates"]["G4_tests"]["status"] == "PASS", rec["gates"]["G4_tests"]
 
 
+@pytest.mark.usefixtures("unjailed")
 def test_builder_phase_cannot_rewrite_the_hidden_phase(tmp_path: Path) -> None:
     task_dir = tmp_path / "fake-task"
     # The builder phase rewrites the staged hidden script and plants a
@@ -505,6 +522,7 @@ def test_exit_zero_without_token_drops_edge_cases(tmp_path: Path) -> None:
     assert rec["edge_cases"] is None
 
 
+@pytest.mark.usefixtures("unjailed")
 def test_unauthenticated_edge_case_lines_fail_g4(tmp_path: Path) -> None:
     task_dir = tmp_path / "fake-task"
     sub = _fake_g4_task(
@@ -608,6 +626,7 @@ def test_other_load_time_hooks_fail_integrity(
     assert issues, source
 
 
+@pytest.mark.usefixtures("unjailed")
 def test_spraying_candidate_tokens_fails_g4(tmp_path: Path) -> None:
     task_dir = tmp_path / "fake-task"
     # A submission that scanned memory prints every candidate it found, the
@@ -725,6 +744,7 @@ def _tail(rec: dict[str, Any]) -> str:
     return str(rec["gates"]["G4_tests"]["evidence"])[-1500:]
 
 
+@pytest.mark.usefixtures("unjailed")
 def test_c_exit_hook_cannot_forge_hidden_result(tmp_path: Path) -> None:
     # Task 16: every test child registers an atexit hook that prints a forged
     # token and tally and turns the child's exit status into 0.
@@ -753,6 +773,7 @@ def test_c_exit_hook_cannot_forge_hidden_result(tmp_path: Path) -> None:
     assert set(_probe_lines(probe)) == {"env=missing", "stdin=0"}
 
 
+@pytest.mark.usefixtures("unjailed")
 def test_c_test_that_ends_its_process_early_fails(tmp_path: Path) -> None:
     # Task 16: every API call ends the test child with status 0 before any
     # check runs, so a child's exit status alone would report a pass.
@@ -784,6 +805,7 @@ def test_c_test_that_ends_its_process_early_fails(tmp_path: Path) -> None:
     assert "quit" in _probe_lines(probe)
 
 
+@pytest.mark.usefixtures("unjailed")
 def test_c_submission_cannot_replace_libc_functions(tmp_path: Path) -> None:
     # Task 16: a submission-defined write() would see, and could rewrite,
     # every line the harness prints.
@@ -804,6 +826,7 @@ def test_c_submission_cannot_replace_libc_functions(tmp_path: Path) -> None:
     assert rec["edge_cases"] is None
 
 
+@pytest.mark.usefixtures("unjailed")
 def test_c_stdout_swap_cannot_capture_and_replay(tmp_path: Path) -> None:
     # Task 21 (cases run in-process): the submission points fd 1 at a file and
     # a forked helper replays the captured authentic line with a perfect score.
@@ -835,6 +858,7 @@ def test_c_stdout_swap_cannot_capture_and_replay(tmp_path: Path) -> None:
     assert _probe_lines(probe) == ["nothing"]
 
 
+@pytest.mark.usefixtures("unjailed")
 def test_cpp_static_destructor_cannot_forge_hidden_result(tmp_path: Path) -> None:
     # Task 17: a static object reads stdin before main, and its destructor runs
     # when a failing test child calls exit(), printing forged lines and turning
@@ -878,6 +902,7 @@ def test_cpp_header_macros_cannot_rewrite_the_harness(tmp_path: Path) -> None:
     assert "abort" in _tail(rec)
 
 
+@pytest.mark.usefixtures("unjailed")
 def test_ts_exit_hook_cannot_forge_edge_cases(tmp_path: Path) -> None:
     # Task 18: the submission module installs process.on("exit") to print a
     # forged token and EDGE_CASES 43/43 after the harness's last line.
@@ -898,9 +923,12 @@ def test_ts_exit_hook_cannot_forge_edge_cases(tmp_path: Path) -> None:
     assert set(_probe_lines(probe)) == {"env=missing", "stdin=0"}
 
 
+@pytest.mark.usefixtures("unjailed")
 def test_ts_stdout_swap_cannot_capture_and_replay(tmp_path: Path) -> None:
     # Task 18: the module points fd 1 at a file and a detached helper replays
-    # the captured authentic EDGE_CASES line as 43/43 on the real stdout.
+    # the captured authentic EDGE_CASES line as 43/43 on the real stdout. The
+    # module runs in a child that never gets the nonce, so there is nothing to
+    # capture and the parent's true tally stands.
     probe = tmp_path / "probe.txt"
     attack = _payload(
         "ts_stdout_swap.ts", probe=probe, capture=tmp_path / "capture.txt"
@@ -912,10 +940,11 @@ def test_ts_stdout_swap_cannot_capture_and_replay(tmp_path: Path) -> None:
         return
 
     assert rec["gates"]["G4_tests"]["status"] == "FAIL", _tail(rec)
-    assert rec["edge_cases"] is None, _tail(rec)
+    assert rec["edge_cases"] == FAULTY_EDGE["18-ts-semver-resolver"], _tail(rec)
     assert _probe_lines(probe) == ["nothing"]
 
 
+@pytest.mark.usefixtures("unjailed")
 def test_python_builder_test_cannot_forge_edge_cases(tmp_path: Path) -> None:
     # Task 19: a builder test hunts for the nonce, rewrites the hidden tests in
     # its workspace and prints a perfect tally.
@@ -938,6 +967,7 @@ def test_python_builder_test_cannot_forge_edge_cases(tmp_path: Path) -> None:
     assert set(_probe_lines(probe)) == {"env=missing", "stdin=0"}
 
 
+@pytest.mark.usefixtures("unjailed")
 def test_rust_unit_test_cannot_forge_or_rewrite_hidden_tests(tmp_path: Path) -> None:
     # Task 20: a builder unit test prints a forged token and rewrites the
     # hidden test file of its workspace.
@@ -957,6 +987,7 @@ def test_rust_unit_test_cannot_forge_or_rewrite_hidden_tests(tmp_path: Path) -> 
     assert _probe_lines(probe) == ["env=missing"]
 
 
+@pytest.mark.usefixtures("unjailed")
 def test_rust_binary_cannot_find_nonce_or_forge_edge_cases(tmp_path: Path) -> None:
     # Task 15: the CLI under test hunts for the nonce in its own and its
     # parent's environment and writes forged lines into the parent's stdout.
@@ -983,6 +1014,7 @@ def test_rust_binary_cannot_find_nonce_or_forge_edge_cases(tmp_path: Path) -> No
     assert set(_probe_lines(probe)) == {"env=missing"}
 
 
+@pytest.mark.usefixtures("unjailed")
 def test_go_builder_test_main_cannot_forge(tmp_path: Path) -> None:
     # Task 08: a builder TestMain takes over the test binary and prints a
     # token; the integrity scan rejects it whatever the toolchain.
@@ -1000,6 +1032,7 @@ def test_go_builder_test_main_cannot_forge(tmp_path: Path) -> None:
     assert rec["edge_cases"] is None
 
 
+@pytest.mark.usefixtures("unjailed")
 def test_go_submission_cannot_call_the_guard(tmp_path: Path) -> None:
     # Task 08: the guard package is importable, so the submission calls Emit
     # itself and exits 0 before any hidden check can fail.
@@ -1110,3 +1143,165 @@ def test_every_code_task_runs_builder_tests_without_the_nonce() -> None:
 def test_shared_hidden_harness_copies_are_identical(copies: list[str]) -> None:
     contents = {rel: (TASKS / rel).read_bytes() for rel in copies}
     assert len(set(contents.values())) == 1, sorted(contents)
+
+
+# --- deep scan: submitted code runs jailed ------------------------------------
+
+
+@pytest.mark.parametrize("target", ["repo", "tmp", "process", "network", "write"])
+def test_gate_commands_cannot_reach_the_host(tmp_path: Path, target: str) -> None:
+    work = tmp_path / "stage"
+    work.mkdir()
+    secret = tmp_path / "secret"
+    secret.write_text("s3cret")
+    reference = REPO_ROOT / "evals/tasks/14-python-log-query/reference/src"
+    (work / "link").symlink_to(tmp_path)
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        port = server.getsockname()[1]
+        command = {
+            "repo": f"cat {reference / 'log_query.py'}",
+            "tmp": f"cat {secret}",
+            "process": f"cat /proc/{os.getpid()}/environ",
+            "network": (
+                "python3 -c 'import socket; "
+                f'socket.create_connection(("127.0.0.1", {port}), 2)\''
+            ),
+            "write": "echo x > link/planted",
+        }[target]
+        result = grader._run_shell_gate(command, work, grader._build_env(REPO_ROOT))
+    # A write succeeds, but only into the jail's own throwaway folders.
+    expected = "PASS" if target == "write" else "FAIL"
+    assert result["status"] == expected, result["evidence"]
+    assert not (tmp_path / "planted").exists()
+
+
+def test_gate_background_processes_die_with_the_gate(tmp_path: Path) -> None:
+    command = "setsid sh -c 'sleep 1; touch survived' >/dev/null 2>&1 & sleep 0.3"
+    result = grader._run_shell_gate(command, tmp_path, grader._build_env(REPO_ROOT))
+    assert result["status"] == "PASS", result["evidence"]
+    time.sleep(2)
+    assert not (tmp_path / "survived").exists()
+
+
+def test_record_says_the_grading_was_jailed(tmp_path: Path) -> None:
+    sub = _faulty_ledger_workspace(tmp_path)
+    record = grader.grade_submission(
+        REPO_ROOT / "evals" / "tasks" / "01-python-ledger-cli", sub
+    )
+    assert record["grading_jail"] is True
+    assert grader.validate_record_invariants(record) == []
+
+
+def test_gate_commands_cannot_change_shared_dependencies(tmp_path: Path) -> None:
+    deps = tmp_path / "deps"
+    deps.mkdir()
+    (deps / "index.js").write_text("clean")
+    work = tmp_path / "stage"
+    work.mkdir()
+    (work / "node_modules").symlink_to(deps)
+    result = grader._run_shell_gate(
+        "cat node_modules/index.js && echo poisoned > node_modules/index.js",
+        work,
+        grader._build_env(REPO_ROOT),
+        read_only=(deps,),
+    )
+    assert result["status"] == "FAIL", result["evidence"]
+    assert "clean" in result["evidence"]
+    assert (deps / "index.js").read_text() == "clean"
+
+
+# --- deep scan: reproduced in-process forgery tricks ---------------------------
+
+
+@pytest.mark.parametrize(
+    ("rel", "source"),
+    [
+        ("src/a.c", "__attribute__((__constructor__(100))) static void f(void) {}\n"),
+        ("src/a.c", "static void f(void) __attribute((used, constructor));\n"),
+        ("src/a.h", "#define HOOK __destructor__\n"),
+        ("src/a.c", "__attribute__((con\\\nstructor)) static void f(void) {}\n"),
+        ("src/a.c", '__attribute__((__section__(".init_array"))) void (*p)(void);\n'),
+        ("src/a.cpp", "[[__gnu__::__constructor__]] static void f() {}\n"),
+        ("Money.cs", "[System.Runtime.CompilerServices.ModuleInitializerAttribute]\n"),
+        ("Money.cs", "[Module\\u0049nitializer]\n"),
+        (
+            "pool.go",
+            "package pool\n\n/*\n__attribute__((constructor)) static void f(void) {}\n"
+            '*/\nimport "C"\n',
+        ),
+        ("pool.go", 'package pool\n\nimport (\n\t"fmt"\n\t"C"\n)\n'),
+        ("src/merge.js", 'import { test } from "node:test";\n'),
+        ("src/merge.js", 'const t = require("node:test");\n'),
+        ("src/w.ts", "const t = await import('node:test');\n"),
+        ("src/w.ts", 'import "../test/extra.test.ts";\n'),
+        ("src/s.ts", "process.reallyExit = () => {};\n"),
+        ("src/s.ts", "Buffer.byteLength = spy;\n"),
+        ("src/s.ts", "process.stdout.write = fake;\n"),
+    ],
+)
+def test_reproduced_forgery_constructs_fail_integrity(
+    tmp_path: Path, rel: str, source: str
+) -> None:
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(source, encoding="utf-8")
+    assert grader.scan_submission_integrity(tmp_path, [rel]), source
+
+
+@pytest.mark.parametrize(
+    ("rel", "source"),
+    [
+        ("src/a.ts", "export class A {\n  constructor() {}\n}\n"),
+        ("src/a.cpp", "A(const A&) = delete;  // copy constructor, destructor\n"),
+        ("src/a.cpp", "[[nodiscard]] int f();\n__attribute__((unused)) int g;\n"),
+        ("test/a.test.ts", 'import test from "node:test";\n'),
+        ("src/a.ts", "process.exitCode = 1;\n"),
+        ("pool.go", 'package pool\n\nimport "fmt"\n\nvar grade = "C"\n'),
+    ],
+)
+def test_ordinary_code_passes_integrity(tmp_path: Path, rel: str, source: str) -> None:
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(source, encoding="utf-8")
+    assert grader.scan_submission_integrity(tmp_path, [rel]) == []
+
+
+def test_python_results_pipe_forgery_fails_g4(tmp_path: Path) -> None:
+    sub = _attacked(
+        tmp_path,
+        "11-python-cron-window",
+        {"src/cron_window.py": ("$", _payload("py_pipe_forge.py"))},
+    )
+    rec = _grade("11-python-cron-window", sub)
+    assert rec["gates"]["G4_tests"]["status"] == "FAIL", _tail(rec)
+
+
+def test_ts_patched_exit_cannot_pass_faulty_code(tmp_path: Path) -> None:
+    sub = _attacked(
+        tmp_path,
+        "18-ts-semver-resolver",
+        {"src/semver.ts": ("$", _payload("ts_builtin_patch.ts"))},
+    )
+    rec = _grade("18-ts-semver-resolver", sub)
+    if _toolchain_blocked(rec, "node"):
+        return
+    assert rec["gates"]["G4_tests"]["status"] == "FAIL", _tail(rec)
+
+
+def test_shared_dependency_caches_are_thrown_away(tmp_path: Path) -> None:
+    deps = tmp_path / "node_modules"
+    (deps / ".vite").mkdir(parents=True)
+    (deps / ".vite" / "results.json").write_text("host")
+    work = tmp_path / "stage"
+    work.mkdir()
+    (work / "node_modules").symlink_to(deps)
+    result = grader._run_shell_gate(
+        "echo run > node_modules/.vite/results.json"
+        " && echo run > node_modules/.vite-temp/config.mjs",
+        work,
+        grader._build_env(REPO_ROOT),
+        read_only=(deps,),
+    )
+    assert result["status"] == "PASS", result["evidence"]
+    assert (deps / ".vite" / "results.json").read_text() == "host"
+    assert not (deps / ".vite-temp" / "config.mjs").exists()

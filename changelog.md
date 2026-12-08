@@ -79,6 +79,16 @@ remediation PRD.
   `global_asm` and C# module initializers. Adversarial forge tests cover
   tasks `07`, `08`, `15`–`21`; remaining in-process limits are listed in
   `docs/evals/small-model-benchmarks.md`.
+- `CRIT-04`..`CRIT-06` follow-up (deep scan, 2026-12-07): graded and measured
+  commands now run under bubblewrap with no network and no sight of the
+  repository, home or host processes (records carry `grading_jail`; where
+  bubblewrap cannot start, such as the eval image, it is `false`). The timing
+  helper signs its report; flagged submissions are not measured; task `18`
+  runs the submission in a child that never gets the nonce; the Python runner
+  rejects unsigned result records; `G6` catches more load-hook spellings,
+  cgo, `node:test` in product code and patched built-ins; `.dockerignore`
+  drops more secret file names. A determined submission can still cheat inside
+  its own test process.
 - `HIGH-01`: blind review no longer gives the arm away so easily.
   `blind-pair.py --strip-mode code-only` (the `review-pairs.py` default)
   removes both sides' own tests, Rust test items, and notes, and strips

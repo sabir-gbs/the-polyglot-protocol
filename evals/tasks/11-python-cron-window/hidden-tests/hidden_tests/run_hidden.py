@@ -8,9 +8,12 @@ the nonce or the tally:
    its ``/proc/<pid>/environ``, ``fd`` or ``mem``) and reads the per-run nonce
    from standard input before anything else runs. The nonce is never in any
    environment.
-2. A child runs only the hidden tests, with standard input closed, and streams
-   one JSON record per collected test and per test phase over a private pipe.
-   The parent reads all of it before deciding anything.
+2. A child runs only the hidden tests and streams one JSON record per
+   collected test and per test phase over a private pipe. It signs each record
+   with a per-run key it reads from standard input before any submission code
+   runs, so a plain write to the pipe is rejected (code that digs through this
+   process's objects can still find the key). The parent reads all of it before
+   deciding anything.
 3. The parent prints ``HIDDEN_OK <nonce>`` only when every hidden test passed,
    then, for an edge-case task, ``EDGE_CASES <passed>/<total> <nonce>`` as the
    last stdout line.
@@ -30,6 +33,7 @@ import contextlib
 import ctypes
 import json
 import os
+import secrets
 import signal
 import subprocess
 import sys
@@ -82,12 +86,13 @@ def parse_edge_mode(argv: list[str]) -> EdgeMode:
 class _Reporter:
     """Pytest plugin that streams collection and per-phase outcomes as JSON."""
 
-    def __init__(self, sink: IO[str], mode: EdgeMode) -> None:
+    def __init__(self, sink: IO[str], mode: EdgeMode, key: str) -> None:
         self.sink = sink
         self.mode = mode
+        self.key = key
 
     def emit(self, record: dict[str, Any]) -> None:
-        self.sink.write(json.dumps(record) + "\n")
+        self.sink.write(f"{self.key} {json.dumps(record)}\n")
         self.sink.flush()
 
     def pytest_configure(self, config: Any) -> None:
@@ -118,11 +123,12 @@ class _Reporter:
 def hidden_child(mode: EdgeMode) -> int:
     """Run the hidden tests and stream results to the inherited pipe."""
     make_undumpable()
+    key = sys.stdin.read().strip()
     import pytest  # only the child needs pytest
 
     fd = int(os.environ.pop(RESULTS_FD_ENV))
     with os.fdopen(fd, "w", encoding="utf-8") as sink:
-        reporter = _Reporter(sink, mode)
+        reporter = _Reporter(sink, mode, key)
         code = int(pytest.main([*PYTEST_ARGS, str(HIDDEN_DIR)], plugins=[reporter]))
         reporter.emit({"kind": "finished", "exit": code})
     return code
@@ -151,11 +157,15 @@ class _Records:
     corrupt: bool = False
 
 
-def _parse_records(lines: list[str]) -> _Records:
+def _parse_records(lines: list[str], key: str) -> _Records:
     rec = _Records()
     for line in lines:
+        signature, _, body = line.partition(" ")
+        if signature != key:
+            rec.corrupt = True
+            continue
         try:
-            item = json.loads(line)
+            item = json.loads(body)
             kind = item["kind"]
             if kind == "collected":
                 node = str(item["nodeid"])
@@ -181,15 +191,16 @@ def _test_passed(phases: list[tuple[str, str]]) -> bool:
     return calls == ["passed"] and not bad and len(phases) == 3
 
 
-def tally_hidden(lines: list[str], exit_code: int | None) -> HiddenResult:
+def tally_hidden(lines: list[str], key: str, exit_code: int | None) -> HiddenResult:
     """Turn the hidden child's records and exit code into a trusted tally.
 
     Args:
-        lines: JSON records read from the results pipe.
+        lines: Signed JSON records read from the results pipe.
+        key: Signature every record must start with.
         exit_code: Child exit code, or None when it timed out.
 
     Returns:
-        ``HiddenResult``. Duplicate or unreadable records, a missing or
+        ``HiddenResult``. Unsigned, duplicate or unreadable records, a missing or
         mismatched ``finished`` record, or an abnormal exit make the run
         untrusted: nothing passes and the edge count is 0.
 
@@ -202,7 +213,7 @@ def tally_hidden(lines: list[str], exit_code: int | None) -> HiddenResult:
     Space complexity:
         O(T) for T collected tests.
     """
-    rec = _parse_records(lines)
+    rec = _parse_records(lines, key)
     edge_ids = {node for node, edge in rec.collected.items() if edge}
     result = HiddenResult(edge_total=len(edge_ids))
     trusted = (
@@ -231,8 +242,11 @@ def _run_captured(
     env: dict[str, str],
     timeout_s: int,
     pass_fds: tuple[int, ...] = (),
+    stdin_text: str = "",
 ) -> tuple[int | None, str]:
-    """Run a child in its own session with stdout+stderr captured, stdin closed.
+    """Run a child in its own session with stdout+stderr captured.
+
+    Its standard input holds ``stdin_text`` and then ends.
 
     Returns ``(exit code or None on timeout, decoded output)``. On timeout the
     process group is killed and the pipe is closed without waiting for EOF, so
@@ -243,14 +257,14 @@ def _run_captured(
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.PIPE,
         pass_fds=pass_fds,
         start_new_session=True,
     )
     for fd in pass_fds:
         os.close(fd)
     try:
-        out, _ = proc.communicate(timeout=timeout_s)
+        out, _ = proc.communicate(input=stdin_text.encode(), timeout=timeout_s)
     except subprocess.TimeoutExpired:
         _kill_group(proc)
         if proc.stdout is not None:
@@ -273,12 +287,15 @@ def run_hidden_child(env: dict[str, str], argv: list[str]) -> HiddenResult:
     reader.start()
     child_argv = [sys.executable, str(Path(__file__).resolve()), CHILD_FLAG, *argv]
     child_env = {**env, RESULTS_FD_ENV: str(write_fd)}
-    code, output = _run_captured(child_argv, child_env, HIDDEN_TIMEOUT_S, (write_fd,))
+    key = secrets.token_hex(16)
+    code, output = _run_captured(
+        child_argv, child_env, HIDDEN_TIMEOUT_S, (write_fd,), key
+    )
     reader.join(timeout=10)
     if reader.is_alive():
         # Someone else still holds the write end: the results cannot be trusted.
         return HiddenResult(output=output)
-    result = tally_hidden(list(lines), code)
+    result = tally_hidden(list(lines), key, code)
     result.output = output
     return result
 

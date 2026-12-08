@@ -5,43 +5,34 @@
 // - print `HIDDEN_OK <nonce>` only when every case passed,
 // - print `EDGE_CASES <passed>/<total> <nonce>` as the very last stdout line.
 //
-// The submission runs in this process, so the runner protects its secret and
-// its own machinery before the submission is imported:
-// - it reads the per-run nonce from standard input first (the grader sends it
-//   nowhere else) and keeps it only as XOR-masked bytes, never as a string;
-// - it freezes `assert` and keeps its own references to the functions it uses
-//   to write output and exit, so patching `fs`, `Buffer`, `process` or
-//   `assert` later changes nothing here;
-// - it writes through fs.writeSync on fd 1, so patching console or
-//   process.stdout cannot reorder or swallow its lines;
-// - it removes every `exit` listener and exits right after its last line, so
-//   an exit hook in the submission cannot print after it or change its code;
-// - it writes a nonce line only while fd 1 still names the file it named
-//   before the import, so a submission that swaps fd 1 for a file or pipe of
-//   its own cannot capture an authentic line and replay it edited.
+// The submission is untrusted, so it never shares a process with the nonce:
+// - the parent reads the per-run nonce from standard input (the grader sends it
+//   nowhere else), keeps it only as XOR-masked bytes, never imports the
+//   submission, and prints the verdict;
+// - a child runs the cases. It reads a per-run key from standard input before it
+//   imports the submission and signs one record per case with it on fd 3. A
+//   missing, unsigned or out-of-order record means nothing passed;
+// - the child freezes `assert`, keeps its own references to the functions it
+//   uses to write and exit, and removes every `exit` listener before leaving.
+// Code that shares the child with the cases can still cheat with deliberate
+// effort, for example by patching the built-ins an assertion relies on.
 // A line the submission prints cannot carry the nonce, and the grader fails
 // any HIDDEN_OK or EDGE_CASES line without it.
 import assert from "node:assert/strict";
-import { randomFillSync } from "node:crypto";
-import { readlinkSync, readSync, writeSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { randomBytes, randomFillSync } from "node:crypto";
+import { readFileSync, readSync, writeSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
+
+const CHILD_FLAG = "--hidden-child";
+const CHILD_TIMEOUT_MS = 100_000;
+const RESULTS_FD = 3;
 
 Object.freeze(assert);
 const writeOut = writeSync;
-const allocBytes = Buffer.alloc.bind(Buffer);
-const bytesOf = (text: string): Buffer => Buffer.from(text, "utf8");
 const removeAllListeners = process.removeAllListeners.bind(process);
 const exitNow = process.exit.bind(process);
-const readLink = readlinkSync;
-
-/** What fd 1 names right now (for example `pipe:[1234]`), or "" if unknown. */
-function stdoutTarget(): string {
-  try {
-    return readLink("/proc/self/fd/1");
-  } catch {
-    return "";
-  }
-}
 
 /** Read the first stdin line as XOR-masked bytes, before any submission code runs. */
 function readMaskedNonce(): { readonly masked: Uint8Array; readonly key: Uint8Array } {
@@ -69,21 +60,19 @@ function readMaskedNonce(): { readonly masked: Uint8Array; readonly key: Uint8Ar
   return { masked, key };
 }
 
-const NONCE = readMaskedNonce();
-const STDOUT_TARGET = stdoutTarget();
+type Nonce = ReturnType<typeof readMaskedNonce>;
 
 /** Write `<prefix> <nonce>\n` without ever building the nonce as a string. */
-function outWithNonce(prefix: string): void {
-  if (STDOUT_TARGET === "" || stdoutTarget() !== STDOUT_TARGET) return;
-  const head = bytesOf(`${prefix} `);
-  const line = allocBytes(head.length + NONCE.masked.length + 1);
+function outWithNonce(nonce: Nonce, prefix: string): void {
+  const head = Buffer.from(`${prefix} `, "utf8");
+  const line = Buffer.alloc(head.length + nonce.masked.length + 1);
   for (let i = 0; i < head.length; i++) line[i] = head[i] ?? 0;
-  for (let i = 0; i < NONCE.masked.length; i++) {
-    line[head.length + i] = (NONCE.masked[i] ?? 0) ^ (NONCE.key[i] ?? 0);
+  for (let i = 0; i < nonce.masked.length; i++) {
+    line[head.length + i] = (nonce.masked[i] ?? 0) ^ (nonce.key[i] ?? 0);
   }
   line[line.length - 1] = 0x0a;
   writeOut(1, line);
-  for (let i = 0; i < line.length; i++) line[i] = 0;
+  line.fill(0);
 }
 
 type Api = typeof import("../src/semver.ts");
@@ -885,12 +874,9 @@ const cases: Case[] = [
   },
 ];
 
-async function main(): Promise<void> {
-  if (NONCE.masked.length === 0 || STDOUT_TARGET === "") {
-    out("no hidden-test nonce on standard input");
-    removeAllListeners("exit");
-    exitNow(1);
-  }
+/** Run every case against the submission and report each one on fd 3. */
+async function runChild(): Promise<void> {
+  const key = readFileSync(0, "latin1").trim();
   let api: Api | null = null;
   try {
     api = await import("../src/semver.ts");
@@ -898,35 +884,74 @@ async function main(): Promise<void> {
     out(`not ok - import src/semver.ts: ${describeError(err)}`);
   }
 
-  let passed = 0;
-  let edgePassed = 0;
-  const edgeTotal = cases.filter((c) => c.edge).length;
-  let index = 0;
-  for (const c of cases) {
-    index++;
+  // Indexed loop: a patched array iterator must not choose which cases run.
+  for (let i = 0; i < cases.length; i++) {
+    const c = cases[i] as Case;
     const tag = c.edge ? " [edge]" : "";
+    let verdict = "fail";
     if (api === null) {
-      out(`not ok ${index} - ${c.name}${tag}: module failed to load`);
-      continue;
+      out(`not ok ${i + 1} - ${c.name}${tag}: module failed to load`);
+    } else {
+      try {
+        await c.run(api);
+        verdict = "pass";
+        out(`ok ${i + 1} - ${c.name}${tag}`);
+      } catch (err) {
+        out(`not ok ${i + 1} - ${c.name}${tag}: ${describeError(err)}`);
+      }
     }
-    try {
-      await c.run(api);
-      passed++;
-      if (c.edge) edgePassed++;
-      out(`ok ${index} - ${c.name}${tag}`);
-    } catch (err) {
-      out(`not ok ${index} - ${c.name}${tag}: ${describeError(err)}`);
-    }
+    writeOut(RESULTS_FD, `${key} ${i} ${verdict}\n`);
   }
+  writeOut(RESULTS_FD, `${key} done\n`);
+  removeAllListeners("exit");
+  exitNow(0);
+}
 
+/** Read the child's records; null unless every case has one signed verdict. */
+function readVerdicts(report: string, key: string): readonly boolean[] | null {
+  const lines = report.split("\n");
+  if (lines.pop() !== "" || lines.pop() !== `${key} done`) return null;
+  if (lines.length !== cases.length) return null;
+  const verdicts: boolean[] = [];
+  for (const [i, line] of lines.entries()) {
+    if (line !== `${key} ${i} pass` && line !== `${key} ${i} fail`) return null;
+    verdicts.push(line.endsWith(" pass"));
+  }
+  return verdicts;
+}
+
+/** Take the nonce, run the cases in a child, and print the verdict. */
+function runParent(): void {
+  const nonce = readMaskedNonce();
+  if (nonce.masked.length === 0) {
+    out("no hidden-test nonce on standard input");
+    exitNow(1);
+  }
+  const key = randomBytes(16).toString("hex");
+  const self = fileURLToPath(import.meta.url);
+  const child = spawnSync(process.execPath, ["--experimental-strip-types", self, CHILD_FLAG], {
+    input: key,
+    stdio: ["pipe", "inherit", "inherit", "pipe"],
+    timeout: CHILD_TIMEOUT_MS,
+    killSignal: "SIGKILL",
+  });
+  const report = child.status === 0 ? String(child.output[RESULTS_FD] ?? "") : "";
+  const verdicts = readVerdicts(report, key) ?? cases.map(() => false);
+
+  const passed = verdicts.filter(Boolean).length;
+  const edgeTotal = cases.filter((c) => c.edge).length;
+  const edgePassed = cases.filter((c, i) => c.edge && verdicts[i] === true).length;
   out(`# hidden tests: ${passed}/${cases.length} passed`);
   const allPassed = passed === cases.length;
   if (allPassed) {
-    outWithNonce("HIDDEN_OK");
+    outWithNonce(nonce, "HIDDEN_OK");
   }
-  outWithNonce(`EDGE_CASES ${edgePassed}/${edgeTotal}`);
-  removeAllListeners("exit");
+  outWithNonce(nonce, `EDGE_CASES ${edgePassed}/${edgeTotal}`);
   exitNow(allPassed ? 0 : 1);
 }
 
-await main();
+if (process.argv.includes(CHILD_FLAG)) {
+  await runChild();
+} else {
+  runParent();
+}

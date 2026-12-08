@@ -46,6 +46,10 @@
       "enum": ["sandbox", "home", "cli-native", "docker", null]
     },
     "host_repo_access": { "type": "boolean" },
+    "grading_jail": {
+      "description": "Whether graded commands ran under bubblewrap (harness 2.4.0 and later).",
+      "type": "boolean"
+    },
     "arm": {
       "type": "string",
       "enum": ["baseline", "baseline-retry", "treatment", "reference", "faulty"]

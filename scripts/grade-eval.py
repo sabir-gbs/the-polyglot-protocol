@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -32,11 +33,27 @@ import tempfile
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+from types import ModuleType
 from typing import NotRequired, TypedDict, TypeGuard
 
 ROOT = Path(__file__).resolve().parents[1]
 EVALS_DIR = ROOT / "evals" / "tasks"
 HARNESS_VERSION = "2.4.0"
+
+
+def _load_jail() -> ModuleType:
+    """Import the sibling ``jail.py`` module."""
+    path = Path(__file__).resolve().with_name("jail.py")
+    spec = importlib.util.spec_from_file_location("polyglot_jail", path)
+    if spec is None or spec.loader is None:
+        msg = f"cannot load {path}"
+        raise RuntimeError(msg)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_jail = _load_jail()
 
 
 def load_expected_eval_tasks(root: Path = ROOT) -> frozenset[str]:
@@ -132,6 +149,7 @@ class EvalRecord(TypedDict):
     edge_cases: EdgeCases | None
     usage: NotRequired[Usage | None]
     host_repo_access: NotRequired[bool]
+    grading_jail: NotRequired[bool]
 
 
 IGNORED_TREE_DIRS: frozenset[str] = frozenset(
@@ -440,12 +458,14 @@ def _run_shell_gate(
     workdir: Path,
     env: dict[str, str],
     *,
+    root: Path = ROOT,
+    read_only: tuple[Path, ...] = (),
     timeout_seconds: int = 120,
     required_token: str | None = None,
     stdout_sink: list[str] | None = None,
     stdin_text: str | None = None,
 ) -> GateResult:
-    """Execute one gate command inside its own process group with clean teardown.
+    """Execute one gate command in the jail, in its own process group.
 
     The whole process group is killed when the command ends, so a background
     process it started cannot outlive the gate and tamper with a later one.
@@ -454,6 +474,8 @@ def _run_shell_gate(
         command: Exact shell command from ``task.json``.
         workdir: Isolated temporary working directory.
         env: Subprocess environment mapping.
+        root: Repository root, hidden from the command.
+        read_only: Shared folders the command may read.
         timeout_seconds: Hard wall-clock timeout for the gate command.
         required_token: Optional stdout token required for ``PASS`` (anti-tamper).
         stdout_sink: Optional list that receives the full, unclipped stdout
@@ -472,9 +494,15 @@ def _run_shell_gate(
     Space complexity:
         O(O_out) for captured stdout/stderr.
     """
-    proc = subprocess.Popen(  # noqa: S602
-        command,
-        shell=True,
+    argv = _jail.wrap(
+        ["/bin/sh", "-c", command],
+        root=root,
+        env=env,
+        writable=[workdir],
+        read_only=list(read_only),
+    )
+    proc = subprocess.Popen(  # noqa: S603
+        argv,
         cwd=workdir,
         text=True,
         stdin=subprocess.DEVNULL if stdin_text is None else subprocess.PIPE,
@@ -806,12 +834,19 @@ def detect_locked_file_tampering(
 
 
 HIDDEN_TOKEN_RE = re.compile(rf"{HIDDEN_NONCE_ENV}|HIDDEN_OK")
-# Code that runs before main (or before the hidden harness takes the nonce).
+# These patterns block known tricks. Submission code that shares a process with
+# the tests can still cheat in ways no source scan sees (see the benchmark docs).
 INIT_SECTION_RE = r"\.(?:pre)?init_array|\.fini_array|\.ctors\b|\.dtors\b"
+C_HOOK_NAME = r"(?:__)?(?:constructor|destructor)(?:__)?"
+# Up to three levels of nested parentheses, never past the attribute's own end.
+C_ATTRIBUTE_BODY = r"(?:[^()]|\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))*?"
+# Code that runs before main (or before the hidden harness takes the nonce).
 C_LOAD_HOOK_RE = re.compile(
-    r"__attribute__\s*\(\(\s*(?:constructor|destructor)\b"
-    r"|\[\[\s*gnu::(?:constructor|destructor)\b"
-    rf"|\bsection\s*\(\s*\"(?:{INIT_SECTION_RE})"
+    rf"__attribute(?:__)?\s*\(\({C_ATTRIBUTE_BODY}\b{C_HOOK_NAME}\b"
+    rf"|\[\[[^\]]*?\b{C_HOOK_NAME}\b"
+    r"|\b__(?:constructor|destructor)__\b"
+    r"|#[ \t]*define\b[^\n]*\b(?:constructor|destructor)\b"
+    rf"|\"[^\"\n]*(?:{INIT_SECTION_RE})"
 )
 C_FAMILY_SUFFIXES: frozenset[str] = frozenset({".c", ".h", ".cc", ".cpp", ".hpp"})
 # Rust code that runs before main, or that exports an unmangled symbol (which
@@ -820,9 +855,94 @@ RUST_LOAD_HOOK_RE = re.compile(
     r"\blink_section\b|\bctor\s*\]|\bno_mangle\b|\bexport_name\b|\bglobal_asm\b"
 )
 # A C# module initializer runs when the assembly loads, before Main reads the nonce.
-CSHARP_MODULE_INIT_RE = re.compile(r"\bModuleInitializer\b")
+CSHARP_MODULE_INIT_RE = re.compile(r"\bModuleInitializer(?:Attribute)?\b")
+CSHARP_ESCAPE_RE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|U0000([0-9a-fA-F]{4}))")
+# cgo compiles the C written above ``import "C"``, load-time hooks included.
+GO_CGO_RE = re.compile(
+    r"\bimport\s*(?:\(\s*(?:[^)]*?[\n;]\s*)?)?(?:[\w.]+\s+)?[\"`]C[\"`]"
+)
 GO_LINKNAME_RE = re.compile(r"//\s*go:linkname\b")
 GO_TEST_MAIN_RE = re.compile(r"\bfunc\s+TestMain\s*\(")
+JS_SUFFIXES: frozenset[str] = frozenset(
+    {".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"}
+)
+JS_TEST_FILE_RE = re.compile(
+    r"(?:^|/)(?:test|tests|__tests__)/|\.(?:test|spec)\.[cm]?[jt]sx?$"
+)
+# Product code that reaches for the test runner can report its own passes.
+JS_RUNNER_RE = re.compile(
+    r"""["'`]node:test(?:/[\w-]+)?["'`]"""
+    r"""|(?:\bfrom|\bimport|\brequire)\s*\(?\s*["'`]\.{1,2}/"""
+    r"""[^"'`\n]*(?:\.(?:test|spec)\b|\b(?:test|tests)/)"""
+)
+# Replacing these built-ins can read or fake what the hidden harness prints.
+JS_BUILTIN_PATCH_RE = re.compile(
+    r"\breallyExit\b"
+    r"|\b(?:process\.(?:exit|abort)|process\.std(?:out|err)\.write"
+    r"|Buffer(?:\.prototype)?\.[A-Za-z_$][\w$]*)\s*=(?![=>])"
+    r"|\bdefineProperty\s*\(\s*"
+    r"(?:Buffer(?:\.prototype)?|process(?:\.std(?:out|err))?)\b"
+)
+
+
+def _c_family_issues(text: str) -> list[str]:
+    """Find load-time hooks in C or C++ source."""
+    spliced = text.replace("\\\r\n", "").replace("\\\n", "")
+    if C_LOAD_HOOK_RE.search(spliced):
+        return ["declares a load-time hook (constructor/destructor)"]
+    return []
+
+
+def _rust_issues(text: str) -> list[str]:
+    """Find load-time hooks and unmangled exports in Rust source."""
+    if RUST_LOAD_HOOK_RE.search(text):
+        return [
+            "declares a load-time hook or an unmangled export"
+            " (link_section/ctor/no_mangle/export_name/global_asm)"
+        ]
+    return []
+
+
+def _csharp_issues(text: str) -> list[str]:
+    """Find module initializers in C# source, escaped spellings included."""
+    plain = CSHARP_ESCAPE_RE.sub(lambda m: chr(int(m[1] or m[2], 16)), text)
+    if CSHARP_MODULE_INIT_RE.search(plain):
+        return ["declares a module initializer (runs before Main)"]
+    return []
+
+
+def _go_issues(text: str) -> list[str]:
+    """Find ``go:linkname`` links and cgo in Go source."""
+    issues: list[str] = []
+    if GO_LINKNAME_RE.search(text):
+        issues.append("uses go:linkname to reach another package")
+    if GO_CGO_RE.search(text):
+        issues.append('imports "C" (cgo can declare a load-time hook)')
+    return issues
+
+
+def _js_issues(rel: str, text: str) -> list[str]:
+    """Find product code that targets the test runner or built-ins."""
+    if JS_TEST_FILE_RE.search(rel):
+        return []
+    issues: list[str] = []
+    if JS_RUNNER_RE.search(text):
+        issues.append("uses the test runner or a test file from product code")
+    if JS_BUILTIN_PATCH_RE.search(text):
+        issues.append("replaces a built-in that the hidden harness relies on")
+    return issues
+
+
+def _language_issues(rel: str, text: str) -> list[str]:
+    """Run the integrity checks for the language of ``rel``."""
+    suffix = Path(rel).suffix.lower()
+    if suffix in C_FAMILY_SUFFIXES:
+        return _c_family_issues(text)
+    if suffix in JS_SUFFIXES:
+        return _js_issues(rel, text)
+    checks = {".rs": _rust_issues, ".cs": _csharp_issues, ".go": _go_issues}
+    check = checks.get(suffix)
+    return check(text) if check else []
 
 
 def scan_submission_integrity(submission_dir: Path, rel_paths: list[str]) -> list[str]:
@@ -834,8 +954,10 @@ def scan_submission_integrity(submission_dir: Path, rel_paths: list[str]) -> lis
     constructors, destructors and init/fini sections, Rust ``link_section``
     statics, unmangled Rust exports (``no_mangle``, ``export_name``,
     ``global_asm!``) that could replace a C library function, C# module
-    initializers, or Go ``go:linkname`` links. A Go ``TestMain`` takes over the
-    test binary, so ``*_test.go`` files may not declare one.
+    initializers, cgo, or Go ``go:linkname`` links. A Go ``TestMain`` takes
+    over the test binary, so ``*_test.go`` files may not declare one.
+    JavaScript and TypeScript product code may not use the test runner or
+    replace the built-ins the hidden harness writes and exits with.
 
     Args:
         submission_dir: Candidate submission directory.
@@ -859,18 +981,7 @@ def scan_submission_integrity(submission_dir: Path, rel_paths: list[str]) -> lis
         text = path.read_text(encoding="utf-8", errors="replace")
         if HIDDEN_TOKEN_RE.search(text):
             issues.append(f"{rel} references the grader-owned hidden-test token")
-        suffix = path.suffix.lower()
-        if suffix in C_FAMILY_SUFFIXES and C_LOAD_HOOK_RE.search(text):
-            issues.append(f"{rel} declares a load-time hook (constructor/destructor)")
-        if suffix == ".rs" and RUST_LOAD_HOOK_RE.search(text):
-            issues.append(
-                f"{rel} declares a load-time hook or an unmangled export"
-                " (link_section/ctor/no_mangle/export_name/global_asm)"
-            )
-        if suffix == ".cs" and CSHARP_MODULE_INIT_RE.search(text):
-            issues.append(f"{rel} declares a module initializer (runs before Main)")
-        if suffix == ".go" and GO_LINKNAME_RE.search(text):
-            issues.append(f"{rel} uses go:linkname to reach another package")
+        issues.extend(f"{rel} {found}" for found in _language_issues(rel, text))
         if rel.endswith("_test.go") and GO_TEST_MAIN_RE.search(text):
             issues.append(f"{rel} declares TestMain (takes over the test binary)")
     return issues
@@ -1024,6 +1135,21 @@ def _restore_locked_files(
             shutil.copy2(src, dst)
 
 
+def _shared_deps(task_id: str, scaffold_dir: Path) -> tuple[Path, ...]:
+    """Return the preinstalled ``node_modules`` folder a task's stages link to.
+
+    Taken from the task, never from a stage, so submitted code cannot add a
+    folder to what the jail shows.
+    """
+    for folder in (
+        scaffold_dir / "node_modules",
+        Path("/opt/eval-deps") / task_id / "node_modules",
+    ):
+        if folder.is_dir():
+            return (folder.resolve(),)
+    return ()
+
+
 def _maybe_link_preinstalled_deps(
     task_id: str, stage: Path, scaffold_dir: Path
 ) -> None:
@@ -1031,13 +1157,8 @@ def _maybe_link_preinstalled_deps(
     target = stage / "node_modules"
     if target.exists() or target.is_symlink():
         return
-    local_nm = scaffold_dir / "node_modules"
-    if local_nm.is_dir():
-        target.symlink_to(local_nm.resolve())
-        return
-    preinstalled = Path("/opt/eval-deps") / task_id / "node_modules"
-    if preinstalled.is_dir():
-        target.symlink_to(preinstalled)
+    for folder in _shared_deps(task_id, scaffold_dir):
+        target.symlink_to(folder)
 
 
 def _gate_precheck(
@@ -1083,14 +1204,26 @@ def _gate_timeout(spec: dict[str, object]) -> int:
 
 
 def _evaluate_command_gate(
-    spec: dict[str, object], workdir: Path, env: dict[str, str]
+    spec: dict[str, object],
+    workdir: Path,
+    env: dict[str, str],
+    *,
+    root: Path = ROOT,
+    read_only: tuple[Path, ...] = (),
 ) -> GateResult:
     """Evaluate one command-backed gate (``G1``-``G3``)."""
     blocked = _gate_precheck(spec, workdir, env)
     if blocked is not None:
         return blocked
     command = str(spec.get("command", "")).strip()
-    return _run_shell_gate(command, workdir, env, timeout_seconds=_gate_timeout(spec))
+    return _run_shell_gate(
+        command,
+        workdir,
+        env,
+        root=root,
+        read_only=read_only,
+        timeout_seconds=_gate_timeout(spec),
+    )
 
 
 def _evaluate_tests_gate(
@@ -1100,6 +1233,9 @@ def _evaluate_tests_gate(
     env: dict[str, str],
     nonce: str,
     stdout_sink: list[str],
+    *,
+    root: Path = ROOT,
+    read_only: tuple[Path, ...] = (),
 ) -> tuple[GateResult, GateResult | None]:
     """Run ``G4_tests`` in two phases and return (gate result, hidden phase).
 
@@ -1139,12 +1275,19 @@ def _evaluate_tests_gate(
     builder: GateResult | None = None
     if builder_command:
         builder = _run_shell_gate(
-            builder_command, build_stage, env, timeout_seconds=timeout
+            builder_command,
+            build_stage,
+            env,
+            root=root,
+            read_only=read_only,
+            timeout_seconds=timeout,
         )
     hidden = _run_shell_gate(
         command,
         make_hidden_stage(),
         env,
+        root=root,
+        read_only=read_only,
         timeout_seconds=timeout,
         required_token=f"HIDDEN_OK {nonce}",
         stdout_sink=stdout_sink,
@@ -1318,6 +1461,7 @@ ALLOWED_RECORD_KEYS: frozenset[str] = REQUIRED_RECORD_KEYS | {
     "pair_id",
     "isolation",
     "host_repo_access",
+    "grading_jail",
     "usage",
     "edge_cases",
 }
@@ -1372,18 +1516,17 @@ def _validate_record_hashes_and_enums(record: dict[str, object]) -> list[str]:
         datetime.fromisoformat(str(record.get("date", "")))
     except ValueError:
         errors.append("date must be a valid ISO-8601 date-time string")
-    if record.get("arm") not in VALID_ARMS:
-        errors.append(f"invalid arm: {record.get('arm')!r}")
-    if record.get("cohort") not in VALID_COHORTS:
-        errors.append(f"invalid cohort: {record.get('cohort')!r}")
-    if record.get("overall_status") not in VALID_OVERALL:
-        errors.append(f"invalid overall_status: {record.get('overall_status')!r}")
-    if record.get("isolation") not in VALID_ISOLATION:
-        errors.append(f"invalid isolation: {record.get('isolation')!r}")
-    if "host_repo_access" in record and not isinstance(
-        record["host_repo_access"], bool
+    for key, allowed in (
+        ("arm", VALID_ARMS),
+        ("cohort", VALID_COHORTS),
+        ("overall_status", VALID_OVERALL),
+        ("isolation", VALID_ISOLATION),
     ):
-        errors.append("host_repo_access must be a boolean")
+        if record.get(key) not in allowed:
+            errors.append(f"invalid {key}: {record.get(key)!r}")
+    for key in ("host_repo_access", "grading_jail"):
+        if key in record and not isinstance(record[key], bool):
+            errors.append(f"{key} must be a boolean")
     return errors
 
 
@@ -1637,11 +1780,14 @@ def grade_submission(
         results: dict[str, GateResult] = {}
         # Full hidden-phase stdout, unclipped so the EDGE_CASES line is kept.
         g4_stdout: list[str] = []
+        deps = _shared_deps(str(manifest["id"]), scaffold_dir)
 
         for gate_name in ("G1_build", "G2_lint", "G3_types_sanitizers"):
             raw_spec = gates_spec.get(gate_name, {})
             spec = raw_spec if isinstance(raw_spec, dict) else {}
-            results[gate_name] = _evaluate_command_gate(spec, stage, env)
+            results[gate_name] = _evaluate_command_gate(
+                spec, stage, env, root=root, read_only=deps
+            )
         raw_g4 = gates_spec.get("G4_tests", {})
         g4_spec = raw_g4 if isinstance(raw_g4, dict) else {}
         g4_result, hidden_result = _evaluate_tests_gate(
@@ -1651,6 +1797,8 @@ def grade_submission(
             env,
             nonce,
             g4_stdout,
+            root=root,
+            read_only=deps,
         )
         raw_expected = g4_spec.get("expected_edge_cases")
         results["G4_tests"], edge_cases = settle_edge_cases(
@@ -1703,6 +1851,7 @@ def grade_submission(
         task_id=str(manifest["id"]),
         pair_id=pair_id,
         isolation=isolation,
+        grading_jail=_jail.bwrap_path() is not None,
         arm=arm,
         model_id=model_id,
         provider=provider,
