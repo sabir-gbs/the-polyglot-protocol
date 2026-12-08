@@ -43,7 +43,7 @@ obvious property declarations.
 | Animating `top`/`left`/`width`/`height` | Triggers layout thrashing & jank | Animate compositor-only `transform` and `opacity` |
 | Fixed pixel widths (`width: 600px`) | Causes horizontal overflow on mobile | Use `max-width`, `min()`, `clamp()`, and fluid Grid/Flex |
 | Deep selector chains (`.a .b .c ul li a`) | Fragile coupling & high specificity | Keep selectors flat (1–2 classes) |
-| Ignoring `prefers-reduced-motion` | Causes motion discomfort for sensitive users | Gate transitions/animations behind `@media (prefers-reduced-motion: reduce)` |
+| Ignoring `prefers-reduced-motion` | Causes motion discomfort for sensitive users | Turn motion off under `@media (prefers-reduced-motion: reduce)`, or add it only under `no-preference` |
 
 ## Idiomatic Code Patterns
 

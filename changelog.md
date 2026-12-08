@@ -25,6 +25,11 @@ task noted under known limits, and adds eight eval tasks.
 - A measured program that ignores `SIGCHLD` hides its children's CPU time and
   memory from the figures.
 
+### Frontend cards
+
+- The CSS card had the reduced-motion rule backwards: it said to put motion
+  under `prefers-reduced-motion: reduce`. It now says to turn motion off there.
+
 ### Changes
 
 - `CRIT-01`: builders can no longer read the grader's files. A new
