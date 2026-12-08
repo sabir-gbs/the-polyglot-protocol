@@ -187,6 +187,11 @@ remediation PRD.
   where they identify an arm (gate evidence stays fully redacted), and a
   prefixed contract line (`Auditor A: FINDING HIGH ...`) is rejected instead
   of being silently skipped.
+- `MED-04`: harness 2.5.0 records `temperature` as null unless one is set,
+  and times each trial, measured command and reviewer call. The report
+  states that temperature was not controlled, adds mean cost per run and per
+  call and wall-clock time per stage, takes `--headline-note`, and lists
+  one-sided measurements. A KPI missing from any repeat fails the command.
 
 ## Unreleased: protocol uplift benchmark
 

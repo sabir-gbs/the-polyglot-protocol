@@ -312,7 +312,7 @@ def run_ab_suite(
     model_id: str,
     provider: str,
     cohort: str = "small-fast",
-    temperature: float = 0.0,
+    temperature: float | None = None,
     max_output_tokens: int = 4096,
     out_path: Path | None = None,
     docker_image: str | None = None,
@@ -342,7 +342,7 @@ def run_ab_suite(
         model_id: Exact model identifier.
         provider: Model provider identifier.
         cohort: Model cohort classification.
-        temperature: Sampling temperature.
+        temperature: Sampling temperature, or None when not controlled.
         max_output_tokens: Output token budget.
         out_path: Optional JSONL output file path.
         docker_image: Optional Docker image for workspace-only filesystem sandbox.
@@ -560,7 +560,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("small-fast", "mid-tier", "frontier-control"),
         default="small-fast",
     )
-    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--temperature", type=float, default=None)
     parser.add_argument("--max-output-tokens", type=int, default=4096)
     parser.add_argument("--docker-image", default=None)
     parser.add_argument("--docker-network", default="none")

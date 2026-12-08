@@ -40,7 +40,7 @@ from typing import NotRequired, TypedDict, TypeGuard
 
 ROOT = Path(__file__).resolve().parents[1]
 EVALS_DIR = ROOT / "evals" / "tasks"
-HARNESS_VERSION = "2.4.0"
+HARNESS_VERSION = "2.5.0"
 
 
 def _load_sibling(filename: str, module_name: str) -> ModuleType:
@@ -138,7 +138,7 @@ class EvalRecord(TypedDict):
     model_id: str
     provider: str
     cohort: str
-    temperature: float
+    temperature: float | None
     max_output_tokens: int
     seed: int | None
     trials: int
@@ -156,6 +156,7 @@ class EvalRecord(TypedDict):
     max_turns: NotRequired[int]
     allowed_tools: NotRequired[str]
     baseline_gates_mode: NotRequired[str]
+    wall_seconds: NotRequired[float]
 
 
 IGNORED_TREE_DIRS: frozenset[str] = frozenset(
@@ -1460,6 +1461,7 @@ ALLOWED_RECORD_KEYS: frozenset[str] = REQUIRED_RECORD_KEYS | {
     "max_turns",
     "allowed_tools",
     "baseline_gates_mode",
+    "wall_seconds",
 }
 USAGE_KEYS: frozenset[str] = frozenset(
     {"cost_usd", "input_tokens", "output_tokens", "duration_ms", "calls"}
@@ -1530,12 +1532,15 @@ def _validate_record_bounds(record: dict[str, object]) -> list[str]:
     """Validate numeric types and range constraints on an ``EvalRecord``."""
     errors: list[str] = []
     temp = record.get("temperature")
-    if (
+    if temp is not None and (
         isinstance(temp, bool)
         or not isinstance(temp, (int, float))
         or not (0 <= temp <= 2)
     ):
-        errors.append("temperature must be a number in [0, 2]")
+        errors.append("temperature must be null or a number in [0, 2]")
+    wall = record.get("wall_seconds", 0)
+    if isinstance(wall, bool) or not isinstance(wall, (int, float)) or not wall >= 0:
+        errors.append("wall_seconds must be a number >= 0")
     max_tok = record.get("max_output_tokens")
     if isinstance(max_tok, bool) or not isinstance(max_tok, int) or max_tok < 256:
         errors.append("max_output_tokens must be an integer >= 256")
@@ -1696,7 +1701,7 @@ def grade_submission(
     model_id: str = "reference-check",
     provider: str = "local",
     cohort: str = "self-check",
-    temperature: float = 0.0,
+    temperature: float | None = None,
     max_output_tokens: int = 4096,
     seed: int | None = 0,
     trials: int = 1,
@@ -1717,7 +1722,7 @@ def grade_submission(
         model_id: Model identifier recorded in metadata.
         provider: Model provider recorded in metadata.
         cohort: Model cohort classification.
-        temperature: Sampling temperature used for the run.
+        temperature: Sampling temperature used, or None when not controlled.
         max_output_tokens: Token limit used for the run.
         seed: Random seed or None if unsupported.
         trials: Trial count recorded in metadata.
@@ -2161,7 +2166,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="small-fast",
         help="model size cohort",
     )
-    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--temperature", type=float, default=None)
     parser.add_argument("--max-output-tokens", type=int, default=4096)
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--trials", type=int, default=1)

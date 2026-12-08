@@ -47,6 +47,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path, PurePosixPath
 from types import ModuleType
 
@@ -438,6 +439,17 @@ def _record(
     }
 
 
+def _incomplete_kpi(kpi_values: dict[str, list[float]], repeats: int) -> str | None:
+    """Name the first KPI that some repeats did not print, or None.
+
+    A median over the others would hide the repeats that said nothing.
+    """
+    for kpi, values in sorted(kpi_values.items()):
+        if len(values) != repeats:
+            return f"KPI {kpi} appeared in {len(values)} of {repeats} repeats"
+    return None
+
+
 def _measure_command(
     spec: dict[str, object],
     workdir: Path,
@@ -483,6 +495,9 @@ def _measure_command(
         for kpi, (value, unit) in parsed.items():
             kpi_values.setdefault(kpi, []).append(value)
             units[kpi] = unit
+    short = _incomplete_kpi(kpi_values, repeats)
+    if short is not None:
+        return _record(base, name, "FAILED", short)
     record = _record(base, name, "OK", None)
     record["repeats"] = repeats
     record["wall_s"] = summarize(walls)
@@ -752,10 +767,13 @@ def measure_submission(
                     _record(base, str(spec["name"]), "SKIPPED", msg)
                     for spec in commands
                 ]
-        return [
-            _measure_command(spec, workdir, repeats, uses_gpu, base, env, deps)
-            for spec in commands
-        ]
+        records = []
+        for spec in commands:
+            started = time.monotonic()
+            record = _measure_command(spec, workdir, repeats, uses_gpu, base, env, deps)
+            record["elapsed_s"] = round(time.monotonic() - started, 3)
+            records.append(record)
+        return records
 
 
 def _failed_records(

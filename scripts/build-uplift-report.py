@@ -277,12 +277,13 @@ def _first_attempt_passed(record: Record) -> bool:
 
 
 def _headline(
-    eligible: dict[PairKey, dict[str, Record]], excluded_count: int
+    eligible: dict[PairKey, dict[str, Record]], excluded_count: int, note: str
 ) -> list[str]:
     """Render the headline section (full pass rate and paired uplift per model)."""
     lines = [
         "## Headline",
         "",
+        *([note, ""] if note else []),
         f"{len(eligible)} paired trials counted; {excluded_count} excluded from "
         "the uplift (see Method and limits).",
         "",
@@ -469,6 +470,8 @@ def _runtime(measurements: list[Record], records: list[Record]) -> list[str]:
         both: dict[str, dict[str, Record]] = {}
         for pair, arms in sorted(pairs.items()):
             if not all(x in arms for x in ARMS):
+                only = ", ".join(sorted(arms))
+                skipped.append(f"{task} {name} {pair}: only {only} measured OK")
                 continue
             if all(
                 (_str(arms[x].get("model_id"), "unknown"), task, pair, x) in g4_ok
@@ -1226,9 +1229,48 @@ def _campaign_line(
     ]
 
 
+def _mean(total: float, count: int) -> str:
+    """Format the mean of ``total`` dollars over ``count`` runs or calls."""
+    return _money(total / count) if count else "n/a"
+
+
+def _time_lines(
+    records: list[Record], measurements: list[Record], ledger: list[Record]
+) -> list[str]:
+    """Render wall-clock time per stage from the rows that recorded it."""
+    stages: list[tuple[str, list[Record], str]] = [
+        ("build", records, "wall_seconds"),
+        ("measure", measurements, "elapsed_s"),
+    ]
+    names = sorted({_str(r.get("stage"), "unknown") for r in ledger} - {"build"})
+    stages += [
+        (
+            name,
+            [r for r in ledger if _str(r.get("stage"), "unknown") == name],
+            "duration_s",
+        )
+        for name in names
+    ]
+    lines = [
+        "Wall-clock time per stage, summed over its runs or calls (calls that "
+        "ran in parallel overlap, so this is not elapsed time).",
+        "",
+        "| Stage | Timed | Wall-clock |",
+        "| --- | --- | --- |",
+    ]
+    for stage, rows, key in stages:
+        if not rows:
+            continue
+        times = [t for r in rows if (t := _num(r.get(key))) is not None and t >= 0]
+        total = f"{sum(times) / 60:.1f} min" if times else NOT_RECORDED
+        lines.append(f"| {stage} | {len(times)} of {len(rows)} | {total} |")
+    return [*lines, ""]
+
+
 def _cost(
     run_dir: Path,
     records: list[Record],
+    measurements: list[Record],
     unknown_trial_usd: float,
     budget_run_dirs: list[Path],
 ) -> list[str]:
@@ -1244,6 +1286,7 @@ def _cost(
         run_dir: Run directory holding the optional ``spend.jsonl`` and
             ``records.crashed.jsonl``.
         records: Trial records (for builder usage per arm).
+        measurements: Measurement rows, for their stage's wall-clock time.
         unknown_trial_usd: Ceiling charged for a trial with unknown cost.
         budget_run_dirs: Earlier run dirs of the campaign (may be empty).
 
@@ -1276,7 +1319,12 @@ def _cost(
         confirmed[stage] += amount
     for stage, amount in spend["ledger_estimated"].items():
         estimated[stage] += amount
-    lines += ["| Stage | Spend |", "| --- | --- |"]
+    ledger = _read_jsonl(run_dir / "spend.jsonl")
+    crashed = _read_jsonl(run_dir / "records.crashed.jsonl")
+    counts = Counter(_str(r.get("stage"), "unknown") for r in ledger)
+    counts[builds[0][0]] = len(records)
+    counts[builds[1][0]] = len(crashed)
+    lines += ["| Stage | Spend | Runs or calls | Mean |", "| --- | --- | --- | --- |"]
     order = [stage for stage, _, _ in builds] + sorted(
         (set(confirmed) | set(estimated)) - {stage for stage, _, _ in builds}
     )
@@ -1288,7 +1336,8 @@ def _cost(
             cell = f"{_money(estimated[stage])} (estimated)"
         else:
             cell = _money(confirmed[stage])
-        lines.append(f"| {stage} | {cell} |")
+        mean = _mean(confirmed[stage] + estimated[stage], counts[stage])
+        lines.append(f"| {stage} | {cell} | {counts[stage]} | {mean} |")
     est_total = sum(estimated.values())
     note = f" (includes {_money(est_total)} estimated)" if est_total else ""
     lines += [
@@ -1311,6 +1360,7 @@ def _cost(
         ]
     if not (run_dir / "spend.jsonl").is_file():
         lines += ["No review spend ledger (`spend.jsonl`) found.", ""]
+    lines += _time_lines(records, measurements, ledger)
     lines += [
         "Builder usage per arm (from trial records). Uncached input leaves out "
         "prompt-cache reads and writes, which have their own column; trials "
@@ -1446,6 +1496,24 @@ def _calibration(record: Record) -> str:
     return ", ".join(parts)
 
 
+def _temperature_line(records: list[Record]) -> str:
+    """State whether sampling temperature was controlled."""
+    values = sorted(
+        {t for r in records if (t := _num(r.get("temperature"))) is not None}
+    )
+    if not values:
+        return (
+            "- Sampling temperature: not controlled (the builder CLI exposes no "
+            "setting; records hold null)."
+        )
+    return (
+        f"- Sampling temperature: recorded as {', '.join(map(str, values))}. The "
+        "harness only passes it to the agent as `EVAL_TEMPERATURE`, and the "
+        "bundled Claude adapter does not send it to the model, so treat it as "
+        "not controlled."
+    )
+
+
 def _calibration_lines(records: list[Record]) -> list[str]:
     """State the builder caps used; nothing when every trial ran the default."""
     counts = Counter(_calibration(r) or "default" for r in records)
@@ -1521,6 +1589,7 @@ def _limits(
         f"- Builder effort: {builder_effort}. Timeout per trial: {timeout_seconds}.",
         *_containment_lines(records),
         *_calibration_lines(records),
+        _temperature_line(records),
         "- Blinding: reviewers saw each pair as sides A and B; the sealed "
         "mapping was applied only when building this report.",
         _strip_mode_line(sealed),
@@ -1651,6 +1720,7 @@ def _rerun_kit(
     timeout_seconds: str,
     unknown_trial_usd: float,
     budget_run_dirs: list[Path],
+    headline_note: str,
 ) -> list[str]:
     """Render the rerun kit: the committed inputs and the full rebuild command.
 
@@ -1664,6 +1734,7 @@ def _rerun_kit(
         timeout_seconds: ``--timeout-seconds`` value used for this report.
         unknown_trial_usd: ``--unknown-trial-usd`` value used for this report.
         budget_run_dirs: ``--budget-run-dirs`` values used for this report.
+        headline_note: ``--headline-note`` text used for this report.
 
     Returns:
         Report lines for the Rerun kit section.
@@ -1695,6 +1766,8 @@ def _rerun_kit(
     if timeout_seconds != NOT_RECORDED:
         args.append(f"--timeout-seconds {shlex.quote(timeout_seconds)}")
     args.append(f"--unknown-trial-usd {unknown_trial_usd:.2f}")
+    if headline_note:
+        args.append(f"--headline-note {shlex.quote(headline_note)}")
     if budget_run_dirs:
         args.append(
             "--budget-run-dirs "
@@ -1851,6 +1924,7 @@ def build_report(
     timeout_seconds: str = NOT_RECORDED,
     unknown_trial_usd: float = DEFAULT_UNKNOWN_TRIAL_USD,
     budget_run_dirs: list[Path] | None = None,
+    headline_note: str = "",
 ) -> str:
     """Build the full report text for ``run_dir``.
 
@@ -1862,6 +1936,8 @@ def build_report(
             unknown (null ``usage`` or ``usage.cost_usd``).
         budget_run_dirs: Earlier run dirs of the campaign; when given, the
             Cost section also states the campaign total. Each must exist.
+        headline_note: Text shown under Headline, such as a deviation from
+            the run plan; whitespace is collapsed to single spaces.
 
     Returns:
         Markdown report text; identical for identical inputs.
@@ -1883,6 +1959,7 @@ def build_report(
         raise FileNotFoundError(msg)
     _spend.require_finite_non_negative("--unknown-trial-usd", unknown_trial_usd)
     earlier_dirs = list(budget_run_dirs or [])
+    headline_note = " ".join(headline_note.split())
     _spend.require_run_dirs(earlier_dirs)
     records = _read_jsonl(run_dir / "records.jsonl")
     measurements = _read_jsonl(run_dir / "measurements.jsonl")
@@ -1944,7 +2021,7 @@ def build_report(
         if warning:
             note = f" (builder model {model})" if several else ""
             lines += [f"> {warning}{note}", ""]
-    lines += _headline(eligible, len(excluded))
+    lines += _headline(eligible, len(excluded), headline_note)
     lines += _by_model(
         {m: _edge_cases(run.eligible, totals) for m, run in runs.items()}
     )
@@ -1953,7 +2030,7 @@ def build_report(
     )
     lines += _by_model({m: scores for m, (scores, _, _) in parts.items()})
     lines += _by_model({m: findings for m, (_, findings, _) in parts.items()})
-    lines += _cost(run_dir, records, unknown_trial_usd, earlier_dirs)
+    lines += _cost(run_dir, records, measurements, unknown_trial_usd, earlier_dirs)
 
     # The exclusion lists name pairs, so with several models each says which.
     all_sealed: list[Record] = []
@@ -1994,6 +2071,7 @@ def build_report(
         timeout_seconds=timeout_seconds,
         unknown_trial_usd=unknown_trial_usd,
         budget_run_dirs=earlier_dirs,
+        headline_note=headline_note,
     )
     return "\n".join(lines).rstrip("\n") + "\n"
 
@@ -2006,6 +2084,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--builder-effort", default=NOT_RECORDED)
     parser.add_argument("--timeout-seconds", default=NOT_RECORDED)
+    parser.add_argument(
+        "--headline-note",
+        default="",
+        help="text shown under Headline, such as a deviation from the run plan",
+    )
     parser.add_argument(
         "--unknown-trial-usd",
         type=float,
@@ -2057,6 +2140,7 @@ def main(argv: list[str] | None = None) -> int:
             timeout_seconds=args.timeout_seconds,
             unknown_trial_usd=args.unknown_trial_usd,
             budget_run_dirs=args.budget_run_dirs,
+            headline_note=args.headline_note,
         )
     except (FileNotFoundError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)

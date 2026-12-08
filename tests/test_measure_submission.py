@@ -903,3 +903,24 @@ def test_verify_bench_smoke_runs_every_reference(
 def test_verify_bench_fails_when_nothing_is_measured(tmp_path: Path) -> None:
     grader = load_script("grade-eval.py")
     assert grader.run_verify_bench(tmp_path) == 1
+
+
+def test_kpi_missing_from_one_repeat_fails_the_command(tmp_path: Path) -> None:
+    # The first repeat prints no KPI; a median of the other two would hide it.
+    code = (
+        "import pathlib; p = pathlib.Path('runs'); "
+        "seen = p.exists(); p.write_text('x'); "
+        "print('KPI ops 5 ops/s') if seen else None"
+    )
+    task_dir, sub = make_task(tmp_path, [cmd(code)], repeats=3)
+    (rec,) = run(task_dir, sub)
+    assert rec["status"] == "FAILED", rec
+    assert rec["error"] == "KPI ops appeared in 2 of 3 repeats"
+    assert rec["kpis"] == {}
+
+
+def test_each_command_records_its_elapsed_time(tmp_path: Path) -> None:
+    code = "import time; time.sleep(0.05)"
+    task_dir, sub = make_task(tmp_path, [cmd(code)], repeats=3)
+    (rec,) = run(task_dir, sub)
+    assert rec["elapsed_s"] >= 0.15

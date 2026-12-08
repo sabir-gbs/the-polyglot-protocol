@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
-from conftest import load_script
+from conftest import REPO_ROOT, load_script
 
 report_mod = load_script("build-uplift-report.py")
 
@@ -1402,3 +1405,85 @@ def test_builder_usage_table_charges_unknown_costs_like_the_stage_table(
     assert "| $3.50 (1 unknown at $2.00) |" in text
     assert "| $2.50 |" in text
     assert "duplicate records count in both tables" in text
+
+
+def test_uncontrolled_temperature_is_accepted_and_disclosed(tmp_path: Path) -> None:
+    grader = load_script("grade-eval.py")
+    task_dir = REPO_ROOT / "evals" / "tasks" / "10a-sql-sqlite-ledger"
+    record = grader.grade_submission(
+        task_dir, task_dir / "reference", arm="reference", root=REPO_ROOT
+    )
+    assert record["temperature"] is None
+    assert grader.validate_record_invariants(record) == []
+    assert grader.validate_record_invariants({**record, "temperature": 3.0})
+    schema = json.loads((REPO_ROOT / "evals" / "run-config.schema.json").read_text())
+    assert "null" in schema["properties"]["temperature"]["type"]
+
+    rows = [{**row, "temperature": None} for row in _base_records()]
+    text = _build(_make_run(tmp_path, rows))
+    assert "- Sampling temperature: not controlled" in text
+    old = [{**row, "temperature": 0.0} for row in _base_records()]
+    text = _build(_make_run(tmp_path / "old", old))
+    assert "- Sampling temperature: recorded as 0.0" in text
+
+
+def test_means_stage_times_headline_note_and_a_rerun_that_matches(
+    tmp_path: Path,
+) -> None:
+    rows = [{**row, "wall_seconds": 90.0} for row in _base_records()]
+    run = _make_run(tmp_path / "my runs", rows)  # outside the repo, with a space
+    ledger = [
+        {"stage": "review", "cost_usd": 0.2, "estimated": False, "duration_s": 60},
+        {"stage": "review", "cost_usd": 0.4, "estimated": False, "duration_s": 30},
+        {"stage": "judge", "cost_usd": 0.5, "estimated": False},
+    ]
+    _write_jsonl(run / "spend.jsonl", ledger)
+    measured = [
+        {**_measurement("t1", 1, arm, 1.0, 10.0, 5.0), "elapsed_s": 6.0}
+        for arm in ("baseline", "treatment")
+    ]
+    _write_jsonl(run / "measurements.jsonl", measured)
+    script = str(REPO_ROOT / "scripts" / "build-uplift-report.py")
+    note = "Deviation: one task\nran at the hardest setting, isn't it."
+    subprocess.run(
+        [sys.executable, script, "--run-dir", str(run), "--headline-note", note],
+        check=True,
+        capture_output=True,
+    )
+    first = (run / "report.md").read_bytes()
+    text = first.decode("utf-8")
+
+    headline = text.split("## Headline")[1]
+    assert headline.startswith(
+        "\n\nDeviation: one task ran at the hardest setting, isn't it.\n"
+    )
+    assert "| build (trial records) | $4.00 | 8 | $0.50 |" in text
+    assert "| review | $0.60 | 2 | $0.30 |" in text
+    assert "| judge | $0.50 | 1 | $0.50 |" in text
+    assert "| build | 8 of 8 | 12.0 min |" in text
+    assert "| measure | 2 of 2 | 0.2 min |" in text
+    assert "| review | 2 of 2 | 1.5 min |" in text
+    assert "| judge | 0 of 1 | not recorded |" in text
+
+    kit = text.split("Rebuild this report from the raw data with:")[1]
+    command = kit.split("```sh\n")[1].split("\n```")[0]
+    (run / "report.md").unlink()
+    interpreter_dir = str(Path(sys.executable).parent)
+    subprocess.run(
+        ["/bin/sh", "-c", command],
+        check=True,
+        capture_output=True,
+        cwd=REPO_ROOT,
+        env={**os.environ, "PATH": f"{interpreter_dir}:{os.environ['PATH']}"},
+    )
+    assert (run / "report.md").read_bytes() == first
+
+
+def test_one_sided_measurement_is_listed_as_skipped(tmp_path: Path) -> None:
+    run = _make_run(tmp_path)
+    _write_jsonl(
+        run / "measurements.jsonl",
+        [_measurement("t1", 1, "treatment", 1.0, 10.0, 5.0)],
+    )
+    text = _build(run)
+    assert "- t1 bench t1-s1: only treatment measured OK" in text

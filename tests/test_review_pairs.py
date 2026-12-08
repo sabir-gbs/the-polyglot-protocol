@@ -975,6 +975,13 @@ def test_prose_about_findings_and_scores_is_still_ignored() -> None:
     assert len(mod.parse_judge_output(prose + JUDGE_TEXT).judged) == 2
 
 
+def test_spend_ledger_records_how_long_each_call_took(harness: Harness) -> None:
+    assert harness.run() == 0
+    durations = [entry["duration_s"] for entry in harness.spend()]
+    assert len(durations) == 3
+    assert all(isinstance(d, float) and d > 0 for d in durations), durations
+
+
 def test_missing_codex_rate_flags_exit_2_unless_dry_run(harness: Harness) -> None:
     assert harness.run(rates=False) == 2
     assert harness.calls() == []

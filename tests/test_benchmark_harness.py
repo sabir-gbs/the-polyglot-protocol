@@ -459,6 +459,34 @@ def test_a_later_attempt_cannot_erase_earlier_spend(tmp_path: Path) -> None:
     assert (usage["calls"], usage["cost_usd"]) == (2, pytest.approx(0.24))
 
 
+def test_trial_record_times_itself_and_leaves_temperature_uncontrolled(
+    tmp_path: Path,
+) -> None:
+    seen = tmp_path / "temperature.txt"
+    agent = tmp_path / "agent.py"
+    agent.write_text(
+        "import os\n"
+        f"with open({str(seen)!r}, 'w') as fh:\n"
+        "    fh.write(repr(os.environ.get('EVAL_TEMPERATURE')))\n",
+        encoding="utf-8",
+    )
+    rec = trial_driver.run_single_trial(
+        SQL_TASK,
+        "baseline",
+        f"{sys.executable} {agent}",
+        model_id="mock-model",
+        provider="local-test",
+        max_repairs=0,
+        root=REPO_ROOT,
+    )
+    assert rec["temperature"] is None
+    assert seen.read_text(encoding="utf-8") == "None"
+    assert rec["wall_seconds"] > 0
+    assert grader.validate_record_invariants(rec) == []
+    bad = {**rec, "wall_seconds": -1}
+    assert any("wall_seconds" in e for e in grader.validate_record_invariants(bad))
+
+
 def test_trial_record_usage_is_null_without_usage_lines() -> None:
     rec = trial_driver.run_single_trial(
         SQL_TASK,
@@ -741,7 +769,7 @@ def test_harness_version_marks_usage_and_edge_case_fields() -> None:
     # Records with ``usage`` and ``edge_cases`` come from harness 2.2.0 or
     # later; ``usage.cached_input_tokens`` from 2.3.0 or later; ``sandbox``
     # isolation and ``host_repo_access`` from 2.4.0 or later.
-    assert grader.HARNESS_VERSION == "2.4.0"
+    assert grader.HARNESS_VERSION == "2.5.0"
 
 
 def _priced_agent(tmp_path: Path, cost: float) -> Path:
@@ -2142,3 +2170,17 @@ def test_list_wrapped_result_is_found_by_type_or_by_cost() -> None:
 
     _, usage = trial_agent.parse_cli_output(json.dumps([{"total_cost_usd": 0.1}]), 5)
     assert usage["cost_usd"] == pytest.approx(0.1)
+
+
+def test_suite_cli_records_temperature_as_uncontrolled(tmp_path: Path) -> None:
+    out = tmp_path / "records.jsonl"
+    code = ab_suite.main(
+        [
+            *("--tasks", SQL_TASK, "--seeds", "0", "--max-repairs", "0"),
+            *("--agent-cmd", "true", "--model-id", "m", "--provider", "p"),
+            *("--out", str(out)),
+        ]
+    )
+    assert code == 0
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    assert [row["temperature"] for row in rows] == [None, None]

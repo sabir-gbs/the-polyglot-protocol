@@ -24,6 +24,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -1527,7 +1528,7 @@ def run_single_trial(
     model_id: str,
     provider: str,
     cohort: str = "small-fast",
-    temperature: float = 0.0,
+    temperature: float | None = None,
     max_output_tokens: int = 4096,
     seed: int | None = 0,
     pair_id: str | None = None,
@@ -1556,7 +1557,8 @@ def run_single_trial(
         model_id: Model identifier for provenance.
         provider: Model provider for provenance.
         cohort: Model size cohort.
-        temperature: Sampling temperature.
+        temperature: Sampling temperature the agent applies, or None when it
+            is not controlled (recorded as null, no ``EVAL_TEMPERATURE``).
         max_output_tokens: Output token budget.
         seed: Optional seed.
         pair_id: Optional ``<task>:seed-<n>`` key shared by paired arms.
@@ -1660,7 +1662,11 @@ def run_single_trial(
             eval_values={
                 "EVAL_MODEL_ID": model_id,
                 "EVAL_PROVIDER": provider,
-                "EVAL_TEMPERATURE": str(temperature),
+                **(
+                    {"EVAL_TEMPERATURE": str(temperature)}
+                    if temperature is not None
+                    else {}
+                ),
                 "EVAL_MAX_OUTPUT_TOKENS": str(max_output_tokens),
                 **({"EVAL_SEED": str(seed)} if seed is not None else {}),
                 "EVAL_EFFORT": effort,
@@ -1674,6 +1680,7 @@ def run_single_trial(
             env, isolated_home, provider=provider, enabled=bwrap is not None
         )
 
+        started = time.monotonic()
         initial_passed: int | None = None
         last_record: dict[str, object] = {}
         repairs_used = 0
@@ -1777,6 +1784,7 @@ def run_single_trial(
             )
 
         last_record["repair_iterations"] = repairs_used
+        last_record["wall_seconds"] = round(time.monotonic() - started, 3)
         last_record["usage"] = summarize_usage(usage_file)
         last_record.update(builder_caps(usage_file))
         if baseline_gates_mode != "full":
@@ -1810,7 +1818,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("small-fast", "mid-tier", "frontier-control"),
         default="small-fast",
     )
-    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--temperature", type=float, default=None)
     parser.add_argument("--max-output-tokens", type=int, default=4096)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--pair-id", default=None)

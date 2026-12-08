@@ -71,7 +71,17 @@
     "model_id": { "type": "string", "minLength": 1 },
     "provider": { "type": "string", "minLength": 1 },
     "cohort": { "type": "string", "enum": ["small-fast", "mid-tier", "frontier-control", "self-check"] },
-    "temperature": { "type": "number", "minimum": 0, "maximum": 2 },
+    "temperature": {
+      "description": "Null when the builder CLI exposes no temperature control.",
+      "type": ["number", "null"],
+      "minimum": 0,
+      "maximum": 2
+    },
+    "wall_seconds": {
+      "description": "Wall-clock time of the whole trial (harness 2.5.0 and later).",
+      "type": "number",
+      "minimum": 0
+    },
     "max_output_tokens": { "type": "integer", "minimum": 256 },
     "seed": { "type": ["integer", "null"] },
     "trials": { "type": "integer", "minimum": 1 },

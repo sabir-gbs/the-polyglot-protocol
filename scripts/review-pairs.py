@@ -79,6 +79,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
@@ -1488,6 +1489,7 @@ class Budget:
         model_id: str,
         usage: CallUsage | None,
         reserved_usd: float,
+        duration_s: float | None = None,
     ) -> None:
         """Release a call's hold and append what it cost to the ledger.
 
@@ -1502,6 +1504,7 @@ class Budget:
             model_id: Model the call used.
             usage: The call's usage, or None if it never started.
             reserved_usd: Amount ``reserve`` held for this call.
+            duration_s: Wall-clock seconds the call took, when known.
 
         Returns:
             None.
@@ -1538,6 +1541,8 @@ class Budget:
                 "cost_usd": cost,
                 "estimated": usage.estimated or not known,
             }
+            if duration_s is not None:
+                entry["duration_s"] = round(duration_s, 3)
         with self._lock:
             self._holds -= 1
             # Exactly zero once no call runs, whatever rounding left behind.
@@ -2047,6 +2052,7 @@ def _paid_call(
             raise BudgetReachedError(budget.refusal(hold))
     tracker = CallTracker()
     call: CallResult | None = None
+    started = time.monotonic()
     try:
         with (
             review_copy(blind_dir) as workdir,
@@ -2080,7 +2086,8 @@ def _paid_call(
                 usage = CallUsage(None, None, estimated=True)  # result lost
             else:
                 usage = None  # never started: nothing to charge
-            budget.settle(spec.role, spec.model, usage, hold)
+            elapsed = time.monotonic() - started
+            budget.settle(spec.role, spec.model, usage, hold, elapsed)
     return call
 
 
