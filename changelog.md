@@ -29,6 +29,9 @@ task noted under known limits, and adds eight eval tasks.
 
 - The CSS card had the reduced-motion rule backwards: it said to put motion
   under `prefers-reduced-motion: reduce`. It now says to turn motion off there.
+- The Shopify Liquid card's good image sample asked `image_url` for 400 pixels,
+  which caps `srcset` there and looks soft on high-density screens. It now
+  offers widths up to 1200 with a `sizes` value.
 
 ### Changes
 

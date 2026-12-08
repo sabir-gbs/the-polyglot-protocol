@@ -60,7 +60,7 @@ GOOD: paginated, guarded image, escaped text, money filter:
 {%- paginate collection.products by 24 -%}
   {%- for product in collection.products -%}
     {%- if product.featured_image != blank -%}
-      {{ product.featured_image | image_url: width: 400 | image_tag }}
+      {{ product.featured_image | image_url: width: 1200 | image_tag: widths: '300, 600, 900, 1200', sizes: '(min-width: 750px) 25vw, 50vw' }}
     {%- endif -%}
     <p>{{ product.title | escape }}: {{ product.price | money }}</p>
   {%- else -%}

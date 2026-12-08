@@ -29,3 +29,17 @@ def test_css_reduced_motion_fix_turns_motion_off() -> None:
 
     assert fix.startswith("Turn motion off under ")
     assert "`@media (prefers-reduced-motion: reduce)`" in fix
+
+
+def test_liquid_good_image_serves_high_density_screens() -> None:
+    blocks = re.findall(r"```liquid\n(.*?)```", _text("shopify-liquid.md"), re.DOTALL)
+    (good,) = [block for block in blocks if "{%- paginate " in block]
+    (tag,) = re.findall(r"\{\{[^}]*image_tag[^}]*\}\}", good)
+
+    url_width = re.search(r"image_url: width: (\d+)", tag)
+    widths = re.search(r"widths: '([\d, ]+)'", tag)
+    assert url_width and widths, tag
+    offered = [int(width) for width in widths[1].split(",")]
+    # srcset stops at the image_url width, so that width is the largest offer.
+    assert max(offered) == int(url_width[1]) >= 1200
+    assert "sizes: '" in tag
