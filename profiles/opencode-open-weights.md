@@ -83,3 +83,11 @@ or in the project `opencode.json`:
 
 `mode: "all"` is required for `opencode run --agent`. The `websearch` tool
 needs the `opencode` or `opencode-go` provider, or `OPENCODE_ENABLE_EXA=1`.
+
+**Risk: the auditor can send your files out.** It reads code you may not trust,
+it can read outside the project (OpenCode allows `external_directory` by
+default), and it has web access. Instructions planted in that code could make
+it put a file's contents into a web request. To review untrusted code, set
+`webfetch` and `websearch` to `"deny"` for `polyglot-auditor` and add
+`"external_directory": "deny"`, or run OpenCode in a container that holds only
+the project.

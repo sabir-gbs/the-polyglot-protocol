@@ -46,6 +46,8 @@ task noted under known limits, and adds eight eval tasks.
   what a stray link or key file held into the installed skill.
 - CI checkouts no longer keep the workflow token in the git config, and
   `requirements-dev.txt` pins every tool by hash (`--require-hashes`).
+- The OpenCode profile now warns that its web-enabled auditor can read outside
+  the project, and says how to turn that off. Its behaviour is unchanged.
 
 ### Known limits
 
