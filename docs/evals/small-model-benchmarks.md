@@ -159,7 +159,9 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   authentication".
 - **Grading jail**: every gate command and measured command runs under
   `bwrap`. The host root is read-only; the repository, the user's home,
-  temporary dirs and `/run` are empty; there is no network; and a private
+  temporary dirs, `/run`, `/mnt`, `/media` and `/srv` are empty (toolchain
+  folders under the home that `PATH` names come back read-only, a versioned
+  install's `bin` with its parent); there is no network; and a private
   process namespace hides host processes and ends background ones with the
   command. Only the staged workspace is writable. `XDG_RUNTIME_DIR` names an
   empty folder of the sandbox's own, because the host's is under `/run` and
@@ -196,8 +198,9 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   `run-ab-suite.py` default) runs the builder under bubblewrap (`bwrap`), with
   the same system calls refused and key listings blanked as in the grading
   jail. The host root is
-  read-only, and the repository, the user's home, temporary dirs, and `/run`
-  (Docker and other service sockets) are replaced by empty mounts, so no
+  read-only, and the repository, the user's home, temporary dirs, `/run`
+  (Docker and other service sockets), `/mnt`, `/media` and `/srv` are
+  replaced by empty mounts, so no
   task's `reference/` or `hidden-tests/` exists inside. The builder shares the
   host's network so it can reach its model: it can use any TCP service on
   localhost. Abstract Unix sockets (the X server, D-Bus) live in that network

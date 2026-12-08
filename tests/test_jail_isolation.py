@@ -595,3 +595,12 @@ def test_a_benchmark_that_floods_its_output_is_an_error(
 
     assert flood == {"error": "output passed 100000 characters"}
     assert quiet["stdout"] == "fine\n"
+
+
+def test_mounted_drives_and_served_folders_are_hidden() -> None:
+    # Backups and other clones often sit on a mounted drive or under /srv.
+    folders = {
+        Path(p).resolve() for p in ("/mnt", "/media", "/srv") if Path(p).is_dir()
+    }
+    assert folders, "this host has none of the folders to hide"
+    assert folders <= set(jail.masked_paths(REPO_ROOT))

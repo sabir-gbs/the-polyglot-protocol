@@ -39,6 +39,8 @@ task noted under known limits, and adds eight eval tasks.
   another account. Claude logins carry no such field and stay swappable.
 - `home` and `cli-native` builders no longer get other providers' API keys.
   They still get the rest of the host environment.
+- Sandboxed code and builders can no longer read `/mnt`, `/media` or `/srv`.
+  A toolchain installed under one of them is no longer visible there.
 
 ### Known limits
 

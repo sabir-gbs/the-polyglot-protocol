@@ -289,8 +289,9 @@ def masked_paths(root: Path) -> list[Path]:
     """Return host paths a sandbox hides behind empty tmpfs mounts.
 
     The repository, the user's home (agent logins, transcripts, other
-    clones), temporary dirs (other trials), and ``/run`` (the Docker socket,
-    D-Bus, and other service sockets) are hidden. A path inside another hidden
+    clones), temporary dirs (other trials), ``/run`` (the Docker socket,
+    D-Bus, and other service sockets), and ``/mnt``, ``/media`` and ``/srv``
+    (mounted drives and served files) are hidden. A path inside another hidden
     path is dropped, because it is already hidden.
 
     Args:
@@ -313,6 +314,10 @@ def masked_paths(root: Path) -> list[Path]:
         Path("/tmp"),  # noqa: S108
         Path("/var/tmp"),  # noqa: S108
         Path("/run"),
+        # Mounted drives and served folders hold backups and other clones.
+        Path("/mnt"),
+        Path("/media"),
+        Path("/srv"),
         Path(tempfile.gettempdir()),
         Path.home(),
         root,
