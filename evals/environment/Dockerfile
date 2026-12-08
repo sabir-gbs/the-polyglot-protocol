@@ -1,7 +1,9 @@
 # Reproducible multi-language benchmark environment for The Polyglot Protocol.
 # Installs Python 3.14, Node.js 26 LTS, Rust stable (clippy + rustfmt),
 # GCC/G++ 14 (C23/C++23 + ASan/UBSan), CMake, Go (+ cgo), JDK 21 + Maven,
-# .NET 10 SDK, SQLite3, and PostgreSQL 16 (client + server).
+# .NET 10 SDK, SQLite3, PostgreSQL 16 (client + server), and, for the Tier-2
+# smoke tasks, Bash with ShellCheck, PHP 8.3, and Ruby 3.2 from Ubuntu 24.04's
+# signed archive (older than the cards' baselines; the tasks need nothing newer).
 #
 # Node.js, Go, and Rust versions follow docs/language-guidelines.md. Every
 # download is pinned and checked against its publisher's checksum before use.
@@ -33,6 +35,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     openjdk-21-jdk \
     maven \
     libicu74 \
+    shellcheck \
+    php-cli \
+    ruby \
     && update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-14 100 \
     && update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-14 100 \
     && rm -rf /var/lib/apt/lists/*

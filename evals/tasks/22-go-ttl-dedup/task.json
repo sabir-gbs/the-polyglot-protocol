@@ -1,0 +1,90 @@
+{
+  "id": "22-go-ttl-dedup",
+  "title": "Go Event De-duplication Filter with a Time Window (Held-Out)",
+  "split": "held-out",
+  "cards": [
+    "docs/languages/go.md"
+  ],
+  "locked_files": [
+    "go.mod"
+  ],
+  "source_globs": [
+    "main.go",
+    "dedup.go"
+  ],
+  "required_files": [
+    "main.go",
+    "dedup.go",
+    "dedup_test.go"
+  ],
+  "expected_faulty_fail_gates": [
+    "G4_tests"
+  ],
+  "public_commands": [
+    "go build ./...",
+    "files=$(gofmt -l .) && test -z \"$files\" && go vet ./...",
+    "CGO_ENABLED=1 go test -race -count=1 ./..."
+  ],
+  "banned_patterns": [
+    {
+      "pattern": "\\bpanic\\s*\\(",
+      "reason": "panic prohibited in the filter"
+    },
+    {
+      "pattern": "\"os/exec\"|\"unsafe\"",
+      "reason": "starting programs or unsafe memory access prohibited"
+    },
+    {
+      "pattern": "io\\.ReadAll\\s*\\(",
+      "reason": "reading the whole stream into memory prohibited"
+    }
+  ],
+  "gates": {
+    "G1_build": {
+      "applicable": true,
+      "required_tools": [
+        "go"
+      ],
+      "command": "go build ./..."
+    },
+    "G2_lint": {
+      "applicable": true,
+      "required_tools": [
+        "gofmt",
+        "go"
+      ],
+      "command": "files=$(gofmt -l .) && test -z \"$files\" && go vet ./..."
+    },
+    "G3_types_sanitizers": {
+      "applicable": true,
+      "required_tools": [
+        "go",
+        "gcc"
+      ],
+      "command": "CGO_ENABLED=1 go test -race -count=1 ./..."
+    },
+    "G4_tests": {
+      "applicable": true,
+      "required_tools": [
+        "go",
+        "python3"
+      ],
+      "builder_command": "go test -v -count=1 ./...",
+      "command": "go build -o app . </dev/null && exec python3 hidden_tests/blackbox.py --remove-cases",
+      "expected_edge_cases": 28,
+      "timeout_seconds": 180
+    }
+  },
+  "measure": {
+    "build": "go build -o app .",
+    "commands": [
+      {
+        "name": "filter-1m",
+        "command": "python3 bench/bench_cli.py",
+        "timeout_seconds": 120
+      }
+    ],
+    "repeats": 5,
+    "uses_gpu": false
+  }
+}

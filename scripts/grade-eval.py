@@ -82,6 +82,8 @@ GATE_ORDER: tuple[str, ...] = (
 )
 
 # Matches standard stub markers AND Rust macro stubs (todo! / unimplemented!)
+# Where the eval image installs each Node task's locked dependencies.
+PREINSTALLED_DEPS = Path("/opt/eval-deps")
 STUB_PATTERN = re.compile(
     r"\b(?:TODO|FIXME|NotImplementedError)\b|\b(?:unimplemented|todo)!"
 )
@@ -1137,7 +1139,7 @@ def _shared_deps(task_id: str, scaffold_dir: Path) -> tuple[Path, ...]:
     """
     for folder in (
         scaffold_dir / "node_modules",
-        Path("/opt/eval-deps") / task_id / "node_modules",
+        PREINSTALLED_DEPS / task_id / "node_modules",
     ):
         if folder.is_dir():
             return (folder.resolve(),)
@@ -2119,7 +2121,11 @@ def _bench_outcome(task_dir: Path, manifest: dict[str, object]) -> list[str]:
     gates = manifest.get("gates")
     build = gates.get("G1_build") if isinstance(gates, dict) else None
     tools = build.get("required_tools", []) if isinstance(build, dict) else []
+    modules = _shared_deps(task_dir.name, task_dir / "scaffold")
     for tool in tools:
+        # reference/ never holds node_modules; measuring links the shared copy.
+        if str(tool) == "path:node_modules" and modules:
+            continue
         blocker = check_tool_available(str(tool), reference, dict(os.environ))
         if blocker is not None:
             return [f"{task_dir.name}: BLOCKED ({blocker})"]

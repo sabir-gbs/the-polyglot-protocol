@@ -216,6 +216,12 @@ remediation PRD.
   Adapters use `python3` and say the validator is for work on the skill itself.
   Finished plans and audit logs moved to `docs/workflow/archive/`, which
   installs leave out; `docs/workflow/readme.md` lists the active workflows.
+- Eight held-out eval tasks (`22`–`29`) for cards that had none: Go, Java, C#,
+  SQL, JavaScript with React, HTML and CSS, Bash, PHP and Ruby. Each runs the
+  submission as a separate process, keeps the nonce and expected output away
+  from it, reports `EDGE_CASES`, and has a `measure` benchmark. The eval image
+  adds ShellCheck, PHP and Ruby. Measuring now uses the image's preinstalled
+  Node dependencies. Zig still has no task.
 
 ## Unreleased: protocol uplift benchmark
 

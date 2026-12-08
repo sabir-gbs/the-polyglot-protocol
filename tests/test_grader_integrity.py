@@ -1095,7 +1095,7 @@ def test_go_submission_cannot_call_the_guard(tmp_path: Path) -> None:
 def test_every_code_task_runs_builder_tests_without_the_nonce() -> None:
     """Manifest audit: builder tests only ever run in ``builder_command``."""
     code_tasks = [t for t in sorted(TASKS.iterdir()) if not t.name.startswith("10")]
-    assert len(code_tasks) == 21
+    assert len(code_tasks) == 29
     for task in code_tasks:
         manifest = json.loads((task / "task.json").read_text(encoding="utf-8"))
         g4 = manifest["gates"]["G4_tests"]

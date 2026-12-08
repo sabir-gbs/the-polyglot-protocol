@@ -1,0 +1,90 @@
+{
+  "id": "24-csharp-timesheet",
+  "title": "C# Weekly Timesheet Report with ISO Weeks (Held-Out)",
+  "split": "held-out",
+  "cards": [
+    "docs/languages/c-sharp.md"
+  ],
+  "locked_files": [
+    "Timesheet.csproj",
+    "tests/Timesheet.Tests.csproj"
+  ],
+  "source_globs": [
+    "Program.cs",
+    "src/**/*.cs"
+  ],
+  "required_files": [
+    "Program.cs",
+    "src/Timesheet.cs",
+    "tests/TimesheetTests.cs"
+  ],
+  "expected_faulty_fail_gates": [
+    "G4_tests"
+  ],
+  "public_commands": [
+    "dotnet build Timesheet.csproj -warnaserror",
+    "dotnet format Timesheet.csproj --verify-no-changes",
+    "dotnet build Timesheet.csproj -warnaserror /p:AnalysisLevel=latest-recommended",
+    "dotnet run --project tests/Timesheet.Tests.csproj"
+  ],
+  "banned_patterns": [
+    {
+      "pattern": "\\b(?:double|float)\\b",
+      "reason": "binary floating point prohibited for hours"
+    },
+    {
+      "pattern": "\\bProcess\\.Start\\b",
+      "reason": "starting programs prohibited"
+    },
+    {
+      "pattern": "#pragma\\s+warning\\s+disable|SuppressMessage",
+      "reason": "warning suppression prohibited"
+    }
+  ],
+  "gates": {
+    "G1_build": {
+      "applicable": true,
+      "required_tools": [
+        "dotnet-sdk>=10"
+      ],
+      "command": "dotnet build Timesheet.csproj -warnaserror"
+    },
+    "G2_lint": {
+      "applicable": true,
+      "required_tools": [
+        "dotnet-sdk>=10"
+      ],
+      "command": "dotnet format Timesheet.csproj --verify-no-changes"
+    },
+    "G3_types_sanitizers": {
+      "applicable": true,
+      "required_tools": [
+        "dotnet-sdk>=10"
+      ],
+      "command": "dotnet build Timesheet.csproj -warnaserror /p:AnalysisLevel=latest-recommended"
+    },
+    "G4_tests": {
+      "applicable": true,
+      "required_tools": [
+        "dotnet-sdk>=10",
+        "python3"
+      ],
+      "builder_command": "dotnet run --project tests/Timesheet.Tests.csproj",
+      "command": "dotnet build Timesheet.csproj -c Release -o app </dev/null && exec python3 hidden_tests/blackbox.py --remove-cases",
+      "expected_edge_cases": 25,
+      "timeout_seconds": 300
+    }
+  },
+  "measure": {
+    "build": "dotnet build Timesheet.csproj -c Release -o app",
+    "commands": [
+      {
+        "name": "report-200k",
+        "command": "python3 bench/bench_cli.py",
+        "timeout_seconds": 120
+      }
+    ],
+    "repeats": 5,
+    "uses_gpu": false
+  }
+}

@@ -109,6 +109,14 @@ DEFAULT_EVAL_TASKS: frozenset[str] = frozenset(
         "19-python-word-rank",
         "20-rust-range-merge",
         "21-c-utf8-validator",
+        "22-go-ttl-dedup",
+        "23-java-stock-ledger",
+        "24-csharp-timesheet",
+        "25-sql-running-balance",
+        "26-react-tag-input",
+        "27-bash-log-prune",
+        "28-php-stock-tally",
+        "29-ruby-team-scores",
     }
 )
 

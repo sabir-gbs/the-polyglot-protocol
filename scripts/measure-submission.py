@@ -684,10 +684,11 @@ def _stage_bench(bench: Path, workdir: Path) -> None:
 
 
 def _link_node_modules(scaffold: Path, workdir: Path) -> None:
-    """Link the scaffold's preinstalled ``node_modules`` for a Node task."""
-    modules = scaffold / "node_modules"
-    if not ((scaffold / "package.json").is_file() and modules.is_dir()):
+    """Link a Node task's preinstalled ``node_modules``, as the grader does."""
+    found = _grader._shared_deps(scaffold.parent.name, scaffold)
+    if not ((scaffold / "package.json").is_file() and found):
         return
+    (modules,) = found
     link = workdir / "node_modules"
     if link.is_symlink() or link.exists():
         _clear(link, workdir)
@@ -753,11 +754,7 @@ def measure_submission(
         (Path(tmp) / "home").mkdir()
         (Path(tmp) / "tmp").mkdir()
         env = measure_env(Path(tmp) / "home", Path(tmp) / "tmp")
-        shared = [
-            task_dir / "scaffold" / "node_modules",
-            Path("/opt/eval-deps") / task_dir.name / "node_modules",
-        ]
-        deps = tuple(d.resolve() for d in shared if d.is_dir())
+        deps = _grader._shared_deps(task_dir.name, task_dir / "scaffold")
         build = measure.get("build")
         if isinstance(build, str) and build.strip():
             result = run_once(

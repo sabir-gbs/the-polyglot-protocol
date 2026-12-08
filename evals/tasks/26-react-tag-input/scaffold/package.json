@@ -1,0 +1,31 @@
+{
+  "name": "eval-react-tag-input",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/TagInput.jsx --bundle --packages=external --jsx=automatic --loader:.css=empty --format=esm --outfile=build/TagInput.js",
+    "lint": "eslint src/TagInput.jsx",
+    "typecheck": "tsc -p jsconfig.json",
+    "test": "vitest run src/TagInput.test.jsx"
+  },
+  "dependencies": {
+    "react": "19.1.0",
+    "react-dom": "19.1.0"
+  },
+  "devDependencies": {
+    "@testing-library/react": "16.3.0",
+    "@testing-library/user-event": "14.6.1",
+    "@types/node": "22.15.3",
+    "@types/react": "19.1.2",
+    "@types/react-dom": "19.1.2",
+    "@typescript-eslint/eslint-plugin": "8.32.0",
+    "@typescript-eslint/parser": "8.32.0",
+    "@vitejs/plugin-react": "4.4.1",
+    "eslint": "9.26.0",
+    "eslint-plugin-jsx-a11y": "6.10.2",
+    "jsdom": "26.1.0",
+    "typescript": "5.8.3",
+    "vite": "6.3.5",
+    "vitest": "3.1.3"
+  }
+}

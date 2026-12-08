@@ -1,0 +1,1 @@
+-- Starter placeholder: one SELECT over every account.

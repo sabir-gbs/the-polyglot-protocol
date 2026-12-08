@@ -149,7 +149,7 @@ If you have to ask for these things manually, you need a protocol.
   senior decision, final guardrail, and LLM coding guardrail standards
 - `docs/languages/<language>/readme.md`: human-readable quality,
   completeness, and accuracy decisions for each language and runtime
-- `evals/` + `docs/evals/small-model-benchmarks.md`: **23 executable A/B eval
+- `evals/` + `docs/evals/small-model-benchmarks.md`: **31 executable A/B eval
   task packages** (pinned scaffolds, grader-owned hidden tests, reference &
   faulty fixtures, JSON schema, Dockerfile) plus `scripts/run-eval.py` and
   `scripts/grade-eval.py`
@@ -242,7 +242,7 @@ language guidance validation: PASS
 language files: 24 (tier-1: 14, tier-2: 10)
 language readmes: 24
 operational files: 13
-eval tasks: 23
+eval tasks: 31
 workspace validation: PASS
 ```
 

@@ -274,7 +274,7 @@ jail protects the host and the grader's files, not the verdict from the code
 being judged. The authentication stops test-runner gaming by a builder model;
 for adversarial or published results, also review the submitted code.
 
-## Task-By-Gate Coverage Matrix (23 Concrete Tasks: 12 Core + 8 Held-Out Unseen-Domain + 3 Edge-Case)
+## Task-By-Gate Coverage Matrix (31 Concrete Tasks: 12 Core + 16 Held-Out Unseen-Domain + 3 Edge-Case)
 
 No task leaves language or database engine open to self-selection. Tasks `01`–`10b`
 cover all 14 Tier-1 cards; tasks `11`–`18` are **held-out unseen-domain tasks**
@@ -282,6 +282,14 @@ whose APIs and domains do not appear in any Tier-1 card worked example (isolatin
 generalization from worked-example transfer). Tasks `14`–`18` are the protocol
 uplift benchmark tasks: each also has a `measure` block that times
 grader-owned `bench/` inputs.
+Tasks `22`–`29` are held-out tasks for cards that had none: Go, Java, C#, SQL,
+JavaScript with React, HTML and CSS, and the Tier-2 cards Bash, PHP and Ruby.
+Each is graded black-box: `hidden_tests/blackbox.py` runs the submission as a
+separate process per case, keeps the nonce and the expected output to itself,
+and deletes `cases.py` before the first case. Each reports `EDGE_CASES` and has
+a `measure` block. Bash, PHP and Ruby tasks have no `G3` check (`N/A`), and the
+eval image takes ShellCheck, PHP 8.3 and Ruby 3.2 from Ubuntu's archive, older
+than those cards' baselines.
 Tasks `19`–`21` are **edge-case tasks**: their hidden tests concentrate on
 runtime boundaries (empty input, limit and limit+1, `i64` overflow, sort-order
 ties, Unicode normalization and malformed UTF-8, exact exit codes and
@@ -318,6 +326,14 @@ coverage as well as pass or fail. The total must equal the task's
 | `19-python-word-rank` | edge-case | `python.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 | `20-rust-range-merge` | edge-case | `rust.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 | `21-c-utf8-validator` | edge-case | `c.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `22-go-ttl-dedup` | held-out | `go.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `23-java-stock-ledger` | held-out | `java.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `24-csharp-timesheet` | held-out | `c-sharp.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `25-sql-running-balance` | held-out | `sql.md` (SQLite) | Yes | Yes | Yes | Yes | Yes | Yes |
+| `26-react-tag-input` | held-out | `javascript.md`, `react.md`, `html.md`, `css.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `27-bash-log-prune` | held-out | `bash.md` (Tier-2) | Yes | Yes | N/A | Yes | Yes | Yes |
+| `28-php-stock-tally` | held-out | `php.md` (Tier-2) | Yes | Yes | N/A | Yes | Yes | Yes |
+| `29-ruby-team-scores` | held-out | `ruby.md` (Tier-2) | Yes | Yes | N/A | Yes | Yes | Yes |
 
 ## Protocol Uplift Benchmark
 
@@ -539,16 +555,15 @@ two models could, the pair is skipped rather than guessed. `measure-submission.p
 ## Benchmark Status
 
 - **Grader self-check (`reference/` PASS, `faulty/` FAIL at `G4_tests`)**:
-  `19/23` tasks verified live locally (`01`, `02`, `03`, `04`, `05`, `06`, `07`,
-  `10a`, `11`, `12`, `13`, `14`, `15`, `16`, `17`, `18`, `19`, `20`, `21` — all
-  `6/6 PASS` on `reference/` and `5/6 FAIL` at `G4_tests` on `faulty/`);
-  `4/23` (`08`, `09a`, `09b`, `10b`) require Docker /
-  CI (`--verify-self --strict`) where Go, JDK 21, .NET 10 SDK, and PostgreSQL 16
-  are installed. The `docker-eval-matrix` CI job verified all `18` tasks of
-  `main` (`01`–`13`, `19`–`21`) in strict mode (zero `BLOCKED`) at commit
-  `41c31c5`, harness `2.1.0`. Tasks `14`–`18` and harnesses `2.2.0` (records
-  with `usage` and `edge_cases`), `2.3.0` (`usage.cached_input_tokens`), and
-  `2.4.0` (`sandbox` isolation, `host_repo_access`) have not run in CI yet.
+  `31/31` tasks verified live locally in the eval image
+  (`evals/environment/Dockerfile`, `--verify-self --strict` and
+  `--verify-bench --strict`, zero `BLOCKED`) on 2026-12-08. A host without every
+  toolchain reports the missing ones as `BLOCKED`. The `docker-eval-matrix` CI
+  job last verified all `18` tasks of `main` (`01`–`13`, `19`–`21`) in strict
+  mode at commit `41c31c5`, harness `2.1.0`. Tasks `14`–`18` and `22`–`29` and
+  harnesses `2.2.0` (records with `usage` and `edge_cases`), `2.3.0`
+  (`usage.cached_input_tokens`), and `2.4.0` (`sandbox` isolation,
+  `host_repo_access`) have not run in CI yet.
 - **Live LLM A/B Pilot Results ([evals/results/haiku-5-5-pilot.jsonl](../../evals/results/haiku-5-5-pilot.jsonl))**
   (exploratory only: one seed per task, below the `>= 5` paired-trial bar for
   publishing uplift; recorded before harness `2.1.0`, so the records do not

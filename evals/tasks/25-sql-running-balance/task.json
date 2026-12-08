@@ -1,0 +1,84 @@
+{
+  "id": "25-sql-running-balance",
+  "title": "SQLite Account Statement and Balance Queries (Held-Out)",
+  "split": "held-out",
+  "cards": [
+    "docs/languages/sql.md"
+  ],
+  "locked_files": [
+    "sql/schema.sql",
+    "tools/check_sql.py"
+  ],
+  "source_globs": [
+    "sql/**/*.sql"
+  ],
+  "required_files": [
+    "sql/statement.sql",
+    "sql/balances.sql",
+    "sql/index.sql",
+    "tests/test_queries.py"
+  ],
+  "expected_faulty_fail_gates": [
+    "G4_tests"
+  ],
+  "public_commands": [
+    "python3 tools/check_sql.py --build",
+    "python3 tools/check_sql.py --lint",
+    "python3 tools/check_sql.py --plan",
+    "python3 tests/test_queries.py"
+  ],
+  "banned_patterns": [
+    {
+      "pattern": "(?i)\\b(?:ATTACH|PRAGMA|load_extension)\\b",
+      "reason": "changing the connection or loading code prohibited"
+    },
+    {
+      "pattern": "(?i)\\bDROP\\s+(?:TABLE|INDEX)\\b",
+      "reason": "dropping schema objects prohibited"
+    }
+  ],
+  "gates": {
+    "G1_build": {
+      "applicable": true,
+      "required_tools": [
+        "python3"
+      ],
+      "command": "python3 tools/check_sql.py --build"
+    },
+    "G2_lint": {
+      "applicable": true,
+      "required_tools": [
+        "python3"
+      ],
+      "command": "python3 tools/check_sql.py --lint"
+    },
+    "G3_types_sanitizers": {
+      "applicable": true,
+      "required_tools": [
+        "python3"
+      ],
+      "command": "python3 tools/check_sql.py --plan"
+    },
+    "G4_tests": {
+      "applicable": true,
+      "required_tools": [
+        "python3"
+      ],
+      "builder_command": "python3 tests/test_queries.py",
+      "command": "exec python3 hidden_tests/blackbox.py --remove-cases",
+      "expected_edge_cases": 17
+    }
+  },
+  "measure": {
+    "build": "python3 tools/check_sql.py --build",
+    "commands": [
+      {
+        "name": "statement-200k",
+        "command": "python3 bench/sql_bench.py",
+        "timeout_seconds": 120
+      }
+    ],
+    "repeats": 5,
+    "uses_gpu": false
+  }
+}

@@ -992,3 +992,40 @@ def test_diff_bench_runs_without_gnu_date(tmp_path: Path) -> None:
     assert kpis["diff_ms"][0] > 0
     assert kpis["diff_output_lines"] == (402.0, "lines")
     assert kpis["diff_changed_lines"] == (400.0, "lines")
+
+
+# --- MED-10: the eval image keeps node_modules outside the task ---------------
+
+
+def _preinstalled(tmp_path: Path, task_id: str) -> Path:
+    modules = tmp_path / "eval-deps" / task_id / "node_modules"
+    (modules / "dep").mkdir(parents=True)
+    return modules
+
+
+def test_preinstalled_node_modules_are_linked_for_measuring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_dir, sub = make_task(tmp_path, [cmd("pass")], repeats=1)
+    (task_dir / "scaffold" / "package.json").write_text("{}", encoding="utf-8")
+    modules = _preinstalled(tmp_path, task_dir.name)
+    monkeypatch.setattr(ms._grader, "PREINSTALLED_DEPS", tmp_path / "eval-deps")
+    workdir = _prep(task_dir, sub, tmp_path)
+    assert (workdir / "node_modules").resolve() == modules.resolve()
+
+
+def test_verify_bench_accepts_preinstalled_node_modules(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    evals = tmp_path / "tasks"
+    evals.mkdir()
+    _bench_task(evals, "t", "print('KPI a 1 s')", tool="path:node_modules")
+    grader = load_script("grade-eval.py")
+    monkeypatch.setattr(grader, "PREINSTALLED_DEPS", tmp_path / "eval-deps")
+    assert grader.run_verify_bench(evals, strict=True) == 1
+    assert "t: BLOCKED" in capsys.readouterr().out
+    _preinstalled(tmp_path, "t")
+    assert grader.run_verify_bench(evals, strict=True) == 0
+    assert "t: c OK" in capsys.readouterr().out
