@@ -43,6 +43,10 @@ HOME_TOOLCHAIN_DIRS: tuple[str, ...] = (
     "go/pkg/mod",
     ".local/share/mise/installs",
 )
+# Where a jailed command's ``XDG_RUNTIME_DIR`` points: an empty folder of its
+# own under the hidden ``/run``. The host's is hidden with the rest of ``/run``,
+# and tools such as .NET keep lock files there.
+RUNTIME_DIR = "/run/polyglot-runtime"
 BASE_ARGS: tuple[str, ...] = (
     "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
     "--unshare-pid", "--unshare-ipc", "--unshare-net",
@@ -331,6 +335,8 @@ def wrap(
     cmd = [*BASE_ARGS, *blank_key_listings()]
     for path in masked:
         cmd += ["--tmpfs", str(path)]
+    cmd += ["--perms", "0700", "--dir", RUNTIME_DIR]
+    cmd += ["--setenv", "XDG_RUNTIME_DIR", RUNTIME_DIR]
     shared, links = _split_dotnet(
         [root / ".venv", Path(sys.base_prefix), *_toolchain_dirs(env), *read_only]
     )

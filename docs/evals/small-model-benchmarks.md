@@ -161,7 +161,9 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   `bwrap`. The host root is read-only; the repository, the user's home,
   temporary dirs and `/run` are empty; there is no network; and a private
   process namespace hides host processes and ends background ones with the
-  command. Only the staged workspace is writable. Shared `node_modules` is
+  command. Only the staged workspace is writable. `XDG_RUNTIME_DIR` names an
+  empty folder of the sandbox's own, because the host's is under `/run` and
+  tools such as .NET keep lock files there. Shared `node_modules` is
   read-only apart from throwaway tool caches. The kernel keyring calls are
   refused and `/proc/keys` and `/proc/key-users` are blank, because keyrings
   are not namespaced and would carry data from one run to the next; the filter

@@ -301,7 +301,9 @@ task noted under known limits, and adds eight eval tasks.
   the CLI writes first-run files there. The folder is now writable inside the
   jail, its contents are not, and what is written is thrown away.
   Links in the folder stay links, so a `dotnet` linked from a system install
-  still finds it, and a folder that cannot be listed is mounted whole.
+  still finds it, and a folder that cannot be listed is mounted whole. The next
+  run showed .NET 11 failing on `XDG_RUNTIME_DIR`, a folder under the hidden
+  `/run`; each sandbox now has an empty one of its own.
 
 ## Unreleased: protocol uplift benchmark
 

@@ -224,6 +224,25 @@ def test_an_unreadable_dotnet_folder_does_not_stop_grading(
     assert result["status"] == "PASS", result["evidence"]
 
 
+@pytest.mark.parametrize("host", [None, "/run/user/424242"], ids=["unset", "set"])
+def test_a_gate_has_a_private_runtime_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: str | None
+) -> None:
+    # .NET keeps lock files in ``XDG_RUNTIME_DIR``. The host's is under
+    # ``/run``, which the jail hides.
+    if host is None:
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    else:
+        monkeypatch.setenv("XDG_RUNTIME_DIR", host)
+    command = (
+        'cd "$XDG_RUNTIME_DIR" && touch lock && stat -c "mode %a owner %u" . && ls -A'
+    )
+    result = grader._run_shell_gate(command, tmp_path, grader._build_env(REPO_ROOT))
+    assert result["status"] == "PASS", result["evidence"]
+    seen = str(result["evidence"]).split()
+    assert seen == ["mode", "700", "owner", str(os.getuid()), "lock"], seen
+
+
 def test_the_sandbox_launcher_needs_no_memfd_create() -> None:
     # ``os.memfd_create`` is missing from a Python built against glibc < 2.27,
     # which would switch the jail off without a failing command to show why.
