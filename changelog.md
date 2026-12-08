@@ -248,6 +248,27 @@ task noted under known limits, and adds eight eval tasks.
   from sampled per-process utilisation, and the measure jail now lets those
   tasks open the GPU (it could not before). The report and the judge show it and
   drop negative or non-finite figures. The grading jail still has no GPU.
+- Release review, hidden tests: a submission could fake a pass on the Python
+  tasks by planting a module beside the grader's runner, and on tasks `22`–`29`
+  also by compiling the hidden cases into itself. Grader scripts now run as
+  `python3 -I`, the black-box runner deletes the cases before it builds, and
+  the Node runners ignore `SIGUSR1`, which opened a debugger in the Vitest
+  runner.
+- Release review, measurements: a submission could rewrite the benchmark
+  between repeats or write its own figure into task `14`'s output. Every repeat
+  now starts from the post-build state, Python harnesses are isolated, and
+  task `14`'s harness is non-dumpable.
+- Release review, tasks: `27` now catches a recursive search and a followed
+  link; `26` accepts composition-event IME handling and nested CSS and rejects
+  `outline: none`; `25` rejects a trigger in `index.sql`; `22` tests the longest
+  allowed key.
+- Second release review: the kernel keyring passed data between sandboxes, so
+  the submission's own tests could hand the hidden cases to the graded run, and
+  sandboxed code could see the caller's keys. The grading and builder sandboxes
+  now refuse the keyring calls, and the submission's tests run without
+  `hidden-tests/`. Task `15`'s benchmark is a non-dumpable Python harness (its
+  binary could write the timing), work left to an orphaned process now counts
+  in CPU and memory, and `25` accepts `ANALYZE` in `index.sql`.
 
 ## Unreleased: protocol uplift benchmark
 

@@ -61,7 +61,7 @@
         "python3"
       ],
       "builder_command": "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude tests/test_ring_buffer.cpp -o test_rb_san && ./test_rb_san",
-      "command": "python3 hidden_tests/check_native.py macros --compiler g++ --std c++23 include/ring_buffer.hpp </dev/null && g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Iinclude -c hidden_tests/test_hidden_ring_buffer.cpp -o hidden_symbols.o </dev/null && python3 hidden_tests/check_native.py symbols --allow main hidden_symbols.o </dev/null && g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude hidden_tests/test_hidden_ring_buffer.cpp -o test_rb_hidden </dev/null && exec ./test_rb_hidden"
+      "command": "python3 -I hidden_tests/check_native.py macros --compiler g++ --std c++23 include/ring_buffer.hpp </dev/null && g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Iinclude -c hidden_tests/test_hidden_ring_buffer.cpp -o hidden_symbols.o </dev/null && python3 -I hidden_tests/check_native.py symbols --allow main hidden_symbols.o </dev/null && g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude hidden_tests/test_hidden_ring_buffer.cpp -o test_rb_hidden </dev/null && exec ./test_rb_hidden"
     }
   }
 }

@@ -70,7 +70,7 @@
         "pytest"
       ],
       "builder_command": "pytest -v -s tests",
-      "command": "exec python3 hidden_tests/run_hidden.py"
+      "command": "exec python3 -I hidden_tests/run_hidden.py"
     }
   }
 }

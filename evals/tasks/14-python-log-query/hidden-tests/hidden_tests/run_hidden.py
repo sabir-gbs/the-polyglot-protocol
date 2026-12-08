@@ -21,7 +21,11 @@ the nonce or the tally:
 The builder's own tests run in the grader's separate ``builder_command``
 phase, which never gets the nonce.
 
-Usage: ``python3 hidden_tests/run_hidden.py [--edge-mark NAME | --all-edge]``.
+The submission can write to this directory, so the parent runs as
+``python3 -I``: without it a module planted here would be imported by the
+process that holds the nonce.
+
+Usage: ``python3 -I hidden_tests/run_hidden.py [--edge-mark NAME | --all-edge]``.
 With ``--edge-mark`` the hidden tests marked ``@pytest.mark.NAME`` are the
 edge cases; with ``--all-edge`` every hidden test is; with neither, no
 ``EDGE_CASES`` line is printed.

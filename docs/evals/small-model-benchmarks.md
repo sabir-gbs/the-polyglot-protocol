@@ -157,7 +157,10 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   temporary dirs and `/run` are empty; there is no network; and a private
   process namespace hides host processes and ends background ones with the
   command. Only the staged workspace is writable. Shared `node_modules` is
-  read-only apart from throwaway tool caches. Records carry `grading_jail`.
+  read-only apart from throwaway tool caches. The kernel keyring calls are
+  refused, because keyrings are not namespaced and would carry data from one
+  run to the next; this also stops 32-bit programs, and the filter covers
+  x86-64 and AArch64 only. Records carry `grading_jail`.
   Where `bwrap` cannot start (for example inside the eval Docker image),
   commands run unjailed, the harness warns, and the field is `false`: rely on
   the container itself, and treat the host's files as readable by submissions.
@@ -174,7 +177,8 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   field and cannot show they were sandboxed. From harness `2.4.0` they also
   carry `host_repo_access`, which is `true` for `home` and `cli-native`.
 - **Builder containment**: `--isolation sandbox` (the `run-trial.py` and
-  `run-ab-suite.py` default) runs the builder under bubblewrap (`bwrap`). The host root is
+  `run-ab-suite.py` default) runs the builder under bubblewrap (`bwrap`), with
+  the kernel keyring calls refused as in the grading jail. The host root is
   read-only, and the repository, the user's home, temporary dirs, and `/run`
   (Docker and other service sockets) are replaced by empty mounts, so no
   task's `reference/` or `hidden-tests/` exists inside. Only the workspace, a
@@ -204,7 +208,8 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
 
 1. **Builder phase**: `G4_tests.builder_command` runs the submission's own
    tests (unit tests, doctests, public CLI tests) with standard input at
-   `/dev/null` and no nonce anywhere. Every code task has one; a repository
+   `/dev/null` and no nonce anywhere, in a staging folder without
+   `hidden-tests/`. Every code task has one; a repository
    test checks that no builder test file name appears in the hidden
    `command`.
 2. **Hidden phase**: the grader copies the submission into a fresh staging
@@ -232,6 +237,9 @@ only XOR-masked with random bytes, and points standard input at `/dev/null`:
   each signed with a key the child reads before any submission code runs;
   the Node parent reads the test runner's own report and requires the
   exact expected test count.
+- **Program tasks** (`22`–`29`): `blackbox.py` reads the nonce, deletes
+  `cases.py`, and only then builds the submission and runs it as a separate
+  process per case. It is non-dumpable.
 - **TypeScript `18`**: a parent reads the nonce and never imports the
   submission. A child runs the cases and reports one signed record per case;
   a missing or unsigned record means nothing passed.
@@ -256,6 +264,11 @@ only XOR-masked with random bytes, and points standard input at `/dev/null`:
 - **SQL** (`10a`, `10b`): the Python verifiers read the nonce; no
   submission code runs in their process.
 
+The submission can write beside the grader's scripts, so every one that
+`G4` starts runs as `python3 -I`, which keeps a planted module off the import
+path. The Node runners and the test runner under them ignore `SIGUSR1`, so the
+code under test cannot open a debugger on them.
+
 In-process harnesses (C, C++, Rust, Go, Java, C#) also
 record what file standard output is before submission code runs and print
 nothing if it has changed, so a submission cannot capture an authentic line
@@ -268,7 +281,10 @@ TypeScript record key, read or patch that process's memory
 (`/proc/self/mem`, GOT patching, `ptrace`), load native code (JNI,
 `NativeLibrary`, a runtime-compiled library), use same-translation-unit tricks
 in the header-only C++ task (argument-dependent lookup, pragmas), or forge the
-Node test runner's worker messages. The `G6` integrity checks block the tricks
+Node test runner's worker messages. Where hidden tests are compiled with the
+submission, the build can embed their source (`include_str!`, `.incbin`,
+`//go:embed`) and read the expected values, and task `26`'s component shares a
+process with the driver that reports what it observed. The `G6` integrity checks block the tricks
 reproduced against this harness; they are a pattern list, not a proof. The
 jail protects the host and the grader's files, not the verdict from the code
 being judged. The authentication stops test-runner gaming by a builder model;
@@ -286,7 +302,7 @@ Tasks `22`–`29` are held-out tasks for cards that had none: Go, Java, C#, SQL,
 JavaScript with React, HTML and CSS, and the Tier-2 cards Bash, PHP and Ruby.
 Each is graded black-box: `hidden_tests/blackbox.py` runs the submission as a
 separate process per case, keeps the nonce and the expected output to itself,
-and deletes `cases.py` before the first case. Each reports `EDGE_CASES` and has
+and deletes `cases.py` before it builds or runs anything. Each reports `EDGE_CASES` and has
 a `measure` block. Bash, PHP and Ruby tasks have no `G3` check (`N/A`), and the
 eval image takes ShellCheck, PHP 8.3 and Ruby 3.2 from Ubuntu's archive, older
 than those cards' baselines.
@@ -448,7 +464,11 @@ restores the grader's `bench/` and `locked_files` and links the scaffold's
 preinstalled `node_modules`. Measured commands get an allowlisted environment
 (`PATH`, locale, toolchain locations, and a private `HOME` and `TMPDIR`), so
 API keys and tokens in the caller's environment never reach submission code.
-Each repeat runs in the grading jail described above, and the timing helper
+Every repeat starts from fresh copies of the work folder, `HOME` and `TMPDIR`
+as the build left them, and Python bench harnesses run with `-I`, so a repeat
+can neither rewrite the benchmark for the next one nor plant a module beside
+it. CPU time and peak memory include every process the command started, even
+one it orphaned. Each repeat runs in the grading jail described above, and the timing helper
 inside it is hidden from the measured code and signs its report. A submission
 that fails the `G6` integrity checks is not measured; its rows are `FAILED`.
 A repeat that prints the same KPI twice is `FAILED`, and the in-process bench

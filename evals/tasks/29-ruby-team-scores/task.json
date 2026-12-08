@@ -64,7 +64,7 @@
         "python3"
       ],
       "builder_command": "ruby tests/roster_test.rb",
-      "command": "exec python3 hidden_tests/blackbox.py --remove-cases",
+      "command": "exec python3 -I hidden_tests/blackbox.py --remove-cases",
       "expected_edge_cases": 23
     }
   },
@@ -73,7 +73,7 @@
     "commands": [
       {
         "name": "report-200k",
-        "command": "python3 bench/bench_cli.py",
+        "command": "exec python3 -I bench/bench_cli.py",
         "timeout_seconds": 120
       }
     ],

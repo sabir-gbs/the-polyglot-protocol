@@ -70,7 +70,7 @@
         "pytest"
       ],
       "builder_command": "pytest -s tests/ -q",
-      "command": "exec python3 hidden_tests/run_hidden.py --all-edge",
+      "command": "exec python3 -I hidden_tests/run_hidden.py --all-edge",
       "expected_edge_cases": 16
     }
   }

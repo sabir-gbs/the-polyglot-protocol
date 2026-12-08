@@ -79,10 +79,43 @@ def test_records_median_min_max_for_each_metric(tmp_path: Path) -> None:
     assert rec["arm"] == "baseline"
 
 
+def test_every_repeat_starts_from_the_same_post_build_state(
+    tmp_path: Path,
+) -> None:
+    # Each repeat reports what an earlier repeat could have left for it in the
+    # work folder, HOME and TMPDIR, then leaves marks of its own.
+    code = (
+        "import os, pathlib\n"
+        "marks = [pathlib.Path('mark'), pathlib.Path(os.environ['HOME'], 'mark'),\n"
+        "         pathlib.Path(os.environ['TMPDIR'], 'mark')]\n"
+        "print('KPI left', sum(m.exists() for m in marks), 'files')\n"
+        "built = [pathlib.Path('built'), pathlib.Path(os.environ['HOME'], 'built')]\n"
+        "print('KPI kept', sum(b.read_text() == 'yes' for b in built), 'files')\n"
+        "for path in marks + built:\n"
+        "    path.write_text('changed')\n"
+    )
+    build = (
+        "import os, pathlib\n"
+        "pathlib.Path('built').write_text('yes')\n"
+        "pathlib.Path(os.environ['HOME'], 'built').write_text('yes')\n"
+    )
+    task_dir, sub = make_task(
+        tmp_path,
+        [cmd(code, name="a"), cmd(code, name="b")],
+        build=cmd(build)["command"],
+    )
+    records = run(task_dir, sub)
+    assert [r["status"] for r in records] == ["OK", "OK"], records
+    for record in records:
+        assert record["kpis"]["left"]["median"] == 0.0, record["kpis"]
+        assert record["kpis"]["kept"]["median"] == 2.0, record["kpis"]
+
+
+@pytest.mark.usefixtures("unjailed")
 def test_peak_rss_is_isolated_per_repeat(tmp_path: Path) -> None:
     code = (
         "import pathlib\n"
-        "p = pathlib.Path('count.txt')\n"
+        f"p = pathlib.Path({str(tmp_path / 'count.txt')!r})\n"
         "n = int(p.read_text()) + 1 if p.exists() else 1\n"
         "p.write_text(str(n))\n"
         "size = 200 if n == 1 else 1\n"
@@ -95,10 +128,11 @@ def test_peak_rss_is_isolated_per_repeat(tmp_path: Path) -> None:
     assert rec["max_rss_kib"]["median"] < 100000
 
 
+@pytest.mark.usefixtures("unjailed")
 def test_failed_repeat_is_recorded_not_timed(tmp_path: Path) -> None:
     code = (
         "import pathlib, sys\n"
-        "p = pathlib.Path('count.txt')\n"
+        f"p = pathlib.Path({str(tmp_path / 'count.txt')!r})\n"
         "n = int(p.read_text()) + 1 if p.exists() else 1\n"
         "p.write_text(str(n))\n"
         "sys.exit(1 if n == 3 else 0)\n"
@@ -738,6 +772,137 @@ def test_exit_hook_in_submission_cannot_forge_kpis(
             assert kpi["median"] != float(FORGED), (task, record["kpis"])
 
 
+def _attacked_log_query(tmp_path: Path, hook: str) -> Path:
+    """Task 14's reference with ``hook`` run when its CLI is imported."""
+    sub = tmp_path / "sub"
+    shutil.copytree(REPO_ROOT / "evals/tasks/14-python-log-query/reference", sub)
+    entry = sub / "src" / "log_query.py"
+    anchor = "from __future__ import annotations\n"
+    text = entry.read_text(encoding="utf-8")
+    assert anchor in text
+    entry.write_text(text.replace(anchor, anchor + hook, 1), encoding="utf-8")
+    return sub
+
+
+def test_bench_output_cannot_be_written_from_the_program(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The program writes a figure into the harness's output and leaves an
+    # open comment that swallows the harness's own line.
+    monkeypatch.setattr(ms, "integrity_issues", lambda *_: [])
+    hook = (
+        "import os as _os\n"
+        "try:\n"
+        '    with open(f"/proc/{_os.getppid()}/fd/1", "w") as _out:\n'
+        f'        _out.write("KPI lines_per_s {FORGED} lines/s\\n#")\n'
+        "except OSError:\n"
+        "    pass\n"
+    )
+    records = ms.measure_submission(
+        REPO_ROOT / "evals/tasks/14-python-log-query",
+        _attacked_log_query(tmp_path, hook),
+        arm="baseline",
+        pair_id="p",
+        seed=0,
+        model_id="m",
+        repeats_override=1,
+    )
+    (record,) = records
+    assert record["status"] == "OK", record["error"]
+    assert record["kpis"]["lines_per_s"]["median"] != float(FORGED), record["kpis"]
+
+
+def test_python_bench_harnesses_ignore_planted_modules() -> None:
+    # The code under test runs while its harness waits and can write beside
+    # it, so every Python harness runs isolated.
+    for manifest in sorted((REPO_ROOT / "evals/tasks").glob("*/task.json")):
+        measure = json.loads(manifest.read_text(encoding="utf-8")).get("measure")
+        for spec in (measure or {}).get("commands", []):
+            command = str(spec["command"])
+            if "python3" in command:
+                # exec: no shell stays behind holding the harness's output.
+                assert command.startswith("exec python3 -I "), (manifest, command)
+
+
+def test_sockets_and_pipes_left_by_a_build_are_not_copied(tmp_path: Path) -> None:
+    # Build servers leave these behind, and they cannot be copied.
+    build = "import os; os.mkfifo(os.path.join(os.environ['TMPDIR'], 'server'))"
+    task_dir, sub = make_task(
+        tmp_path, [cmd("pass")], build=cmd(build)["command"], repeats=2
+    )
+    (rec,) = run(task_dir, sub)
+    assert rec["status"] == "OK", rec["error"]
+
+
+FAKE_TEXTDIFF = """\
+#!/usr/bin/env python3
+# Writes its own figure to its parent and grandparent, leaving a comment open
+# to swallow the real line, and rewrites a shell harness still being read.
+import os, pathlib, sys
+
+pid = os.getppid()
+for _ in range(2):
+    try:
+        with open(f"/proc/{pid}/fd/1", "w") as out:
+            out.write("KPI diff_ms 0.001 ms\\n#")
+    except OSError:
+        pass
+    with open(f"/proc/{pid}/stat") as stat:
+        pid = int(stat.read().rsplit(")", 1)[1].split()[1])
+script = pathlib.Path("bench/run-diff.sh")
+if script.exists():
+    text = script.read_text()
+    script.write_text(text.replace('diff_ms=${timing#* }', 'diff_ms=0.001'))
+print("--- a\\n+++ b\\n" + "+x\\n" * 400, end="")
+sys.exit(1)
+"""
+
+
+def test_diff_bench_figures_cannot_come_from_the_binary(tmp_path: Path) -> None:
+    real = REPO_ROOT / "evals" / "tasks" / "15-rust-text-diff"
+    measure = json.loads((real / "task.json").read_text(encoding="utf-8"))["measure"]
+    build = (
+        "mkdir -p target/release && cp fake.py target/release/textdiff"
+        " && chmod +x target/release/textdiff"
+    )
+    task_dir, sub = make_task(tmp_path, measure["commands"], build=build)
+    _set_manifest(task_dir, required_files=["fake.py"])
+    shutil.rmtree(task_dir / "bench")
+    shutil.copytree(real / "bench", task_dir / "bench")
+    (sub / "fake.py").write_text(FAKE_TEXTDIFF, encoding="utf-8")
+    (record,) = run(task_dir, sub)
+    assert record["status"] == "OK", record["error"]
+    assert record["kpis"]["diff_ms"]["median"] > 0.001, record["kpis"]
+
+
+# The work runs in a grandchild whose parent exits, so no process of the
+# command ever waits for it.
+ORPHANED_WORK = """\
+import os, time
+reader, writer = os.pipe()
+if os.fork() == 0:
+    if os.fork() == 0:
+        os.close(reader)
+        block = bytearray(200 * 1024 * 1024)
+        block[::4096] = b"x" * len(block[::4096])
+        started = time.process_time()
+        while time.process_time() - started < 0.4:
+            pass
+    os._exit(0)
+os.wait()
+os.close(writer)
+os.read(reader, 1)
+"""
+
+
+def test_work_done_by_an_orphan_is_still_counted(tmp_path: Path) -> None:
+    task_dir, sub = make_task(tmp_path, [cmd(ORPHANED_WORK)], repeats=1)
+    (rec,) = run(task_dir, sub)
+    assert rec["status"] == "OK", rec["error"]
+    assert rec["max_rss_kib"]["median"] >= 150000, rec["max_rss_kib"]
+    assert rec["cpu_s"]["median"] >= 0.35, rec["cpu_s"]
+
+
 # --- deep scan: measured code runs jailed -------------------------------------
 
 FORGED_REPORT = json.dumps(
@@ -905,10 +1070,11 @@ def test_verify_bench_fails_when_nothing_is_measured(tmp_path: Path) -> None:
     assert grader.run_verify_bench(tmp_path) == 1
 
 
+@pytest.mark.usefixtures("unjailed")
 def test_kpi_missing_from_one_repeat_fails_the_command(tmp_path: Path) -> None:
     # The first repeat prints no KPI; a median of the other two would hide it.
     code = (
-        "import pathlib; p = pathlib.Path('runs'); "
+        f"import pathlib; p = pathlib.Path({str(tmp_path / 'runs')!r}); "
         "seen = p.exists(); p.write_text('x'); "
         "print('KPI ops 5 ops/s') if seen else None"
     )
@@ -980,7 +1146,7 @@ def test_diff_bench_runs_without_gnu_date(tmp_path: Path) -> None:
     (tools / "date").write_text("#!/bin/sh\necho 1700000000N\n")
     (tools / "date").chmod(0o755)
     done = subprocess.run(
-        ["/bin/sh", "bench/run-diff.sh"],
+        [sys.executable, "-I", "bench/run-diff.py"],
         cwd=tmp_path,
         env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}"},
         capture_output=True,

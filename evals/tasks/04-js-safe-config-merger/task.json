@@ -72,7 +72,7 @@
         "node>=24"
       ],
       "builder_command": "node --test test/merge-config.test.js",
-      "command": "exec node hidden-tests/run-hidden.mjs --node-test hidden-tests/merge-config.hidden.test.js --expect 1"
+      "command": "exec node --disable-sigusr1 hidden-tests/run-hidden.mjs --node-test hidden-tests/merge-config.hidden.test.js --expect 1"
     }
   }
 }

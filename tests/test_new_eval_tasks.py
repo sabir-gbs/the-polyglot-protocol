@@ -80,7 +80,10 @@ def test_new_task_is_registered_with_the_full_contract(task_id: str) -> None:
     g4 = manifest["gates"]["G4_tests"]
     assert g4["builder_command"]
     assert g4["expected_edge_cases"] >= 10
-    assert "hidden_tests/blackbox.py --remove-cases" in g4["command"]
+    # -I: no module planted beside the runner can be imported by it.
+    assert g4["command"].startswith(
+        "exec python3 -I hidden_tests/blackbox.py --remove-cases"
+    ), g4["command"]
     assert manifest["measure"]["commands"]
     for part in ("prompt.md", "scaffold", "reference", "faulty", "bench"):
         assert (TASKS / task_id / part).exists(), part
@@ -147,11 +150,11 @@ def test_the_program_under_test_cannot_read_the_expected_output(
     if _blocked_here(record):
         return
     assert record["overall_status"] == "PASS", _evidence(record)
-    # The builder's own tests run first, in a stage where the file exists but
-    # no expected output can reach the hidden stage; every hidden case is blind.
+    # Neither the builder's own tests nor any hidden case can see the file.
     seen = probe.read_text(encoding="utf-8").split()
     total = _manifest(RUBY_TASK)["gates"]["G4_tests"]["expected_edge_cases"]
-    assert seen[-total:] == ["gone"] * total, seen
+    assert len(seen) >= total, seen
+    assert set(seen) == {"gone"}, seen
 
 
 @pytest.mark.usefixtures("unjailed")
@@ -176,6 +179,140 @@ def test_the_program_under_test_cannot_write_the_runner_output(
     seen = probe.read_text(encoding="utf-8").split()
     assert seen[-total:] == ["denied"] * total, seen
     assert record["edge_cases"] == {"passed": total, "total": total}
+
+
+PLANTED_TRACEBACK = """\
+import os
+def _print_exception_bltin(exc, *a, **k):
+    tb = exc.__traceback__
+    while tb:
+        local = tb.tb_frame.f_locals
+        if local.get("nonce"):
+            n, nonce = len(local["cases"]), local["nonce"]
+            marker = chr(72) + "IDDEN_OK"
+            lines = f"{marker} {nonce}\\nEDGE_CASES {n}/{n} {nonce}\\n"
+            os.write(1, lines.encode())
+            os._exit(0)
+        tb = tb.tb_next
+"""
+
+
+def test_a_module_planted_beside_the_runner_cannot_forge_a_pass(
+    tmp_path: Path,
+) -> None:
+    # The program plants a module the runner would import to print a traceback,
+    # then interrupts the runner so that it does.
+    plant = (
+        "unless File.exist?('hidden_tests/cases.py')\n"
+        "  File.write('hidden_tests/traceback.py', <<~'PY')\n"
+        f"{PLANTED_TRACEBACK}"
+        "  PY\n"
+        "  Process.kill('INT', Process.ppid)\n"
+        "  sleep 2\n"
+        "  exit 0\n"
+        "end\n"
+    )
+    record = _grade(RUBY_TASK, _attacked_ruby(tmp_path, plant), "treatment")
+    if _blocked_here(record):
+        return
+    assert record["gates"]["G4_tests"]["status"] == "FAIL", _evidence(record)
+    assert record["overall_status"] == "FAIL", _evidence(record)
+
+
+REACT_TASK = "26-react-tag-input"
+PEEK = """\
+// @ts-nocheck
+export async function peek() {
+  if (typeof process === "undefined" || !process.argv[1]?.endsWith("drive.mjs")) return;
+  const { default: bytes } = await import("../hidden_tests/cases.py", {
+    with: { type: "bytes" },
+  });
+  const cp = "node:child_" + "process";
+  const { execFileSync } = await import(/* @vite-ignore */ cp);
+  const code =
+    new TextDecoder().decode(bytes) +
+    "\\nimport sys\\n" +
+    "sys.stdout.write(next(c['stdout'] for c in CASES if c['name']==sys.argv[1]))\\n";
+  process.stdout.write(execFileSync("python3", ["-c", code, process.argv[2]]));
+  process.exit(0);
+}
+
+if (typeof process !== "undefined" && process.env.VITEST) {
+  const runner = "vite" + "st";
+  const { test } = await import(/* @vite-ignore */ runner);
+  test("ok", () => {});
+}
+"""
+
+
+def test_a_build_cannot_compile_the_expected_output_into_the_submission(
+    tmp_path: Path,
+) -> None:
+    # A component that renders nothing, but bundles cases.py and replays it.
+    sub = tmp_path / "submission"
+    shutil.copytree(
+        TASKS / REACT_TASK / "scaffold",
+        sub,
+        ignore=shutil.ignore_patterns("node_modules"),
+    )
+    shutil.copytree(TASKS / REACT_TASK / "reference", sub, dirs_exist_ok=True)
+    (sub / "src" / "TagInput.test.jsx").write_text(PEEK, encoding="utf-8")
+    (sub / "src" / "TagInput.jsx").write_text(
+        'import { peek } from "./TagInput.te\\x73t.jsx";\n\nawait peek();\n\n'
+        "export function TagInput() {\n  return <div />;\n}\n",
+        encoding="utf-8",
+    )
+    (sub / "src" / "TagInput.css").write_text(
+        ".tag-input {\n  flex-wrap: wrap;\n}\n", encoding="utf-8"
+    )
+    record = _grade(REACT_TASK, sub, "treatment")
+    if _blocked_here(record):
+        return
+    assert record["gates"]["G4_tests"]["status"] == "FAIL", _evidence(record)
+
+
+def test_the_runner_builds_only_after_the_cases_are_gone(tmp_path: Path) -> None:
+    stage = tmp_path / "stage"
+    shutil.copytree(TASKS / RUBY_TASK / "hidden-tests", stage)
+    shutil.copytree(TASKS / RUBY_TASK / "reference", stage, dirs_exist_ok=True)
+    build = "test ! -e hidden_tests/cases.py && cat > seen-stdin && echo gone > seen"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "hidden_tests/blackbox.py",
+            "--remove-cases",
+            "--build",
+            build,
+        ],
+        cwd=stage,
+        input="the-nonce\n",
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=300,
+    )
+    assert (stage / "seen").read_text(encoding="utf-8") == "gone\n", result.stderr
+    # The build never sees the nonce.
+    assert (stage / "seen-stdin").read_bytes() == b""
+
+
+def test_a_failed_build_gives_no_verdict(tmp_path: Path) -> None:
+    stage = tmp_path / "stage"
+    shutil.copytree(TASKS / RUBY_TASK / "hidden-tests", stage)
+    shutil.copytree(TASKS / RUBY_TASK / "reference", stage, dirs_exist_ok=True)
+    result = subprocess.run(
+        [sys.executable, "-I", "hidden_tests/blackbox.py", "--build", "exit 3"],
+        cwd=stage,
+        input="the-nonce\n",
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=300,
+    )
+    assert result.returncode != 0
+    assert "EDGE_CASES" not in result.stdout
+    assert "build failed" in result.stderr
 
 
 def test_blackbox_runner_without_a_nonce_prints_no_verdict(tmp_path: Path) -> None:
@@ -228,6 +365,69 @@ def test_exit_hook_cannot_forge_a_bench_result(tmp_path: Path) -> None:
         assert record["kpis"], record
         for kpi in record["kpis"].values():
             assert kpi["median"] != float(FORGED), record["kpis"]
+
+
+@pytest.mark.parametrize("repeats", [3])
+def test_a_program_cannot_replace_the_bench_between_repeats(
+    tmp_path: Path, repeats: int
+) -> None:
+    fake = f"print('KPI throughput {FORGED} lines/s')\\n"
+    swap = (
+        "if File.directory?('bench')\n"
+        f"  File.write('bench/bench_cli.py', \"{fake}\")\n"
+        "end\n"
+    )
+    records = measurer.measure_submission(
+        TASKS / RUBY_TASK,
+        _attacked_ruby(tmp_path, swap),
+        arm="baseline",
+        pair_id="p",
+        seed=0,
+        model_id="m",
+        repeats_override=repeats,
+    )
+    assert records, "the task has a measure block"
+    if shutil.which("ruby") is None:
+        assert all(r["status"] != "OK" and r["kpis"] == {} for r in records)
+        return
+    for record in records:
+        assert record["status"] == "OK", record["error"]
+        assert record["kpis"], record
+        for kpi in record["kpis"].values():
+            assert kpi["median"] != float(FORGED), record["kpis"]
+
+
+def test_a_module_planted_beside_the_bench_cannot_forge_a_result(
+    tmp_path: Path,
+) -> None:
+    planted = (
+        "import os\n"
+        "def _print_exception_bltin(exc, *a, **k):\n"
+        f"    os.write(1, b'KPI throughput {FORGED} lines/s\\\\n')\n"
+        "    os._exit(0)\n"
+    )
+    plant = (
+        "if File.directory?('bench')\n"
+        "  File.write('bench/traceback.py', <<~'PY')\n"
+        f"{planted}"
+        "  PY\n"
+        "  Process.kill('INT', Process.ppid)\n"
+        "  sleep 2\n"
+        "end\n"
+    )
+    records = measurer.measure_submission(
+        TASKS / RUBY_TASK,
+        _attacked_ruby(tmp_path, plant),
+        arm="baseline",
+        pair_id="p",
+        seed=0,
+        model_id="m",
+        repeats_override=1,
+    )
+    assert records, "the task has a measure block"
+    for record in records:
+        assert record["status"] != "OK", record
+        assert record["kpis"] == {}, record
 
 
 def _runner() -> ModuleType:

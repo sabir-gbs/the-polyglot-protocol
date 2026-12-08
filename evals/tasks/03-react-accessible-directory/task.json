@@ -94,7 +94,7 @@
         "path:node_modules"
       ],
       "builder_command": "npx --no-install vitest run src/UserDirectory.test.tsx",
-      "command": "exec node hidden-tests/run-hidden.mjs --vitest src/UserDirectory.hidden.test.tsx --expect 2"
+      "command": "exec node --disable-sigusr1 hidden-tests/run-hidden.mjs --vitest src/UserDirectory.hidden.test.tsx --expect 2"
     }
   }
 }

@@ -70,7 +70,7 @@
         "python3"
       ],
       "builder_command": "dotnet run --project tests/Timesheet.Tests.csproj",
-      "command": "dotnet build Timesheet.csproj -c Release -o app </dev/null && exec python3 hidden_tests/blackbox.py --remove-cases",
+      "command": "exec python3 -I hidden_tests/blackbox.py --remove-cases --build 'dotnet build Timesheet.csproj -c Release -o app'",
       "expected_edge_cases": 25,
       "timeout_seconds": 300
     }
@@ -80,7 +80,7 @@
     "commands": [
       {
         "name": "report-200k",
-        "command": "python3 bench/bench_cli.py",
+        "command": "exec python3 -I bench/bench_cli.py",
         "timeout_seconds": 120
       }
     ],

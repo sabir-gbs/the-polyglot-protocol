@@ -20,8 +20,8 @@
 // phase, which never gets the nonce.
 //
 // Usage:
-//   node hidden-tests/run-hidden.mjs --node-test <file> --expect <N>
-//   node hidden-tests/run-hidden.mjs --vitest <file> --expect <N>
+//   node --disable-sigusr1 hidden-tests/run-hidden.mjs --node-test <file> --expect <N>
+//   node --disable-sigusr1 hidden-tests/run-hidden.mjs --vitest <file> --expect <N>
 import { spawnSync } from "node:child_process";
 import { randomFillSync } from "node:crypto";
 import { mkdtempSync, readFileSync, readSync, rmSync, writeSync } from "node:fs";
@@ -30,6 +30,18 @@ import { join } from "node:path";
 
 const TIMEOUT_MS = 110_000;
 const MAX_NONCE_BYTES = 128;
+
+// The verdict comes from the test runner's process, so a signal from the code
+// under test must not open a debugger on it.
+const CHILD_OPTIONS = {
+  stdio: ["ignore", "pipe", "pipe"],
+  timeout: TIMEOUT_MS,
+  killSignal: "SIGKILL",
+  env: {
+    ...process.env,
+    NODE_OPTIONS: [process.env.NODE_OPTIONS, "--disable-sigusr1"].filter(Boolean).join(" "),
+  },
+};
 
 function out(text) {
   writeSync(1, text.endsWith("\n") ? text : `${text}\n`);
@@ -81,7 +93,7 @@ function runNodeTest(file, expect) {
   const child = spawnSync(
     process.execPath,
     ["--experimental-strip-types", "--test", "--test-reporter=tap", file],
-    { stdio: ["ignore", "pipe", "pipe"], timeout: TIMEOUT_MS, killSignal: "SIGKILL" },
+    CHILD_OPTIONS,
   );
   const tap = child.stdout?.toString("utf8") ?? "";
   const output = tap + (child.stderr?.toString("utf8") ?? "");
@@ -114,7 +126,7 @@ function runVitest(file, expect) {
       "npx",
       ["--no-install", "vitest", "run", file, "--reporter=default", "--reporter=json",
         `--outputFile.json=${report}`],
-      { stdio: ["ignore", "pipe", "pipe"], timeout: TIMEOUT_MS, killSignal: "SIGKILL" },
+      CHILD_OPTIONS,
     );
     const output = (child.stdout?.toString("utf8") ?? "") + (child.stderr?.toString("utf8") ?? "");
     let r = {};

@@ -48,6 +48,7 @@ import re
 import secrets
 import shutil
 import signal
+import stat
 import statistics
 import subprocess
 import sys
@@ -116,15 +117,42 @@ GPU_UTIL_QUERY = ["nvidia-smi", "pmon", "-c", "1", "-s", "u"]
 # hides itself from the command and signs its report with a token read from
 # standard input, so the command can neither read nor fake the report.
 HELPER_CODE = """
-import ctypes, json, resource, subprocess, sys, time
+import ctypes, json, os, resource, signal, subprocess, sys, time
 cmd, cwd = sys.argv[1], sys.argv[2]
 token = sys.stdin.read()
 if sys.platform == "linux":
-    ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE off
+    libc = ctypes.CDLL(None)
+    libc.prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE off
+    libc.prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER: orphans come back here
 start = time.perf_counter()
 proc = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True,
                       errors="replace", stdin=subprocess.DEVNULL)
 wall = time.perf_counter() - start
+
+
+def parent_of(pid):
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as stat:
+            return int(stat.read().rsplit(b")", 1)[1].split()[1])
+    except OSError:
+        return None
+
+
+# Wait for every descendant, ending those still running: CPU time and memory
+# are only counted for processes that have been waited for.
+while sys.platform == "linux":
+    try:
+        reaped, _ = os.waitpid(-1, os.WNOHANG)
+    except ChildProcessError:
+        break
+    if reaped == 0:
+        for entry in os.listdir("/proc"):
+            if entry.isdigit() and parent_of(entry) == os.getpid():
+                try:
+                    os.kill(int(entry), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        time.sleep(0.001)
 ru = resource.getrusage(resource.RUSAGE_CHILDREN)
 # KiB: macOS reports ru_maxrss in bytes, Linux and the BSDs in KiB.
 rss = ru.ru_maxrss / 1024.0 if sys.platform == "darwin" else float(ru.ru_maxrss)
@@ -557,6 +585,44 @@ def _gpu_stats(gpu: dict[str, list[float | None]]) -> dict[str, object]:
     return stats
 
 
+def _special_files(folder: str, names: list[str]) -> list[str]:
+    """Names ``copytree`` cannot copy: sockets and pipes a build server left."""
+    skipped = []
+    for name in names:
+        mode = (Path(folder) / name).lstat().st_mode
+        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISLNK(mode)):
+            skipped.append(name)
+    return skipped
+
+
+class _Stage:
+    """The folders a measured command may write, as the build left them.
+
+    The code under test can write to all of them, so each repeat gets fresh
+    copies: a repeat cannot rewrite the bench or leave anything for the next.
+    """
+
+    def __init__(self, folders: list[Path], store: Path) -> None:
+        self.folders = folders
+        self.store = store
+        store.mkdir()
+        for folder in folders:
+            self._copy(folder, store / folder.name)
+
+    @staticmethod
+    def _copy(source: Path, target: Path) -> None:
+        shutil.copytree(source, target, symlinks=True, ignore=_special_files)
+
+    def reset(self) -> None:
+        """Replace every folder with its post-build copy."""
+        for folder in self.folders:
+            used = Path(tempfile.mkdtemp(dir=self.store))
+            folder.rename(used / folder.name)
+            # What cannot be removed now goes with the temporary directory.
+            shutil.rmtree(used, ignore_errors=True)
+            self._copy(self.store / folder.name, folder)
+
+
 def _measure_command(
     spec: dict[str, object],
     workdir: Path,
@@ -565,6 +631,7 @@ def _measure_command(
     base: dict[str, object],
     env: dict[str, str] | None = None,
     read_only: tuple[Path, ...] = (),
+    stage: _Stage | None = None,
 ) -> dict[str, object]:
     """Run all repeats of one command and build its measurement record."""
     name = str(spec["name"])
@@ -576,6 +643,8 @@ def _measure_command(
     kpi_values: dict[str, list[float]] = {}
     units: dict[str, str] = {}
     for index in range(1, repeats + 1):
+        if stage is not None:
+            stage.reset()
         result = run_once(
             str(spec["command"]),
             workdir,
@@ -823,7 +892,7 @@ def measure_submission(
         O(C * R * T) for C commands, R repeats, and command time T.
 
     Space complexity:
-        O(S + B) for the submission and bench copies.
+        O(S + B + H) for the staged files, bench and build caches, held twice.
     """
     manifest = json.loads((task_dir / "task.json").read_text(encoding="utf-8"))
     measure = manifest.get("measure")
@@ -866,10 +935,14 @@ def measure_submission(
                     _record(base, str(spec["name"]), "SKIPPED", msg)
                     for spec in commands
                 ]
+        writable = [workdir, Path(tmp) / "home", Path(tmp) / "tmp"]
+        stage = _Stage(writable, Path(tmp) / "pristine")
         records = []
         for spec in commands:
             started = time.monotonic()
-            record = _measure_command(spec, workdir, repeats, uses_gpu, base, env, deps)
+            record = _measure_command(
+                spec, workdir, repeats, uses_gpu, base, env, deps, stage
+            )
             record["elapsed_s"] = round(time.monotonic() - started, 3)
             records.append(record)
         return records

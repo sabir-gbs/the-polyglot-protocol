@@ -76,7 +76,7 @@
         "node>=24"
       ],
       "builder_command": "node --experimental-strip-types --test test/worker.test.ts",
-      "command": "exec node hidden-tests/run-hidden.mjs --node-test hidden-tests/worker.hidden.test.ts --expect 1"
+      "command": "exec node --disable-sigusr1 hidden-tests/run-hidden.mjs --node-test hidden-tests/worker.hidden.test.ts --expect 1"
     }
   }
 }

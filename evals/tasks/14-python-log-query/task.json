@@ -75,7 +75,7 @@
         "pytest"
       ],
       "builder_command": "pytest -q -p no:cacheprovider tests; rc=$?; [ \"$rc\" -eq 0 ] || [ \"$rc\" -eq 5 ]",
-      "command": "exec python3 hidden_tests/run_hidden.py --edge-mark edge_case",
+      "command": "exec python3 -I hidden_tests/run_hidden.py --edge-mark edge_case",
       "expected_edge_cases": 22,
       "timeout_seconds": 180
     }
@@ -85,7 +85,7 @@
     "commands": [
       {
         "name": "query-200k",
-        "command": "python3 bench/run-bench.py bench/logs-200k.jsonl",
+        "command": "exec python3 -I bench/run-bench.py bench/logs-200k.jsonl",
         "timeout_seconds": 120
       }
     ],

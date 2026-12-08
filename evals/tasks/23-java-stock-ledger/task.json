@@ -66,7 +66,7 @@
         "python3"
       ],
       "builder_command": "mkdir -p out && javac -d out src/main/java/stock/*.java src/test/java/stock/*.java && java -ea -cp out stock.StockLedgerTest",
-      "command": "mkdir -p out && javac -d out src/main/java/stock/*.java </dev/null && exec python3 hidden_tests/blackbox.py --remove-cases",
+      "command": "exec python3 -I hidden_tests/blackbox.py --remove-cases --build 'mkdir -p out && javac -d out src/main/java/stock/*.java'",
       "expected_edge_cases": 24,
       "timeout_seconds": 180
     }
@@ -76,7 +76,7 @@
     "commands": [
       {
         "name": "ledger-500k",
-        "command": "python3 bench/bench_cli.py",
+        "command": "exec python3 -I bench/bench_cli.py",
         "timeout_seconds": 120
       }
     ],

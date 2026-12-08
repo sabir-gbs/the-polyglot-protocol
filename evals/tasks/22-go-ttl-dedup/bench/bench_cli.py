@@ -5,7 +5,8 @@ identical). ``bench/workload.py`` names the program to run and builds its
 input. This harness times the program as a separate process, checks its whole
 output, and prints the ``KPI`` line itself: nothing the program prints can
 reach the measurement, and the harness is non-dumpable so the program cannot
-write to its output either.
+write to its output either. Run it as ``python3 -I``, so a module the
+program leaves beside it is not imported.
 """
 
 from __future__ import annotations

@@ -588,11 +588,13 @@ def require_sandbox() -> str:
             "`apt-get install bubblewrap`)"
         )
         raise SandboxUnavailableError(msg)
-    probe_cmd = [
+    probe_cmd = _load_sibling("jail.py").sandbox_command(
         bwrap,
-        "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-        "--unshare-pid", "--die-with-parent", "true",
-    ]  # fmt: skip
+        [
+            "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+            "--unshare-pid", "--die-with-parent", "true",
+        ],
+    )  # fmt: skip
     try:
         # S603: fixed argv; ``bwrap`` comes from ``shutil.which``.
         probe = subprocess.run(  # noqa: S603
@@ -628,6 +630,9 @@ def build_bwrap_sandbox_cmd(
 ) -> list[str]:
     """Wrap ``inner_cmd`` so the builder cannot see the repository.
 
+    The kernel keyring calls are refused (see ``jail.keyring_filter``), so a
+    builder cannot read the caller's keys.
+
     The host root is mounted read-only, then the paths from
     ``jail.masked_paths`` are replaced by empty tmpfs mounts, so
     ``evals/tasks/*/reference`` and ``hidden-tests`` do not exist inside.
@@ -651,14 +656,14 @@ def build_bwrap_sandbox_cmd(
     Returns:
         The full ``bwrap`` argument list.
     """
-    masked = _load_sibling("jail.py").masked_paths(root)
+    jail = _load_sibling("jail.py")
+    masked = jail.masked_paths(root)
     evals_dir = (root / "evals").resolve()
 
     def hidden(path: Path) -> bool:
         return any(path.is_relative_to(m) for m in masked)
 
     cmd = [
-        bwrap,
         "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
         "--unshare-pid", "--unshare-ipc", "--die-with-parent", "--new-session",
     ]  # fmt: skip
@@ -685,7 +690,9 @@ def build_bwrap_sandbox_cmd(
     for path in [workspace, sandbox_home, *writable_files]:
         resolved = str(path.resolve())
         cmd += ["--bind", resolved, resolved]
-    return [*cmd, "--chdir", str(workspace.resolve()), "--", *inner_cmd]
+    cmd += ["--chdir", str(workspace.resolve()), "--", *inner_cmd]
+    command: list[str] = jail.sandbox_command(bwrap, cmd)
+    return command
 
 
 class StagedCredential:

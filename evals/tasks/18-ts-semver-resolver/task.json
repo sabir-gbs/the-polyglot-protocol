@@ -88,7 +88,7 @@
         "node>=24"
       ],
       "builder_command": "node --experimental-strip-types --test test/semver.test.ts",
-      "command": "exec node --experimental-strip-types hidden-tests/semver.hidden.ts",
+      "command": "exec node --disable-sigusr1 --experimental-strip-types hidden-tests/semver.hidden.ts",
       "expected_edge_cases": 43,
       "timeout_seconds": 120
     }

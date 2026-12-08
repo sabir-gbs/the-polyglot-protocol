@@ -33,7 +33,7 @@ def case(
     params = {"account_id": account_id} if query == "statement" else {}
     return {
         "name": name,
-        "argv": ["python3", "hidden_tests/sql_case.py", query],
+        "argv": ["python3", "-I", "hidden_tests/sql_case.py", query],
         "stdin": json.dumps(
             {
                 "accounts": ACCOUNTS if accounts is None else accounts,

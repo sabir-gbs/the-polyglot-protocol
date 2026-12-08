@@ -75,7 +75,7 @@
     "commands": [
       {
         "name": "diff-20k",
-        "command": "sh bench/run-diff.sh",
+        "command": "exec python3 -I bench/run-diff.py",
         "timeout_seconds": 60
       }
     ],

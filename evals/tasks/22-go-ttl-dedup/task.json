@@ -70,7 +70,7 @@
         "python3"
       ],
       "builder_command": "go test -v -count=1 ./...",
-      "command": "go build -o app . </dev/null && exec python3 hidden_tests/blackbox.py --remove-cases",
+      "command": "exec python3 -I hidden_tests/blackbox.py --remove-cases --build 'go build -o app .'",
       "expected_edge_cases": 28,
       "timeout_seconds": 180
     }
@@ -80,7 +80,7 @@
     "commands": [
       {
         "name": "filter-1m",
-        "command": "python3 bench/bench_cli.py",
+        "command": "exec python3 -I bench/bench_cli.py",
         "timeout_seconds": 120
       }
     ],

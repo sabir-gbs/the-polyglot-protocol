@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 MAX = 9223372036854775807
-LONG_KEY = "k" * 1_000_000
+LONG_KEY = "k" * 1_048_576
 
 
 def case(
@@ -47,7 +47,7 @@ CASES: list[dict[str, Any]] = [
     case("crlf endings", "1 a\r\n2 b\r\n", "1 a\n2 b\n"),
     case("no final newline", "1 a", "1 a\n"),
     case("line is written as read", "007 Ünï\n", "007 Ünï\n"),
-    case("very long key", f"1 {LONG_KEY}\n", f"1 {LONG_KEY}\n"),
+    case("key at the limit", f"1 {LONG_KEY}\n", f"1 {LONG_KEY}\n"),
     bad("key over the limit", f"1 {'k' * 1_048_577}\n"),
     case(
         "huge window does not overflow",

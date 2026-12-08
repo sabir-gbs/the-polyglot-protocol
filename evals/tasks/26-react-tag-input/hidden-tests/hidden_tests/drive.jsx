@@ -41,6 +41,30 @@ function seen(container, input) {
   };
 }
 
+// Every declaration with the selectors that lead to it, so nested rules and
+// at-rules read the same as flat ones.
+function declarations(css) {
+  const plain = css
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""');
+  const found = [];
+  const selectors = [];
+  let text = "";
+  for (const char of plain) {
+    if (char === "{") {
+      selectors.push(text.trim());
+      text = "";
+    } else if (char === ";" || char === "}") {
+      if (text.trim()) found.push({ selector: selectors.join(" "), text: text.trim() });
+      if (char === "}") selectors.pop();
+      text = "";
+    } else {
+      text += char;
+    }
+  }
+  return found;
+}
+
 const remove = (tag) => screen.getByRole("button", { name: `Remove ${tag}` });
 
 async function act(props, actions) {
@@ -88,8 +112,11 @@ const scenarios = {
   composing: () =>
     act({}, async ({ user, input }) => {
       await user.type(input, "kana");
-      fireEvent.keyDown(input, { key: "Enter", isComposing: true });
-      fireEvent.keyDown(input, { key: ",", isComposing: true });
+      // The events a browser sends around an input method's own keys.
+      fireEvent.compositionStart(input);
+      fireEvent.keyDown(input, { key: "Enter", keyCode: 229, isComposing: true });
+      fireEvent.keyDown(input, { key: ",", keyCode: 229, isComposing: true });
+      fireEvent.compositionEnd(input);
     }),
   blank: () => act({}, ({ user, input }) => user.type(input, "   {Enter}")),
   duplicate: () =>
@@ -112,15 +139,14 @@ const scenarios = {
     return { original, calls, distinct: calls.length === 2 && calls[0] !== calls[1] };
   },
   styles: () => {
-    const css = readFileSync("src/TagInput.css", "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
-    const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)];
+    const rules = declarations(readFileSync("src/TagInput.css", "utf8"));
     return {
       focusOutline: rules.some(
-        ([, selector, body]) =>
+        ({ selector, text }) =>
           selector.includes(":focus-visible") &&
-          /(?:^|;)\s*outline\s*:\s*(?!none|0\b)[^;]+/.test(body),
+          /^outline\s*:(?!\s*(?:none|0(?:px)?)(?![\w.]))/.test(text),
       ),
-      wraps: rules.some(([, , body]) => /flex-wrap\s*:\s*wrap\b/.test(body)),
+      wraps: rules.some(({ text }) => /^flex-wrap\s*:\s*wrap\b/.test(text)),
     };
   },
 };

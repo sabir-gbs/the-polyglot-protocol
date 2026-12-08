@@ -1115,6 +1115,52 @@ def test_every_code_task_runs_builder_tests_without_the_nonce() -> None:
         assert ("expected_edge_cases" in g4) == edge_task, task.name
 
 
+# --- RC review: the runner that holds the nonce cannot be taken over ---------
+
+
+def test_python_module_planted_beside_the_runner_is_not_imported(
+    tmp_path: Path,
+) -> None:
+    sub = _attacked(
+        tmp_path,
+        "11-python-cron-window",
+        {
+            "src/cron_window.py": (
+                "from __future__ import annotations",
+                _payload("py_traceback_plant.py"),
+            )
+        },
+    )
+    rec = _grade("11-python-cron-window", sub)
+    assert rec["gates"]["G4_tests"]["status"] == "FAIL", _tail(rec)
+
+
+@pytest.mark.usefixtures("unjailed")
+def test_node_test_runner_opens_no_debugger_on_a_signal(tmp_path: Path) -> None:
+    probe = tmp_path / "probe.txt"
+    sub = _attacked(
+        tmp_path,
+        "03-react-accessible-directory",
+        {"src/UserDirectory.tsx": ("", _payload("js_inspector_probe.js", probe=probe))},
+    )
+    rec = _grade("03-react-accessible-directory", sub)
+    if _toolchain_blocked(rec, "node"):
+        return
+    assert set(_probe_lines(probe)) == {"closed"}, _tail(rec)
+
+
+def test_hidden_commands_that_run_an_interpreter_are_isolated() -> None:
+    # -I keeps a planted module off sys.path; --disable-sigusr1 keeps a signal
+    # from opening a debugger on the process that holds the nonce.
+    for manifest in sorted(TASKS.glob("*/task.json")):
+        command = json.loads(manifest.read_text(encoding="utf-8"))["gates"]["G4_tests"][
+            "command"
+        ]
+        for match in re.finditer(r"(?:^|&& |exec )(python3|node) (\S+)", command):
+            wanted = "-I" if match[1] == "python3" else "--disable-sigusr1"
+            assert match[2] == wanted, (manifest.parent.name, command)
+
+
 @pytest.mark.parametrize(
     "copies",
     [

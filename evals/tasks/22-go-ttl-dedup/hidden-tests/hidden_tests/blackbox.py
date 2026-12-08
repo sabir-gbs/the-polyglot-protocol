@@ -8,19 +8,25 @@ process with the per-run nonce, the expected output, or the verdict:
    points standard input at ``/dev/null``, and makes itself non-dumpable, so a
    same-user process cannot read its memory or write to its output.
 2. It imports ``cases.py`` and, with ``--remove-cases``, deletes that file, so
-   a program under test cannot read the expected output.
-3. It runs each case's command in its own process group with only that case's
+   neither the build nor a program under test can read the expected output.
+3. Only then, with ``--build <command>``, it builds the submission, so a build
+   cannot compile the expected output into the program.
+4. It runs each case's command in its own process group with only that case's
    input, then compares the exit code, standard output and (when the case asks)
    standard error and the files left behind.
-4. It prints ``HIDDEN_OK <nonce>`` only when every case passed, then
+5. It prints ``HIDDEN_OK <nonce>`` only when every case passed, then
    ``EDGE_CASES <passed>/<total> <nonce>``.
+
+Run it as ``python3 -I``: the code under test can write to this directory,
+and without that flag a module it left here would be imported by this process.
 
 A case is a dict with ``name`` and ``argv`` and any of: ``stdin`` (str or
 bytes), ``stdout`` (str or bytes, default empty), ``exit`` (default 0),
 ``stderr_has`` (substring), ``env`` (extra variables), ``files`` (list of
 ``(name, kind, mtime)`` created in a fresh directory that replaces ``@DIR@``
-in ``argv``; kind is ``file``, ``dir`` or ``link``) and ``remaining`` (the
-names that directory must hold afterwards).
+in ``argv``; kind is ``file``, ``dir``, ``link`` (to ``/dev/null``) or
+``link:<target>``) and ``remaining`` (every path that directory must hold
+afterwards, at any depth).
 """
 
 from __future__ import annotations
@@ -39,7 +45,7 @@ from typing import IO, Any
 
 HERE = Path(__file__).resolve().parent
 PR_SET_DUMPABLE = 4
-OUTPUT_CAP = 1 << 20
+OUTPUT_CAP = 4 << 20
 CASE_TIMEOUT_SECONDS = 20.0
 SHOWN_BYTES = 300
 
@@ -75,6 +81,18 @@ def load_cases(*, remove: bool) -> list[dict[str, Any]]:
     return cases
 
 
+def build(command: str) -> bool:
+    """Run the build; True when it succeeded.
+
+    Its standard input is the ``/dev/null`` that ``read_nonce`` left behind.
+    """
+    sys.stdout.flush()
+    result = subprocess.run(  # noqa: S603 - the command comes from task.json
+        ["/bin/sh", "-c", command], check=False
+    )
+    return result.returncode == 0
+
+
 def _as_bytes(value: str | bytes) -> bytes:
     return value.encode("utf-8") if isinstance(value, str) else value
 
@@ -86,9 +104,20 @@ def _make_files(root: Path, files: list[tuple[str, str, int]]) -> None:
             path.mkdir()
         elif kind == "link":
             path.symlink_to("/dev/null")
+        elif kind.startswith("link:"):
+            path.symlink_to(kind.removeprefix("link:"))
         else:
             path.write_bytes(b"x\n")
         os.utime(path, (mtime, mtime), follow_symlinks=False)
+
+
+def _entries(root: Path) -> list[str]:
+    """Every path under ``root``, relative to it; links are not followed."""
+    found: list[str] = []
+    for folder, dirs, names in os.walk(root):
+        here = Path(folder).relative_to(root)
+        found += [(here / name).as_posix() for name in (*dirs, *names)]
+    return sorted(found)
 
 
 def _wait(proc: subprocess.Popen[bytes], sinks: tuple[IO[bytes], ...]) -> str:
@@ -156,7 +185,7 @@ def run_case(case: dict[str, Any]) -> str:
         if _as_bytes(case.get("stderr_has", b"")) not in stderr:
             return f"stderr {_shown(stderr)} lacks {case['stderr_has']!r}"
         if "remaining" in case:
-            left = sorted(os.listdir(root))
+            left = _entries(root)
             if left != sorted(case["remaining"]):
                 return f"left {left!r}, want {sorted(case['remaining'])!r}"
     return ""
@@ -167,6 +196,9 @@ def main(argv: list[str]) -> int:
     nonce = read_nonce()
     make_undumpable()
     cases = load_cases(remove="--remove-cases" in argv)
+    if "--build" in argv and not build(argv[argv.index("--build") + 1]):
+        print("build failed", file=sys.stderr)
+        return 1
     passed = 0
     for case in cases:
         failure = run_case(case)

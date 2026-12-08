@@ -3,7 +3,9 @@
 Graded and measured commands run untrusted code. Inside the jail the
 repository, the home folder, temporary folders, and ``/run`` are empty, there
 is no network, and a new process namespace hides every host process and ends
-background ones with the command. Only the named folders come back.
+background ones with the command. Only the named folders come back. The kernel
+keyring calls are refused, because keyrings are not namespaced and would carry
+data from one run to the next (and show the caller's own keys).
 
 Where bubblewrap cannot start (for example inside the eval Docker image),
 callers run the command as is and record that it was not jailed.
@@ -13,9 +15,12 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import errno
 import functools
 import os
+import platform
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -41,6 +46,89 @@ BASE_ARGS: tuple[str, ...] = (
     "--unshare-pid", "--unshare-ipc", "--unshare-net",
     "--die-with-parent", "--new-session",
 )  # fmt: skip
+# Per machine: audit architecture, then add_key, request_key and keyctl.
+KEYRING_CALLS: dict[str, tuple[int, int, int, int]] = {
+    "x86_64": (0xC000003E, 248, 249, 250),
+    "aarch64": (0xC00000B7, 217, 218, 219),
+}
+X32_SYSCALL_BIT = 0x40000000
+# Classic BPF: load a word, jump if equal or at least, return a verdict.
+BPF_LOAD, BPF_EQUAL, BPF_AT_LEAST, BPF_RETURN = 0x20, 0x15, 0x35, 0x06
+SECCOMP_ALLOW, SECCOMP_ERRNO = 0x7FFF0000, 0x00050000
+# Puts the filter in a memory file and hands its descriptor to bwrap.
+SECCOMP_LAUNCHER = """
+import os, sys
+fd = os.memfd_create("seccomp", 0)
+os.write(fd, bytes.fromhex(sys.argv[1]))
+os.lseek(fd, 0, 0)
+os.execv(sys.argv[2], [sys.argv[2], "--seccomp", str(fd), *sys.argv[3:]])
+"""
+
+
+def keyring_filter(machine: str) -> bytes | None:
+    """Return a seccomp program that refuses the kernel keyring calls.
+
+    Calls made for another architecture (32-bit or x32) are refused as well,
+    because their numbers differ; such programs cannot run in a sandbox.
+
+    Args:
+        machine: ``platform.machine()`` of the host.
+
+    Returns:
+        The program in the kernel's ``sock_filter`` layout, or None for a
+        machine whose call numbers are not listed.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(1).
+
+    Space complexity:
+        O(1).
+    """
+    calls = KEYRING_CALLS.get(machine)
+    if calls is None:
+        return None
+    arch, *numbers = calls
+    checks = [(BPF_AT_LEAST, X32_SYSCALL_BIT)] if machine == "x86_64" else []
+    checks += [(BPF_EQUAL, number) for number in numbers]
+    # Each jump counts the instructions skipped to reach the refusal, the last.
+    program = [
+        (BPF_LOAD, 0, 0, 4),  # the architecture of this call
+        (BPF_EQUAL, 0, len(checks) + 2, arch),
+        (BPF_LOAD, 0, 0, 0),  # its number
+        *((op, len(checks) - i, 0, value) for i, (op, value) in enumerate(checks)),
+        (BPF_RETURN, 0, 0, SECCOMP_ALLOW),
+        (BPF_RETURN, 0, 0, SECCOMP_ERRNO | errno.EPERM),
+    ]
+    return b"".join(struct.pack("HBBI", *instruction) for instruction in program)
+
+
+def sandbox_command(bwrap: str, args: list[str]) -> list[str]:
+    """Return the command that runs ``bwrap`` with the keyring calls refused.
+
+    Args:
+        bwrap: Path of the ``bwrap`` executable.
+        args: Its arguments.
+
+    Returns:
+        The full argument list. It replaces itself with ``bwrap``, so the
+        process id and group stay those of the command started.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(A) for A arguments.
+
+    Space complexity:
+        O(A).
+    """
+    program = keyring_filter(platform.machine())
+    if program is None:
+        return [bwrap, *args]
+    return [sys.executable, "-I", "-c", SECCOMP_LAUNCHER, program.hex(), bwrap, *args]
 
 
 def masked_paths(root: Path) -> list[Path]:
@@ -97,7 +185,7 @@ def bwrap_path() -> str | None:
         try:
             # S603: fixed argv; ``bwrap`` comes from ``shutil.which``.
             probe = subprocess.run(  # noqa: S603
-                [bwrap, *BASE_ARGS, "true"],
+                sandbox_command(bwrap, [*BASE_ARGS, "true"]),
                 capture_output=True,
                 timeout=PROBE_TIMEOUT_S,
                 check=False,
@@ -184,7 +272,7 @@ def wrap(
     if bwrap is None:
         return argv
     masked = masked_paths(root)
-    cmd = [bwrap, *BASE_ARGS]
+    cmd = [*BASE_ARGS]
     for path in masked:
         cmd += ["--tmpfs", str(path)]
     shared = [
@@ -202,7 +290,8 @@ def wrap(
         cmd += ["--bind", str(path.resolve()), str(path.resolve())]
     for device in devices or []:
         cmd += ["--dev-bind", str(device), str(device)]
-    return [*cmd, "--chdir", str(writable[0].resolve()), "--", *argv]
+    cmd += ["--chdir", str(writable[0].resolve()), "--", *argv]
+    return sandbox_command(bwrap, cmd)
 
 
 def hide_this_process() -> None:

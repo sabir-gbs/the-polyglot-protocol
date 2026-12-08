@@ -1225,6 +1225,7 @@ def _evaluate_command_gate(
 def _evaluate_tests_gate(
     spec: dict[str, object],
     build_stage: Path,
+    make_builder_stage: Callable[[], Path],
     make_hidden_stage: Callable[[], Path],
     env: dict[str, str],
     nonce: str,
@@ -1235,15 +1236,17 @@ def _evaluate_tests_gate(
 ) -> tuple[GateResult, GateResult | None]:
     """Run ``G4_tests`` in two phases and return (gate result, hidden phase).
 
-    Phase 1 runs ``builder_command`` (the builder's own tests) in the build
-    stage with no nonce. Phase 2 always runs next, in a fresh staging copy made
-    after phase 1 ended (so phase 1 cannot rewrite hidden tests or plant build
-    output), and gets the nonce only on standard input. The gate passes when
-    both phases exit 0 and the hidden phase printed ``HIDDEN_OK <nonce>``.
+    Phase 1 runs ``builder_command`` (the builder's own tests) with no nonce in
+    a staging copy that has no hidden tests, so it cannot read them. Phase 2
+    always runs next, in a fresh staging copy made after phase 1 ended (so
+    phase 1 cannot rewrite hidden tests or plant build output), and gets the
+    nonce only on standard input. The gate passes when both phases exit 0 and
+    the hidden phase printed ``HIDDEN_OK <nonce>``.
 
     Args:
         spec: The ``G4_tests`` block of ``task.json``.
-        build_stage: Staging copy used by ``G1``-``G3`` and phase 1.
+        build_stage: Staging copy used by ``G1``-``G3``.
+        make_builder_stage: Builds the staging copy for phase 1.
         make_hidden_stage: Builds the fresh staging copy for phase 2.
         env: Credential-free environment without the nonce.
         nonce: Per-run secret the hidden harness must echo.
@@ -1272,7 +1275,7 @@ def _evaluate_tests_gate(
     if builder_command:
         builder = _run_shell_gate(
             builder_command,
-            build_stage,
+            make_builder_stage(),
             env,
             root=root,
             read_only=read_only,
@@ -1816,13 +1819,14 @@ def grade_submission(
     )
     tamper_issues.extend(scan_submission_integrity(submission_dir, graded_files))
 
-    def make_stage(parent: Path, name: str) -> Path:
+    def make_stage(parent: Path, name: str, *, with_hidden: bool = True) -> Path:
         stage = parent / name
         stage.mkdir()
         _overlay_directory(scaffold_dir, stage)
         _copy_submission_files(submission_dir, stage, graded_files)
         _restore_locked_files(scaffold_dir, stage, locked_files)
-        _overlay_directory(hidden_dir, stage)
+        if with_hidden:
+            _overlay_directory(hidden_dir, stage)
         _maybe_link_preinstalled_deps(str(manifest["id"]), stage, scaffold_dir)
         return stage
 
@@ -1847,6 +1851,9 @@ def grade_submission(
         g4_result, hidden_result = _evaluate_tests_gate(
             g4_spec,
             stage,
+            lambda: make_stage(
+                Path(tempfile.mkdtemp(dir=tmp)), "workspace", with_hidden=False
+            ),
             lambda: make_stage(Path(tempfile.mkdtemp(dir=tmp)), "workspace"),
             env,
             nonce,

@@ -66,8 +66,8 @@
         "python3"
       ],
       "builder_command": "bash tests/test_prune.sh",
-      "command": "exec python3 hidden_tests/blackbox.py --remove-cases",
-      "expected_edge_cases": 22
+      "command": "exec python3 -I hidden_tests/blackbox.py --remove-cases",
+      "expected_edge_cases": 24
     }
   },
   "measure": {
@@ -75,7 +75,7 @@
     "commands": [
       {
         "name": "prune-20k",
-        "command": "python3 bench/bench_cli.py",
+        "command": "exec python3 -I bench/bench_cli.py",
         "timeout_seconds": 120
       }
     ],

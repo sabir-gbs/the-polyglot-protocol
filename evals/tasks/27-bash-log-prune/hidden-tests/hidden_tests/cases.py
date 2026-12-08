@@ -70,6 +70,17 @@ CASES: list[dict[str, Any]] = [
         printed=("f.log",),
     ),
     case(
+        "links to regular files are ignored",
+        ["@DIR@", "0"],
+        [("data.txt", "file", 1), ("l.log", "link:data.txt", 2), ("f.log", "file", 3)],
+        printed=("f.log",),
+    ),
+    case(
+        "files in subdirectories are ignored",
+        ["@DIR@", "1"],
+        [("sub", "dir", 1), ("sub/keep.log", "file", 2), ("keep.log", "file", 100)],
+    ),
+    case(
         "spaces and glob characters",
         ["@DIR@", "1"],
         logs("a b.log", "*.log", "[x].log", "keep.log"),

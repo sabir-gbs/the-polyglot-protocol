@@ -65,7 +65,7 @@
       "required_tools": [
         "python3"
       ],
-      "command": "python3 hidden_tests/verify_sqlite.py --full"
+      "command": "python3 -I hidden_tests/verify_sqlite.py --full"
     }
   }
 }

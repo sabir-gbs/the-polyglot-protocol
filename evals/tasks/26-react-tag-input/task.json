@@ -92,7 +92,7 @@
         "python3"
       ],
       "builder_command": "npx --no-install vitest run src/TagInput.test.jsx",
-      "command": "npx --no-install esbuild hidden_tests/drive.jsx --bundle --platform=node --format=esm --jsx=automatic --packages=external --loader:.css=empty --outfile=hidden_tests/out/drive.mjs </dev/null && exec python3 hidden_tests/blackbox.py --remove-cases",
+      "command": "exec python3 -I hidden_tests/blackbox.py --remove-cases --build 'npx --no-install esbuild hidden_tests/drive.jsx --bundle --platform=node --format=esm --jsx=automatic --packages=external --loader:.css=empty --outfile=hidden_tests/out/drive.mjs'",
       "expected_edge_cases": 18,
       "timeout_seconds": 180
     }
@@ -102,7 +102,7 @@
     "commands": [
       {
         "name": "render-100k",
-        "command": "python3 bench/bench_cli.py",
+        "command": "exec python3 -I bench/bench_cli.py",
         "timeout_seconds": 120
       }
     ],

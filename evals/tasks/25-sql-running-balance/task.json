@@ -65,7 +65,7 @@
         "python3"
       ],
       "builder_command": "python3 tests/test_queries.py",
-      "command": "exec python3 hidden_tests/blackbox.py --remove-cases",
+      "command": "exec python3 -I hidden_tests/blackbox.py --remove-cases",
       "expected_edge_cases": 17
     }
   },
@@ -74,7 +74,7 @@
     "commands": [
       {
         "name": "statement-200k",
-        "command": "python3 bench/sql_bench.py",
+        "command": "exec python3 -I bench/sql_bench.py",
         "timeout_seconds": 120
       }
     ],
