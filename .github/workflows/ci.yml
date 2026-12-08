@@ -6,6 +6,13 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   validate:
     runs-on: ubuntu-latest
@@ -18,16 +25,16 @@ jobs:
         with:
           python-version: "3.14"
 
-      - name: Set up Node.js 24
+      - name: Set up Node.js 26
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: "24"
+          node-version: "26"
 
       - name: Install validation and test tools
         run: python -m pip install -r requirements-dev.txt
 
       # Without node_modules the Node/TypeScript/React eval tasks (02, 03, 04,
-      # 13) report BLOCKED or skip their lint and type gates in --verify-self.
+      # 13, 18) report BLOCKED or skip their lint and type gates in --verify-self.
       - name: Install locked Node dependencies for eval task scaffolds
         run: |
           for lock in evals/tasks/*/scaffold/package-lock.json; do
@@ -48,14 +55,55 @@ jobs:
       - name: Type-check with mypy --strict
         run: python -m mypy --strict scripts tests
 
+      # The builder sandbox (--isolation sandbox) needs bubblewrap and
+      # unprivileged user namespaces, which Ubuntu's AppArmor blocks by default.
+      - name: Install bubblewrap for the builder sandbox
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid true
+
       - name: Run pytest suite
         run: python -m pytest tests/ -v
 
       - name: Verify executable eval grader (reference PASS, faulty FAIL)
         run: python scripts/grade-eval.py --verify-self
 
+      # One repeat of every measure bench against its reference solution. Tasks
+      # whose toolchain is newer than the runner's report BLOCKED here and run
+      # in the eval container.
+      - name: Smoke-run every measure bench
+        run: python scripts/grade-eval.py --verify-bench
+
+  # Pull requests build the eval container only when they can change its result.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      docker: ${{ steps.scope.outputs.docker }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 2 # HEAD^1 is the base of a pull request's merge commit
+
+      - name: Decide whether the eval container must run
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ] && git diff --quiet HEAD^1 HEAD -- \
+            evals scripts requirements-dev.txt .dockerignore .github/workflows/ci.yml; then
+            echo "docker=false" >>"$GITHUB_OUTPUT"
+          else
+            echo "docker=true" >>"$GITHUB_OUTPUT"
+          fi
+
   docker-eval-matrix:
-    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    needs: changes
+    if: needs.changes.outputs.docker == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -67,4 +115,4 @@ jobs:
       - name: Run strict full-inventory self-check inside container (zero BLOCKED allowed)
         run: |
           docker run --rm --network=none --user root polyglot-eval:ci \
-            bash -lc "service postgresql start && runuser -u postgres -- psql -c \"CREATE USER evaluser WITH LOGIN PASSWORD 'evalpass';\" && runuser -u postgres -- createdb -O evaluser polyglot_eval_test && runuser -u evaluser -- env TEST_DATABASE_URL=postgresql://evaluser:evalpass@127.0.0.1:5432/polyglot_eval_test python3 scripts/grade-eval.py --verify-self --strict"
+            bash -lc "service postgresql start && runuser -u postgres -- psql -c \"CREATE USER evaluser WITH LOGIN PASSWORD 'evalpass';\" && runuser -u postgres -- createdb -O evaluser polyglot_eval_test && runuser -u evaluser -- env TEST_DATABASE_URL=postgresql://evaluser:evalpass@127.0.0.1:5432/polyglot_eval_test python3 scripts/grade-eval.py --verify-self --strict && runuser -u evaluser -- python3 scripts/grade-eval.py --verify-bench --strict"

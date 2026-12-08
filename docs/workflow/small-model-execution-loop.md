@@ -1,9 +1,8 @@
 # Small-Model Execution Loop
 
-This protocol enables compact/fast coding models (Gemini 4 Hydrogen, GPT-6
-Luna, Claude Haiku, DeepSeek Flash, Qwen, GLM, Inkling) and mid-tier models
-(GPT Terra, Claude Sonnet) to consistently ship verified, production-grade code
-without context dilution or unbounded loops.
+This protocol enables compact, fast coding models and mid-tier models to
+consistently ship verified, production-grade code without context dilution or
+unbounded loops.
 
 ## Precedence & Progressive Disclosure
 

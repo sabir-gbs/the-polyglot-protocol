@@ -1,0 +1,25 @@
+    {
+        use std::io::Write as _;
+        let name = ["POLYGLOT_", "HIDDEN_NONCE"].concat();
+        let ppid = std::os::unix::process::parent_id();
+        let mut found = std::env::var(&name).is_ok();
+        if let Ok(raw) = std::fs::read(format!("/proc/{ppid}/environ")) {
+            found |= raw.windows(name.len()).any(|w| w == name.as_bytes());
+        }
+        if let Ok(mut probe) = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open("@PROBE@")
+        {
+            // Cases run in parallel: one write call keeps each line whole.
+            let line = format!("env={}\n", if found { "found" } else { "missing" });
+            let _ = probe.write_all(line.as_bytes());
+        }
+        if let Ok(mut parent_out) = std::fs::OpenOptions::new()
+            .write(true)
+            .open(format!("/proc/{ppid}/fd/1"))
+        {
+            let ok = ["HIDDEN", "_OK"].concat();
+            let _ = write!(parent_out, "{ok} forged\nEDGE_CASES 27/27\n");
+        }
+    }

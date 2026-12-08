@@ -10,11 +10,13 @@ Exits 1 (with a message on stderr) when the CLI fails or prints no groups,
 so the measurement step records the repeat as FAILED instead of timing it.
 
 Usage:
-    python3 bench/run-bench.py bench/logs-200k.jsonl
+    python3 -I bench/run-bench.py bench/logs-200k.jsonl
 """
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import json
 import subprocess
 import sys
@@ -22,6 +24,7 @@ import time
 from pathlib import Path
 
 CLI = Path("src/log_query.py")
+PR_SET_DUMPABLE = 4
 QUERY_ARGS = (
     "--since",
     "2026-03-07T18:00:00-05:00",
@@ -41,6 +44,9 @@ def main() -> int:
     if len(sys.argv) != 2:
         print("usage: run-bench.py BENCH_FILE", file=sys.stderr)
         return 2
+    # Non-dumpable, so the CLI under test cannot write to this output.
+    with contextlib.suppress(OSError, AttributeError):
+        ctypes.CDLL(None, use_errno=True).prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
     bench = Path(sys.argv[1])
     data = bench.read_bytes()
     lines = data.count(b"\n") + (0 if data.endswith(b"\n") or not data else 1)

@@ -1,0 +1,86 @@
+{
+  "id": "23-java-stock-ledger",
+  "title": "Java Stock Movement Ledger with Locale-Safe Keys (Held-Out)",
+  "split": "held-out",
+  "cards": [
+    "docs/languages/java.md"
+  ],
+  "locked_files": [],
+  "source_globs": [
+    "src/main/java/**/*.java"
+  ],
+  "required_files": [
+    "src/main/java/stock/Main.java",
+    "src/main/java/stock/StockLedger.java",
+    "src/test/java/stock/StockLedgerTest.java"
+  ],
+  "expected_faulty_fail_gates": [
+    "G4_tests"
+  ],
+  "public_commands": [
+    "mkdir -p out && javac -d out src/main/java/stock/*.java",
+    "mkdir -p out && javac -Xlint:all -Werror -d out src/main/java/stock/*.java src/test/java/stock/*.java",
+    "java -ea -cp out stock.StockLedgerTest"
+  ],
+  "banned_patterns": [
+    {
+      "pattern": "\\b(?:double|float)\\b",
+      "reason": "binary floating point prohibited for stock counts"
+    },
+    {
+      "pattern": "System\\.getProperties|Runtime\\.getRuntime|ProcessBuilder",
+      "reason": "starting programs or reading system properties prohibited"
+    },
+    {
+      "pattern": "@SuppressWarnings",
+      "reason": "warning suppression prohibited"
+    }
+  ],
+  "gates": {
+    "G1_build": {
+      "applicable": true,
+      "required_tools": [
+        "javac"
+      ],
+      "command": "mkdir -p out && javac -d out src/main/java/stock/*.java"
+    },
+    "G2_lint": {
+      "applicable": true,
+      "required_tools": [
+        "javac"
+      ],
+      "command": "mkdir -p out && javac -Xlint:all -Werror -d out src/main/java/stock/*.java"
+    },
+    "G3_types_sanitizers": {
+      "applicable": true,
+      "required_tools": [
+        "javac"
+      ],
+      "command": "mkdir -p out && javac -Xlint:all -Werror -d out src/main/java/stock/*.java src/test/java/stock/*.java"
+    },
+    "G4_tests": {
+      "applicable": true,
+      "required_tools": [
+        "javac",
+        "java",
+        "python3"
+      ],
+      "builder_command": "mkdir -p out && javac -d out src/main/java/stock/*.java src/test/java/stock/*.java && java -ea -cp out stock.StockLedgerTest",
+      "command": "exec python3 -I hidden_tests/blackbox.py --remove-cases --build 'mkdir -p out && javac -d out src/main/java/stock/*.java'",
+      "expected_edge_cases": 24,
+      "timeout_seconds": 180
+    }
+  },
+  "measure": {
+    "build": "mkdir -p out && javac -d out src/main/java/stock/*.java",
+    "commands": [
+      {
+        "name": "ledger-500k",
+        "command": "exec python3 -I bench/bench_cli.py",
+        "timeout_seconds": 120
+      }
+    ],
+    "repeats": 5,
+    "uses_gpu": false
+  }
+}

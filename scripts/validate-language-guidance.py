@@ -101,9 +101,22 @@ DEFAULT_EVAL_TASKS: frozenset[str] = frozenset(
         "11-python-cron-window",
         "12-rust-kv-wal",
         "13-ts-rate-limiter",
+        "14-python-log-query",
+        "15-rust-text-diff",
+        "16-c-base64-codec",
+        "17-cpp-order-book",
+        "18-ts-semver-resolver",
         "19-python-word-rank",
         "20-rust-range-merge",
         "21-c-utf8-validator",
+        "22-go-ttl-dedup",
+        "23-java-stock-ledger",
+        "24-csharp-timesheet",
+        "25-sql-running-balance",
+        "26-react-tag-input",
+        "27-bash-log-prune",
+        "28-php-stock-tally",
+        "29-ruby-team-scores",
     }
 )
 
@@ -121,11 +134,20 @@ def load_expected_eval_tasks(root: Path = ROOT) -> frozenset[str]:
 
 EXPECTED_EVAL_TASKS: frozenset[str] = load_expected_eval_tasks(ROOT)
 
-MAX_TIER_1_LINES = 260
-MIN_TRAP_ROWS = 3
+# Splits the inventory names; every task in neither list is ``core``.
+SPLIT_LISTS: dict[str, str] = {
+    "held-out": "held_out_tasks",
+    "edge-case": "edge_case_tasks",
+}
+
+MAX_CARD_LINES = 260
+MIN_TRAP_ROWS = 4
 MIN_EDGE_CASE_ITEMS = 5
 FENCED_BLOCK_PATTERN = re.compile(r"```[^\n]*\n(.*?)```", re.DOTALL)
-PLACEHOLDER_ELLIPSIS_PATTERN = re.compile(r"(?:^|\s)\.\.\.(?:\s|$)")
+# A bare ellipsis, a made-up path, or an angle-bracket slot.
+PLACEHOLDER_PATTERN = re.compile(
+    r"(?:^|\s)\.\.\.(?:\s|$)|path/to/|<[A-Za-z][A-Za-z0-9_-]*>"
+)
 
 REQUIRED_LANGUAGE_SECTIONS: tuple[str, ...] = (
     "## Tooling",
@@ -140,7 +162,7 @@ REQUIRED_LANGUAGE_SECTIONS: tuple[str, ...] = (
     "## Universal Guardrails",
 )
 
-REQUIRED_TIER_1_SECTIONS: tuple[str, ...] = (
+REQUIRED_CARD_SECTIONS: tuple[str, ...] = (
     "## Small-Model Failure Traps",
     "## Idiomatic Code Patterns",
     "## Edge-Case Checklist",
@@ -384,9 +406,9 @@ def _check_verification_gate_body(name: str, gate_body: str) -> list[str]:
             if not stripped or stripped.startswith("#"):
                 continue
             executable_lines.append(stripped)
-            if PLACEHOLDER_ELLIPSIS_PATTERN.search(stripped):
+            if PLACEHOLDER_PATTERN.search(stripped):
                 errors.append(
-                    f"{name}: Verification Gate contains placeholder ellipsis: "
+                    f"{name}: Verification Gate contains a placeholder or ellipsis: "
                     f"{stripped!r}"
                 )
 
@@ -425,20 +447,20 @@ def _check_edge_case_body(name: str, edge_body: str) -> list[str]:
     return []
 
 
-def check_tier_1_card(
+def check_card_sections(
     name: str,
     text: str,
     sections: dict[str, list[str]],
 ) -> list[str]:
-    """Enforce scoped small-model sections and compact line limit on a Tier-1 card.
+    """Enforce scoped small-model sections and the compact line limit on a card.
 
     Args:
         name: Language card filename (e.g., ``python.md``).
-        text: Full UTF-8 contents of the Tier-1 card.
+        text: Full UTF-8 contents of the card.
         sections: Pre-parsed ``## `` section bodies.
 
     Returns:
-        List of Tier-1 contract violations for ``name``.
+        List of card contract violations for ``name``.
 
     Raises:
         None.
@@ -451,13 +473,13 @@ def check_tier_1_card(
     """
     errors: list[str] = []
     line_count = len(text.splitlines())
-    if line_count > MAX_TIER_1_LINES:
+    if line_count > MAX_CARD_LINES:
         errors.append(
-            f"{name}: exceeds Tier-1 compact line limit "
-            f"({line_count} > {MAX_TIER_1_LINES} lines)"
+            f"{name}: exceeds the compact line limit "
+            f"({line_count} > {MAX_CARD_LINES} lines)"
         )
 
-    for section in REQUIRED_TIER_1_SECTIONS:
+    for section in REQUIRED_CARD_SECTIONS:
         count = len(sections.get(section, []))
         if count != 1:
             errors.append(f"{name}: expected one {section!r}, found {count}")
@@ -497,7 +519,7 @@ def check_tier_1_card(
 
 
 def _check_single_language_file(name: str, path: Path) -> list[str]:
-    """Validate required sections, guardrail link, and Tier-1 rules for one guide.
+    """Validate required sections, guardrail link, and card rules for one guide.
 
     Args:
         name: Filename under ``docs/languages``.
@@ -524,13 +546,12 @@ def _check_single_language_file(name: str, path: Path) -> list[str]:
             errors.append(f"{name}: expected one {section!r}, found {count}")
     if "universal-guardrails.md" not in text:
         errors.append(f"{name}: missing reference to 'universal-guardrails.md'")
-    if name in TIER_1_FILES:
-        errors.extend(check_tier_1_card(name, text, sections))
+    errors.extend(check_card_sections(name, text, sections))
     return errors
 
 
 def check_language_files(lang_dir: Path) -> list[str]:
-    """Validate naming, headings, sections, Tier-1 limits, and guardrail links.
+    """Validate naming, headings, sections, card limits, and guardrail links.
 
     Args:
         lang_dir: Path to ``docs/languages``.
@@ -618,7 +639,7 @@ def _validate_manifest_gates(task_id: str, raw_gates: object) -> list[str]:
         if applicable and (
             not isinstance(cmd, str)
             or not cmd.strip()
-            or PLACEHOLDER_ELLIPSIS_PATTERN.search(cmd)
+            or PLACEHOLDER_PATTERN.search(cmd)
         ):
             errors.append(
                 f"eval task {task_id}: invalid/placeholder command in {gate_name}"
@@ -633,6 +654,20 @@ def _validate_manifest_gates(task_id: str, raw_gates: object) -> list[str]:
     return errors
 
 
+def _validate_rule_scope(task_id: str, rule: dict[str, object]) -> list[str]:
+    """Reject unknown or malformed rule keys; a typo would weaken the rule."""
+    errors = [
+        f"eval task {task_id}: unknown banned_pattern key: {key}"
+        for key in sorted(set(rule) - {"pattern", "reason", "globs", "code_only"})
+    ]
+    globs = rule.get("globs", ["unset"])
+    if not isinstance(globs, list) or not globs:
+        errors.append(f"eval task {task_id}: globs must be a non-empty list")
+    if not isinstance(rule.get("code_only", False), bool):
+        errors.append(f"eval task {task_id}: code_only must be a boolean")
+    return errors
+
+
 def _validate_banned_patterns(task_id: str, raw_patterns: object) -> list[str]:
     """Validate ``banned_patterns`` list items and compile every regex."""
     if not isinstance(raw_patterns, list):
@@ -640,6 +675,7 @@ def _validate_banned_patterns(task_id: str, raw_patterns: object) -> list[str]:
     errors: list[str] = []
     for entry in raw_patterns:
         if isinstance(entry, dict):
+            errors.extend(_validate_rule_scope(task_id, entry))
             pat = entry.get("pattern")
             reason = entry.get("reason")
             if not isinstance(reason, str) or not reason.strip():
@@ -754,6 +790,55 @@ def _validate_measure_block(task_id: str, raw_measure: object) -> list[str]:
     return errors
 
 
+def _load_inventory(root: Path) -> dict[str, object] | None:
+    """Return ``evals/task-inventory.json`` as an object, or None if unusable."""
+    path = root / "evals" / "task-inventory.json"
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _id_list(inventory: dict[str, object], key: str) -> set[str]:
+    value = inventory.get(key)
+    return {str(item) for item in value} if isinstance(value, list) else set()
+
+
+def _validate_manifest_split(root: Path, task_id: str, split: object) -> list[str]:
+    """Require ``task.json["split"]`` to match the split the inventory gives."""
+    inventory = _load_inventory(root)
+    if inventory is None:
+        return [f"eval task {task_id}: cannot read evals/task-inventory.json"]
+    named = [
+        name for name, key in SPLIT_LISTS.items() if task_id in _id_list(inventory, key)
+    ]
+    if len(named) > 1:
+        return [f"task-inventory.json: {task_id} is in more than one split list"]
+    expected = named[0] if named else "core"
+    if split != expected:
+        return [
+            f"eval task {task_id}: task.json split is {split!r}, "
+            f"task-inventory.json says {expected!r}"
+        ]
+    return []
+
+
+def _check_split_lists(root: Path) -> list[str]:
+    """Report split lists that name a task missing from the inventory's tasks."""
+    inventory = _load_inventory(root)
+    if inventory is None:
+        return []  # reported once per task by _validate_manifest_split
+    known = _id_list(inventory, "tasks")
+    return [
+        f"task-inventory.json: split list {key} names unknown task {task_id!r}"
+        for key in SPLIT_LISTS.values()
+        for task_id in sorted(_id_list(inventory, key) - known)
+    ]
+
+
 def _validate_eval_manifest(
     root: Path, task_id: str, manifest: dict[str, object]
 ) -> tuple[list[str], set[str]]:
@@ -763,6 +848,7 @@ def _validate_eval_manifest(
         errors.extend(_validate_measure_block(task_id, manifest["measure"]))
     if manifest.get("id") != task_id:
         errors.append(f"eval task {task_id}: task.json id mismatch")
+    errors.extend(_validate_manifest_split(root, task_id, manifest.get("split")))
 
     card_errors, covered_cards = _validate_manifest_cards(
         root, task_id, manifest.get("cards")
@@ -820,6 +906,9 @@ def _validate_eval_task_package(
 
     manifest_errors, covered = _validate_eval_manifest(root, task_id, parsed)
     errors.extend(manifest_errors)
+    bench_files = (path for path in (task_dir / "bench").rglob("*") if path.is_file())
+    if "measure" in parsed and not any(bench_files):
+        errors.append(f"eval task {task_id}: measure needs a non-empty bench/")
     return errors, covered
 
 
@@ -893,12 +982,13 @@ def check_eval_suite(root: Path) -> list[str]:
         errors.append("missing evals/tasks/ directory")
         return errors
 
+    errors.extend(_check_split_lists(root))
     errors.extend(_check_eval_task_directories(root, tasks_dir))
     return errors
 
 
 def check_index_coverage(lang_dir: Path) -> list[str]:
-    """Verify ``docs/languages/index.md`` references all language and operational files.
+    """Verify ``docs/languages/index.md`` links every card, guide and operational file.
 
     Args:
         lang_dir: Path to ``docs/languages``.
@@ -927,6 +1017,10 @@ def check_index_coverage(lang_dir: Path) -> list[str]:
         slug = name.removesuffix(".md")
         if f"({slug}/readme.md)" not in text:
             errors.append(f"index.md: missing link to {slug}/readme.md")
+
+    for slug, filename in DEEP_GUIDE_PATHS:
+        if f"({slug}/{filename})" not in text:
+            errors.append(f"index.md: missing link to {slug}/{filename}")
 
     for op_name in sorted(OPERATIONAL_FILES - {"index.md"}):
         if f"({op_name})" not in text:

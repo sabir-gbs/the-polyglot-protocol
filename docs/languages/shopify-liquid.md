@@ -32,6 +32,44 @@ tradeoffs, and theme integration boundaries. Document schema settings with clear
 labels and info text. Avoid leaving commented-out markup or comments that expose
 internal notes to rendered HTML.
 
+## Small-Model Failure Traps
+
+| Trap | Why It Fails | Exact Fix |
+|---|---|---|
+| `{{ search.terms }}` with no filter | Shopper input runs as HTML | `{{ search.terms \| escape }}` |
+| `{% if value %}` to mean not empty | An empty string and `0` are true | `{% if value != blank %}` |
+| Looping a collection without `paginate` | Stops after 50 products | Wrap the loop in `{% paginate %}` |
+| `{% include 'card' %}` | Deprecated, and shares the caller's variables | `{% render 'card', product: product %}` |
+| `{{ product.price }}` | Prints cents: `1999` | `{{ product.price \| money }}` |
+| `a or b and c` | Read from right to left, with no parentheses | Nest `if` tags |
+
+## Idiomatic Code Patterns
+
+```liquid
+{%- comment -%} BAD: unescaped input, cents shown raw, no paging {%- endcomment -%}
+<h2>{{ search.terms }}</h2>
+{% for product in collection.products %}
+  <img src="{{ product.featured_image | image_url: width: 400 }}">
+  {{ product.price }}
+{% endfor %}
+```
+
+GOOD: paginated, guarded image, escaped text, money filter:
+
+```liquid
+{%- paginate collection.products by 24 -%}
+  {%- for product in collection.products -%}
+    {%- if product.featured_image != blank -%}
+      {{ product.featured_image | image_url: width: 400 | image_tag }}
+    {%- endif -%}
+    <p>{{ product.title | escape }}: {{ product.price | money }}</p>
+  {%- else -%}
+    <p>{{ 'collections.general.no_matches' | t }}</p>
+  {%- endfor -%}
+  {{ paginate | default_pagination }}
+{%- endpaginate -%}
+```
+
 ## Best Practice Examples
 
 - Bad: duplicate markup across templates and sections. Good: extract snippets
@@ -73,6 +111,29 @@ when app-provided data is missing.
 ## Concurrency Parallelism And Hardware Acceleration
 
 Liquid has no threading, CPU parallelism, or GPU execution model. Keep theme rendering bounded and fast. Move concurrent processing, imports, queue workers, image generation, and heavy computation to Shopify apps, platform services, or Python build automation. Do not simulate concurrency with nested snippets or large render loops.
+
+## Edge-Case Checklist
+
+Add these rows to the edge-case matrix in
+`docs/workflow/edge-case-protocol.md`. Each names an input to test and the
+runtime bug it catches.
+
+- A product with no image or only the default variant: hide the picker.
+- An empty collection and the last page: give an `{% else %}` state.
+- A blank metafield or section setting: show a default, not an empty box.
+- A title with quotes, `<`, or `&` inside an attribute or script: use
+  `escape` or `json`.
+- Two copies of one section on a page: scope IDs and CSS with `section.id`.
+- Another locale or currency: no fixed text or `$`; use `t` and money
+  filters.
+
+## Verification Gate
+
+Run all applicable gates (if `GATES.md` exists, it replaces this section):
+
+```sh
+shopify theme check --fail-level warning
+```
 
 ## Universal Guardrails
 

@@ -6,7 +6,7 @@ Ruby is the documented project automation path.
 
 ## Runtime And Dependency Management
 
-- Use stable Ruby, currently `3.4.9`, unless the project pins another version.
+- Use stable Ruby, currently `4.0.10`, unless the project pins another version.
 - Use Bundler and preserve `Gemfile.lock`.
 - Follow Rails conventions in Rails applications.
 
@@ -30,6 +30,40 @@ Use YARD-style documentation for public library APIs, gems, service objects,
 callbacks, and non-obvious blocks. Document parameters, return values,
 exceptions, side effects, and Rails callbacks or metaprogramming. Use comments
 for intent and framework workarounds; avoid restating method names.
+
+## Small-Model Failure Traps
+
+| Trap | Why It Fails | Exact Fix |
+|---|---|---|
+| `Hash.new([])` | Every missing key shares one array | `Hash.new { \|hash, key\| hash[key] = [] }` |
+| `rescue Exception` | Also catches Ctrl-C and `exit` | Rescue the specific error class |
+| `options[:flag] \|\| true` | An explicit `false` is replaced | `options.fetch(:flag, true)` |
+| `text.to_i` on input | `"12abc"` becomes `12` and `"x"` becomes `0` | `Integer(text, 10)`, which raises |
+| `and` / `or` in assignments | `x = a or b` assigns `a` | Use `&&` and `\|\|` |
+
+## Idiomatic Code Patterns
+
+```ruby
+# BAD: all names share one array and bad numbers become 0
+def bad_group(rows)
+  groups = Hash.new([])
+  rows.each { |name, quantity| groups[name] << quantity.to_i }
+  groups
+end
+```
+
+GOOD:
+
+```ruby
+# frozen_string_literal: true
+
+# Groups [name, quantity_text] rows; raises ArgumentError on a bad quantity.
+def group_quantities(rows)
+  rows.each_with_object({}) do |(name, quantity), groups|
+    (groups[name] ||= []) << Integer(quantity, 10)
+  end
+end
+```
 
 ## Best Practice Examples
 
@@ -72,6 +106,30 @@ cross-service side effects.
 ## Concurrency Parallelism And Hardware Acceleration
 
 In MRI Ruby, threads help I/O but not CPU-bound Ruby code due to the GVL. Use background jobs, processes, or native extensions for CPU-bound work. Bound job concurrency and database connections. GPU work belongs in external services or native libraries. Add timeouts, idempotency, and observability for all concurrent jobs.
+
+## Edge-Case Checklist
+
+Add these rows to the edge-case matrix in
+`docs/workflow/edge-case-protocol.md`. Each names an input to test and the
+runtime bug it catches.
+
+- `[]` and `""` are true; `empty?` on `nil` raises.
+- `list[10]` returns `nil` and `list[-1]` is the last item; use `fetch` to
+  fail loudly.
+- `-7 / 2` is `-4`: integer division rounds down.
+- Input may be invalid UTF-8: check `valid_encoding?`.
+- A `return` inside `ensure` swallows the exception.
+- Floats for money drift: use integer cents or `BigDecimal`.
+
+## Verification Gate
+
+Run all applicable gates (if `GATES.md` exists, it replaces this section):
+
+```sh
+git ls-files -z '*.rb' | xargs -0 -r -n1 ruby -wc
+bundle exec rubocop
+bundle exec rspec
+```
 
 ## Universal Guardrails
 

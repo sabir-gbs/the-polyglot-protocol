@@ -36,12 +36,13 @@ commercial-use conditions. Set `licence_policy` to `permissive` or
     "auditor_b": {"harness": "opencode", "model": "opencode-go/deepseek-v4.1-flash"},
     "worker": {"harness": "opencode", "model": "opencode-go/mimo-v2.6-flash"}
   },
-  "verified_on": "2026-10-11",
+  "verified_on": "2026-12-07",
   "sources": [
     "https://opencode.ai/docs/agents/",
     "https://opencode.ai/docs/go/",
     "https://models.dev/api.json",
-    "https://deepswe.datacurve.ai/"
+    "https://deepswe.datacurve.ai/",
+    "models.dev lists opencode-go/glm-5.3, kimi-k3, deepseek-v4.1-flash, and mimo-v2.6-flash on 2026-12-07; opencode run --help (v2.4.5) checked the same day"
   ]
 }
 ```

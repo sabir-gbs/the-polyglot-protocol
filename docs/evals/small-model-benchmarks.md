@@ -21,9 +21,10 @@ Every benchmark task is versioned under `evals/tasks/<task-id>/` with:
   Treatment arms; `scripts/run-eval.py` also generates a public `GATES.md` in
   both arms listing the exact public commands and locked files.
 - `hidden-tests/`: grader-owned acceptance tests copied in **only at grading
-  time** after restoring `locked_files` from `scaffold/` and injecting a
-  per-run cryptographic `POLYGLOT_HIDDEN_NONCE` (which `G4` must echo as
-  `HIDDEN_OK <nonce>` to prevent test-runner gaming or tamper).
+  time** after restoring `locked_files` from `scaffold/`. The grader writes a
+  per-run cryptographic nonce on the hidden tests' standard input (never in
+  any environment), and `G4` must echo it as `HIDDEN_OK <nonce>` to prevent
+  test-runner gaming or tamper (see "Hidden-test authentication" below).
 - `reference/` and `faulty/`: known-good and near-miss broken fixtures (each
   `faulty/` compiles, lints, and passes `G5` safety checks, failing
   specifically at `G4_tests`) verified via
@@ -38,6 +39,12 @@ Every benchmark task is versioned under `evals/tasks/<task-id>/` with:
 Pinned run metadata conforms to [evals/run-config.schema.json](../../evals/run-config.schema.json),
 and a multi-language container is provided in
 [evals/environment/Dockerfile](../../evals/environment/Dockerfile).
+
+### Supported host
+
+Run the harness on Linux, or in that container. The builder sandbox needs
+bubblewrap, GPU sampling reads `/proc`, and one hidden test limits memory with
+`RLIMIT_AS`, which macOS does not enforce. macOS and Windows are not tested.
 
 ### Commands
 
@@ -81,8 +88,9 @@ python3 scripts/analyze-results.py results.jsonl
    only the provisioned workspace (writable), the feedback file, and shared
    `node_modules` targets (read-only). The container runs as the host user
    with all capabilities dropped and memory, CPU, and PID limits; a timeout
-   kills and removes the container, not just the `docker run` client. Agent
-   credentials (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and similar) are
+   kills and removes the container, not just the `docker run` client. The
+   `--provider`'s own credential variables (for `anthropic`,
+   `ANTHROPIC_API_KEY` and similar; for `openai` or `google`, theirs) are
    forwarded by name only when `--docker-network` is not `none`, because an
    API-backed agent needs a network (for example `--docker-network bridge`).
    The image must contain the agent CLI.
@@ -130,9 +138,9 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
 | **G1 Build & Compile** | Compiles/builds cleanly with zero errors/warnings |
 | **G2 Format & Lint** | Formatter/linter exits `0` with zero unapproved suppressions |
 | **G3 Types & Sanitizers** | Strict type check, compiler sanitizers (ASan/UBSan, `-race`), or DB plan check exits `0` |
-| **G4 Tests & Edge Cases** | Grader-owned `hidden-tests/` (verifying `HIDDEN_OK <nonce>`) and task-configured unit/doctest checks pass |
-| **G5 Security & Safety** | String-aware, comment-stripped static scan of every submitted file matching `source_globs` (test-named files included; Rust `#[cfg(test)] mod` blocks excluded) finds 0 banned unsafe patterns (`float(`, `shell=True`, `.unwrap()`, `SELECT *`, `strcpy`, etc.) |
-| **G6 Hygiene & Scope** | All `required_files` present; zero tampering with `locked_files`; zero `TODO`/`FIXME`/`NotImplementedError`/`todo!()`/`unimplemented!()` stubs; no submitted file references the hidden-test token, and no C/C++ file declares a load-time `constructor`/`destructor` hook |
+| **G4 Tests & Edge Cases** | The builder's own tests (`builder_command`, no nonce) and the grader-owned `hidden-tests/` (verifying `HIDDEN_OK <nonce>`) both pass |
+| **G5 Security & Safety** | Static scan, with comments blanked by a lexer for the file's language (a file that cannot be lexed is scanned whole), of every submitted file matching `source_globs` or a rule's own `globs` (test-named files included; Rust `#[cfg(test)] mod` blocks excluded; `code_only` rules skip matches inside literals) finds 0 banned unsafe patterns (`float(`, `shell=True`, `.unwrap()`, `SELECT *`, `strcpy`, etc.) |
+| **G6 Hygiene & Scope** | All `required_files` present; zero tampering with `locked_files`; zero `TODO`/`FIXME`/`NotImplementedError`/`todo!()`/`unimplemented!()` stubs in required or source files; no submitted file references the hidden-test token, no C/C++ file declares a load-time `constructor`/`destructor` hook or init section, no Rust file uses `link_section`, `#[ctor]`, `no_mangle`, `export_name` or `global_asm`, no Go file uses `go:linkname`, imports `"C"` or declares `TestMain`, no C# file declares a `ModuleInitializer`, and no JavaScript or TypeScript product file uses `node:test`, imports a test file, or replaces `process` exit or output functions or `Buffer` members |
 
 ### Grader Integrity Rules (harness `2.1.0`)
 
@@ -140,8 +148,32 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   `source_globs` are copied from a submission. Everything else (for example
   `conftest.py`, `pytest.ini`, build scripts, `GATES.md`, agent scratch files)
   is ignored, and `G6` evidence reports how many files were ignored.
-- **Nonce exposure**: `POLYGLOT_HIDDEN_NONCE` is set for the `G4` command only,
-  never for `G1`–`G3`.
+- **Staging**: `G1`–`G3` can run the submission's own code, so they get a copy
+  without `hidden-tests/` unless the gate sets `needs_hidden_tests` (`08` `G3`,
+  `09a` `G3`, and the SQL verifier gates). So a submission whose API does not
+  fit the hidden tests normally fails at `G4`, not at `G1`. `G5` and `G6` read a
+  copy that nothing has run in, so no gate can rewrite what they scan.
+- **Nonce exposure**: the nonce goes only to the hidden phase of `G4`, on
+  standard input; no gate gets it in an environment variable, and the
+  grader drops any `POLYGLOT_HIDDEN_NONCE` it inherits. See "Hidden-test
+  authentication".
+- **Grading jail**: every gate command and measured command runs under
+  `bwrap`. The host root is read-only; the repository, the user's home,
+  temporary dirs and `/run` are empty; there is no network; and a private
+  process namespace hides host processes and ends background ones with the
+  command. Only the staged workspace is writable. `XDG_RUNTIME_DIR` names an
+  empty folder of the sandbox's own, because the host's is under `/run` and
+  tools such as .NET keep lock files there. Shared `node_modules` is
+  read-only apart from throwaway tool caches. The kernel keyring calls are
+  refused and `/proc/keys` and `/proc/key-users` are blank, because keyrings
+  are not namespaced and would carry data from one run to the next; the filter
+  also refuses `cachestat`, which reports what another run left in the page
+  cache. It stops 32-bit programs and covers x86-64 and AArch64 only. Runs
+  still share the machine, so timing can pass information between them.
+  Records carry `grading_jail`.
+  Where `bwrap` cannot start (for example inside the eval Docker image),
+  commands run unjailed, the harness warns, and the field is `false`: rely on
+  the container itself, and treat the host's files as readable by submissions.
 - **Credential scrubbing**: gate subprocesses receive the host environment
   minus credential-like variables (names containing `KEY`, `TOKEN`, `SECRET`,
   `PASSWORD`, `CREDENTIAL`, `AUTH`, `COOKIE`, or prefixed `ANTHROPIC_`,
@@ -150,19 +182,138 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   directory (including `node_modules` and symlink targets), `scripts/`, and
   `evals/task-inventory.json` before the agent runs and after every attempt;
   any change aborts the trial without writing a record.
-- **Isolation provenance**: trial records carry `isolation` (`home`,
-  `cli-native`, or `docker`). Records from harness `2.0.0` lack this field and
-  cannot show they were sandboxed.
-- **Residual risk**: submission code still runs in the same process as the
-  hidden tests, so a deliberately obfuscated submission can still read the
-  nonce at runtime; host-mode trials can also modify files outside the guarded
-  paths (for example toolchains), so treat host-mode results as evidence
-  against non-adversarial agents only and use the `--docker-image` sandbox for
-  adversarial or published runs. The sandbox path is covered by unit tests
+- **Isolation provenance**: trial records carry `isolation` (`sandbox`,
+  `home`, `cli-native`, or `docker`). Records from harness `2.0.0` lack this
+  field and cannot show they were sandboxed. From harness `2.4.0` they also
+  carry `host_repo_access`, which is `true` for `home` and `cli-native`.
+- **Builder containment**: `--isolation sandbox` (the `run-trial.py` and
+  `run-ab-suite.py` default) runs the builder under bubblewrap (`bwrap`), with
+  the same system calls refused and key listings blanked as in the grading
+  jail. The host root is
+  read-only, and the repository, the user's home, temporary dirs, and `/run`
+  (Docker and other service sockets) are replaced by empty mounts, so no
+  task's `reference/` or `hidden-tests/` exists inside. Only the workspace, a
+  fresh `HOME`, the usage log, the repo `.venv`, the shared `node_modules`
+  that the provisioned workspace links to (fixed before the first attempt),
+  the DNS resolver file, and files named on the agent command line come back.
+  The environment is a short list: shell, locale, certificate, and proxy
+  variables, `EVAL_*`, and the `--provider`'s own credential variables. For
+  the login file, `anthropic` gets a copy of `~/.claude/.credentials.json`,
+  `openai` a copy of `~/.codex/auth.json`, and any other provider none. A
+  refreshed login is copied back only if it is still a plain file laid out
+  like the original, so a builder can spoil its own tokens but cannot make the
+  harness copy another file. `run-ab-suite.py` refuses `home` and `cli-native` (exit `2`)
+  unless `--allow-host-repo-access` is passed, and the report then flags those
+  trials as uncontained. The sandbox needs `bwrap` and unprivileged user
+  namespaces; without them the suite exits `2` before any trial.
+- **Residual risk**: host-mode trials can modify files outside the guarded
+  paths (for example toolchains), so treat `home` and `cli-native` results as
+  evidence against non-adversarial agents only and use `--isolation sandbox` or
+  the `--docker-image` sandbox for adversarial or published runs. The sandbox path is covered by unit tests
   with a stub `docker` binary; it has not yet been exercised end to end with a
-  real agent image.
+  real agent image. The limits of hidden-test authentication are listed below.
 
-## Task-By-Gate Coverage Matrix (23 Concrete Tasks: 12 Core + 8 Held-Out Unseen-Domain + 3 Edge-Case)
+### Hidden-test authentication (harness `2.4.0`)
+
+`G4` runs in two phases, and the result counts only when both pass:
+
+1. **Builder phase**: `G4_tests.builder_command` runs the submission's own
+   tests (unit tests, doctests, public CLI tests) with standard input at
+   `/dev/null` and no nonce anywhere, in a staging folder without
+   `hidden-tests/`. Every code task has one; a repository
+   test checks that no builder test file name appears in the hidden
+   phase's commands.
+2. **Hidden phase**: the grader copies the submission into a fresh staging
+   folder made after the builder phase (so the builder phase cannot rewrite
+   hidden-test files or poison build caches) and overlays `hidden-tests/`.
+   A compiler can open files by name, so nothing is compiled while the nonce can
+   be read. The program tasks (`22`–`29`, below) run `blackbox.py`, which takes
+   the nonce off standard input before it builds anything (`22`–`24` and `26`
+   have a build). Every other compiled task builds first, with
+   `G4_tests.hidden_build_command` and no standard input.
+   Then `G4_tests.command` runs the tests with the nonce on standard input. The
+   build step and the test run each get the gate's full timeout. The hidden
+   phase runs even when the builder phase failed, so the edge-case tally is
+   still recorded while `G4` stays `FAIL`. Each gate's process group is
+   killed when the gate ends, so no background process outlives it.
+
+The hidden tests print `HIDDEN_OK <nonce>` and, on edge-case tasks,
+`EDGE_CASES <passed>/<total> <nonce>`. Only exact, nonce-carrying lines
+count. Any other stdout line that contains `HIDDEN_OK` or `EDGE_CASES` is
+treated as forged: `G4` fails and `edge_cases` is `null`. `edge_cases` is
+also `null` when `G4` lacks `HIDDEN_OK`, when `G6` finds tampering, or when
+the total differs from the task's `expected_edge_cases`.
+
+Each language reads the nonce before any submission code runs, keeps it
+only XOR-masked with random bytes, and points standard input at `/dev/null`:
+
+- **Python** (`01`, `11`, `14`, `19`) and **Node** (`02`–`04`, `13`): a
+  grader-owned parent runner reads the nonce and runs the hidden tests in a
+  child process with no nonce. The Python parent makes itself non-dumpable
+  and counts the per-test records the child streams over a private pipe,
+  each signed with a key the child reads before any submission code runs;
+  the Node parent reads the test runner's own report and requires the
+  exact expected test count.
+- **Program tasks** (`22`–`29`): `blackbox.py` reads the nonce, deletes
+  `cases.py`, and only then builds the submission and runs it as a separate
+  process per case. It is non-dumpable.
+- **TypeScript `18`**: a parent reads the nonce and never imports the
+  submission. A child runs the cases and reports one signed record per case;
+  a missing or unsigned record means nothing passed.
+- **C and C++** (`06`, `07`, `16`, `17`, `21`): `polyglot_guard.h` reads the
+  nonce in a priority-101 constructor. Forked test children must send a
+  per-run cookie over a private pipe after the test body returns, so a
+  test that ends its process early fails; the harness leaves with `_exit`.
+  The build step compiles the submission once, and `check_native.py symbols`
+  rejects that object if it defines a global symbol outside the task API (so it
+  cannot replace `write` or `_exit`) before the same object is linked.
+  `check_native.py macros` rejects a header-only submission
+  (`07`) that leaves a macro the standard library does not define.
+- **Rust** (`05`, `12`, `15`, `20`): a guard module reads the nonce once
+  and the hidden test leaves with `_exit`. The build step copies the test
+  binary out and the hidden phase runs that file, so `cargo` cannot recompile
+  while the nonce is there.
+- **Go** (`08`): a grader-owned guard package reads the nonce in its `init`
+  (which runs before the submission package's), and its `Emit` accepts only
+  the hidden `TestMain` as caller. The hidden phase deletes builder test
+  files, builds the test binary with `go test -c`, and runs it directly. There
+  is no verdict unless the hidden test ran to its end.
+- **Java** (`09a`) and **C#** (`09b`): the nonce lives in local variables
+  of `main`; the emit helper checks that `main` is its direct caller, and
+  the run ends with `Runtime.halt` or `Environment.Exit`. Java runs with
+  `-XX:+DisableAttachMechanism`. The C# harness is a class of its own, not
+  partial, so submitted files cannot add members that run before `Main`.
+- **SQL** (`10a`, `10b`): the Python verifiers read the nonce; no
+  submission code runs in their process.
+
+The submission can write beside the grader's scripts, so every one that
+`G4` starts runs as `python3 -I`, which keeps a planted module off the import
+path. The Node runners and the test runner under them ignore `SIGUSR1`, so the
+code under test cannot open a debugger on them.
+
+In-process harnesses (C, C++, Rust, Go, Java, C#) also
+record what file standard output is before submission code runs and print
+nothing if it has changed, so a submission cannot capture an authentic line
+through its own pipe and replay it edited.
+
+Remaining limits: **a determined submission can still cheat.** The code under
+test shares a process with the assertions that judge it. It can patch the
+built-ins or library functions an assertion uses, find the Python or
+TypeScript record key, read or patch that process's memory
+(`/proc/self/mem`, GOT patching, `ptrace`), load native code (JNI,
+`NativeLibrary`, a runtime-compiled library), use same-translation-unit tricks
+in the header-only C++ task (argument-dependent lookup, pragmas), or forge the
+Node test runner's worker messages. Where hidden tests are compiled with the
+submission, the build can embed their source (`include_str!`, `.incbin`,
+`//go:embed`) and read the expected values, and task `26`'s component shares a
+process with the driver that reports what it observed. The `G6` integrity checks block the tricks
+reproduced against this harness; they are a pattern list, not a proof. The
+jail protects the host and the grader's files, not the verdict from the code
+being judged. In C and C++, a load-time hook written so that the `G6` patterns
+miss it can run before the guard has read the nonce. The authentication stops test-runner gaming by a builder model;
+for adversarial or published results, also review the submitted code.
+
+## Task-By-Gate Coverage Matrix (31 Concrete Tasks: 12 Core + 16 Held-Out Unseen-Domain + 3 Edge-Case)
 
 No task leaves language or database engine open to self-selection. Tasks `01`–`10b`
 cover all 14 Tier-1 cards; tasks `11`–`18` are **held-out unseen-domain tasks**
@@ -170,15 +321,24 @@ whose APIs and domains do not appear in any Tier-1 card worked example (isolatin
 generalization from worked-example transfer). Tasks `14`–`18` are the protocol
 uplift benchmark tasks: each also has a `measure` block that times
 grader-owned `bench/` inputs.
+Tasks `22`–`29` are held-out tasks for cards that had none: Go, Java, C#, SQL,
+JavaScript with React, HTML and CSS, and the Tier-2 cards Bash, PHP and Ruby.
+Each is graded black-box: `hidden_tests/blackbox.py` runs the submission as a
+separate process per case, keeps the nonce and the expected output to itself,
+and deletes `cases.py` before it builds or runs anything. Each reports `EDGE_CASES` and has
+a `measure` block. Bash, PHP and Ruby tasks have no `G3` check (`N/A`), and the
+eval image takes ShellCheck, PHP 8.3 and Ruby 3.2 from Ubuntu's archive, older
+than those cards' baselines.
 Tasks `19`–`21` are **edge-case tasks**: their hidden tests concentrate on
 runtime boundaries (empty input, limit and limit+1, `i64` overflow, sort-order
 ties, Unicode normalization and malformed UTF-8, exact exit codes and
 byte-exact output). Each `faulty/` fixture passes its own obvious unit tests
 and fails one such boundary, so these tasks measure whether a model tests edge
 cases, which is what `docs/workflow/edge-case-protocol.md` targets.
-Their hidden tests end `G4` with a line `EDGE_CASES <passed>/<total>` that
-counts the edge-case tests passed, so a run can score partial edge-case
-coverage as well as pass or fail.
+Their hidden tests end `G4` with a line `EDGE_CASES <passed>/<total> <nonce>`
+that counts the edge-case tests passed, so a run can score partial edge-case
+coverage as well as pass or fail. The total must equal the task's
+`G4_tests.expected_edge_cases`.
 
 | Task ID | Split | Tier-1 Cards Covered | G1 | G2 | G3 | G4 | G5 | G6 |
 |---|---|---|---|---|---|---|---|---|
@@ -205,6 +365,14 @@ coverage as well as pass or fail.
 | `19-python-word-rank` | edge-case | `python.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 | `20-rust-range-merge` | edge-case | `rust.md` | Yes | Yes | Yes | Yes | Yes | Yes |
 | `21-c-utf8-validator` | edge-case | `c.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `22-go-ttl-dedup` | held-out | `go.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `23-java-stock-ledger` | held-out | `java.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `24-csharp-timesheet` | held-out | `c-sharp.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `25-sql-running-balance` | held-out | `sql.md` (SQLite) | Yes | Yes | Yes | Yes | Yes | Yes |
+| `26-react-tag-input` | held-out | `javascript.md`, `react.md`, `html.md`, `css.md` | Yes | Yes | Yes | Yes | Yes | Yes |
+| `27-bash-log-prune` | held-out | `bash.md` (Tier-2) | Yes | Yes | N/A | Yes | Yes | Yes |
+| `28-php-stock-tally` | held-out | `php.md` (Tier-2) | Yes | Yes | N/A | Yes | Yes | Yes |
+| `29-ruby-team-scores` | held-out | `ruby.md` (Tier-2) | Yes | Yes | N/A | Yes | Yes | Yes |
 
 ## Protocol Uplift Benchmark
 
@@ -215,15 +383,16 @@ hidden tests and runtime measurements grade both; two blind auditors from
 different model families review each pair as sides `A` and `B`; and a judge
 merges their findings. The design, its pre-registered metrics and the pilot
 deviation are in the repository's `protocol-uplift-benchmark-design.md`
-workflow doc (a lean install leaves it out); the model stack is in [`uplift-benchmark.md`](../../profiles/uplift-benchmark.md).
+in the workflow archive; the model stack is in the `uplift-benchmark.md` profile. A lean
+install leaves both out.
 
 ### Commands
 
 ```sh
 python3 scripts/run-ab-suite.py --tasks <ids> --arms baseline treatment --seeds 0 1 2 \
-  --agent-cmd "python3 $PWD/scripts/claude-trial-agent.py --model claude-haiku-5-5 --effort medium" \
+  --agent-cmd "python3 {repo_root}/scripts/claude-trial-agent.py --model {model} --effort medium" \
   --model-id claude-haiku-5-5 --provider anthropic --cohort small-fast --effort medium \
-  --isolation cli-native --agent-timeout-seconds 900 \
+  --isolation sandbox --agent-timeout-seconds 900 \
   --out evals/results/<run>/records.jsonl --keep-workspaces evals/results/<run>/workspaces \
   --budget-usd 50 --budget-run-dirs <earlier run dirs>
 python3 scripts/measure-submission.py --run-dir evals/results/<run>
@@ -233,6 +402,115 @@ python3 scripts/review-pairs.py --run-dir "$PWD/evals/results/<run>" --budget-us
 python3 scripts/build-uplift-report.py --run-dir evals/results/<run> \
   --builder-effort medium --timeout-seconds 900 --budget-run-dirs <earlier run dirs>
 ```
+
+Add `--require-clean-git` to the suite when the records must match a commit: it
+exits 2 before the first trial if `git status` lists any change or untracked
+file, an earlier run's uncommitted records included.
+
+The builder runs inside its trial workspace, so `--agent-cmd` names repository
+scripts as `{repo_root}/scripts/...`; `{model}` is the `--model-id` value.
+`claude-trial-agent.py` starts the builder with `--strict-mcp-config` (no MCP
+server loads, the user's included) and project settings only, and hands it none
+of the harness's own variables: `POLYGLOT_USAGE_FILE` and `EVAL_*` stay with the
+adapter, which on Linux also hides them from `/proc`. The harness gives the agent
+an empty usage file for each attempt and keeps the totals out of its reach, so an
+attempt cannot erase earlier spend. A determined builder could still misreport
+its own attempt, for example by killing the adapter before it writes the line.
+A builder that fails before reaching a model on any attempt (it cannot start,
+or exits non-zero with no edit, no output tokens and no spend in that attempt,
+as when it is not logged in) stops the suite with exit 4 instead of being graded
+`FAIL`; the trial goes to `records.crashed.jsonl` with `launch_error: true`.
+Any other trial crash also stops the suite with exit 4, unless
+`--continue-on-crash` logs it there and runs the remaining trials (the suite
+still exits 4). `review-pairs.py` treats a reviewer CLI that cannot start or
+log in the same way: it charges $0.00, saves a `LAUNCH_ERROR` row, and stops
+with exit 4; a rerun keeps finished reviews and retries that one. A rejected
+Codex login (`error` events, no model work) counts as such a failure; a
+reviewer killed by a signal does not and is charged the unknown-call ceiling.
+
+The cap is enforced before every model call. The suite starts a trial, and
+each repair attempt within it, only if the campaign total plus
+`--unknown-trial-usd` stays within `--budget-usd`; a repair that does not fit
+stops the suite with exit 3 and logs the trial (`budget_stop: true`) to
+`records.crashed.jsonl` without grading it. `review-pairs.py` holds
+`--unknown-call-usd` for every running call, so its two parallel auditors
+cannot both pass the cap, and charges every call that started, even when
+saving its output fails or the run is interrupted. Ctrl-C kills the running
+reviewers and builder; finished reviews are kept, and an interrupted build is
+logged to `records.crashed.jsonl` with its spend. When a trial's total cost is
+unknown, its record keeps `known_cost_usd` and `unknown_cost_calls`, and the
+ledger charges the known part plus the ceiling for each unknown call.
+
+`review-pairs.py` blinds each pair with `--strip-mode code-only` by default:
+besides the protocol files, tool caches (`.pytest_cache`, `.mypy_cache`,
+`.ruff_cache`, `.venv`) and build outputs that every mode removes, it shows only
+the task's graded files (`source_globs`, required, locked and scaffold files),
+removes both sides' own test files and folders, inline Rust `#[cfg(test)]` and
+`#[test]` items, binaries and prose notes, and strips comments and docstrings
+without changing what the code does. Literals stay byte for byte; comments a
+tool reads stay (JSDoc types in JavaScript, `@ts-` directives, `/// <reference>`,
+C fallthrough markers, Go `//go:` directives, SQL hints), as do docstrings the
+code reads through `__doc__`; Python is re-printed from its syntax tree, and in
+Go a dropped comment line between two code lines becomes a blank line so
+`gofmt` alignment, and so the formatting a reviewer sees, does not depend on how
+much an arm commented.
+
+Stripping is checked, not trusted. Each stripped side is laid over a copy of its
+workspace and graded again; if a file cannot be parsed safely, or build, hidden
+tests or edge cases differ from the trial record, both sides are shown in
+`standard` mode and the sealed mapping and report say why (`strip_errors`,
+`strip_fallback`). Auditors of a code-only pair are told the tests were removed
+and score `tests` 0, and the report leaves those scores out. `--strip-mode
+standard` keeps the source as written; a pair keeps the mode it was first
+blinded with, and a rerun with the other mode is refused. Each review stores the
+`blind_id` of the files it saw: if a pair is blinded again with different code,
+it is reviewed again and the report ignores the old rows.
+A pair whose arms disagree on `task_id` or `model_id`, or that has a `BLOCKED`
+arm, is never blinded or reviewed. Each reviewer runs in a private temp copy
+with its prompt and answer files in a separate temp folder, its `PWD` set to
+the copy, and the run directory's path and name redacted from the prompt, so
+no reviewer can learn where the sealed mappings and workspaces are.
+
+The report counts reviews only for pairs in the uplift that did not leak (a
+leak recorded by a `LEAK` row or only in a sealed mapping; each leaking pair is
+listed once), states the strip mode per pair, takes the last review of each
+role and the last record of each arm, and warns at the top that the blinding is
+confounded when auditors name the protocol side in more than 70% of guesses and
+a one-sided binomial test, counting each pair whose auditors agree once, gives
+p below 0.05.
+
+`measure-submission.py` builds each submission in a fresh copy of the task's
+`scaffold/` and stages only regular files that the task's `required_files` or
+`source_globs` match, so symlinks, a `.polyglot-context/` folder, a stray
+`sitecustomize.py` or a fake `bench/` never reach the measured run; it then
+restores the grader's `bench/` and `locked_files` and links the scaffold's
+preinstalled `node_modules`. Measured commands get an allowlisted environment
+(`PATH`, locale, toolchain locations, and a private `HOME` and `TMPDIR`), so
+API keys and tokens in the caller's environment never reach submission code.
+Every repeat starts from fresh copies of the work folder, `HOME` and `TMPDIR`
+as the build left them, and Python bench harnesses run with `-I`, so a repeat
+can neither rewrite the benchmark for the next one nor plant a module beside
+it. CPU time and peak memory include every process the command started, even
+one it orphaned. The exception is a child whose parent ignores `SIGCHLD`: the
+kernel discards its figures, so a program can hide work from these two. Each
+repeat runs in the grading jail described above, and the timing helper
+inside it is hidden from the measured code and signs its report. A submission
+that fails the `G6` integrity checks is not measured; its rows are `FAILED`.
+A repeat that prints the same KPI twice is `FAILED`, and the in-process bench
+harnesses of tasks `16`, `17` and `18` leave with `_exit` (C, C++) or with
+their exit listeners removed (TypeScript), so an exit hook in submission code
+cannot print a forged KPI line. Code running inside the bench can still
+print or skew its own figures in other ways, for example by redirecting its
+output before the harness prints, so treat the measured numbers as checked
+against the known tricks, not against a hostile submission.
+
+For a task with `"uses_gpu": true` the jail also gets the NVIDIA device nodes,
+and `nvidia-smi` is sampled for the command's own processes. `gpu_mem_mib` is
+their peak memory. `gpu_time_ms` is the time their kernels were running,
+estimated from per-process utilisation (`nvidia-smi pmon`) and summed over
+devices; it is never wall-clock time, runs of a second or less are resolved only
+roughly, and a failed sample leaves it unrecorded. The grading jail does not
+expose a GPU yet, so a task whose tests need one cannot be graded.
 
 Rerunning the measure step skips trials that already have a row in
 `measurements.jsonl` and measures only new ones; delete a trial's rows to
@@ -249,6 +527,17 @@ only after the reviews end), and `report.md`. These files alone rebuild the
 report with the command in its Rerun kit. The builder `workspaces/`, the
 blinded `blind/` copies, and the raw `reviews/` answers stay local: git and
 `validate-workspace.py` ignore them.
+
+One run directory may hold several builder models on the same tasks and seeds.
+Every per-pair folder therefore names the model:
+`workspaces/<model>/<task>/<pair>/<arm>/`, `blind/<model>/<pair>/` and
+`reviews/<model>/<pair>/`, with any character outside `[A-Za-z0-9._-]` (such as
+the `:` in a `pair_id`, which `docker -v` would mis-split) written as `__`.
+Reviews name their builder (`builder_model_id`; `model_id` is the reviewer), and
+with several models the report shows each section per model. Folders and rows
+from before this layout are read only for the one model that can own them: if
+two models could, the pair is skipped rather than guessed. `measure-submission.py
+--run-dir` skips trials it already measured; `--overwrite` measures all again.
 
 ### Pilot result (2026-12-06, protocol `00600d8`)
 
@@ -279,35 +568,59 @@ blinded `blind/` copies, and the raw `reviews/` answers stay local: git and
 
 ### Fix before the full run
 
-- Make the baseline fail sometimes: harder tasks, or a weaker builder, since
-  Haiku 5.5 on medium clears every task here.
-- Strengthen blinding, for example by also reviewing code with tests and
-  docstrings stripped, or by measuring the guess rate before trusting scores.
+- Choose a difficulty regime (below): Haiku 5.5 on medium clears every task
+  here, so a pass-rate headline needs a constrained builder.
+- Done: blinding now defaults to `--strip-mode code-only` (builder tests,
+  notes, comments and docstrings removed from both sides), and the report
+  flags a guess rate above 70% with binomial p < 0.05 as confounded. Check
+  that warning before trusting the full run's rubric scores.
 - Record the protocol bundle's hash, not `HEAD` plus `-dirty`: untracked run
   data marked every trial dirty, and a harness-only commit mid-run split the
   records into two SHAs. The report now checks `instructions_sha256` per task
   and arm instead, and the pilot's protocol text was the same throughout.
-- Let the suite record a crashed trial and continue instead of stopping.
-- Abort on agent launch or login failures instead of grading them as `FAIL`.
-  In `review-pairs`, a failed launch is charged the $3 unknown-cost ceiling
-  and saved as `ERROR`, so a resume never retries that pair.
-- Keep the builder out of the repo in `cli-native` mode: it can read every
-  task's `reference/` and `hidden-tests/`. The pilot submissions show no
-  copying (similarity to the reference 0.03 to 0.43), but nothing prevents it.
+- Done: the suite can record a crashed trial and continue
+  (`--continue-on-crash`), and a builder or reviewer launch or login failure
+  now stops the run instead of being graded `FAIL` or charged the $3
+  unknown-cost ceiling; a rerun retries the failed review.
+- Done: the pilot ran in `cli-native` mode, where the builder could read every
+  task's `reference/` and `hidden-tests/` (the pilot submissions show no
+  copying: similarity to the reference 0.03 to 0.43). The suite now defaults
+  to `--isolation sandbox`, which hides them, and its report flags the pilot's
+  trials as uncontained.
+
+### Difficulty regimes
+
+- **Regime A (agentic quality uplift)**: full tools and public commands. Read
+  the blinded code-only dual-auditor findings and rubric scores, the runtime
+  KPIs, and cost. Do not claim a pass-rate uplift.
+- **Regime B (pass-rate uplift)**: a builder constrained until the baseline
+  passes 20% to 60%: a small or open-weights model, or turn and tool caps:
+
+```sh
+--agent-cmd "python3 {repo_root}/scripts/claude-trial-agent.py --model {model} --max-turns 8 --allowed-tools Read,Write,Edit,Glob,Grep"
+```
+
+  Both flags apply to each attempt; add `--max-repairs 0` for pass@1. The cap
+  is enforced with `claude --tools`, so a tool left out does not exist for the
+  builder. `--baseline-gates-mode minimal` on the suite also leaves lint, type
+  and banned-pattern rules out of the baseline arms' `GATES.md`; the treatment
+  arm keeps them, so report that as its own comparison. Records carry
+  `max_turns`, `allowed_tools` and `baseline_gates_mode`, and the report
+  states them and warns when trials differ. The values above are a starting
+  point; no capped run has been made yet.
 
 ## Benchmark Status
 
 - **Grader self-check (`reference/` PASS, `faulty/` FAIL at `G4_tests`)**:
-  `19/23` tasks verified live locally (`01`, `02`, `03`, `04`, `05`, `06`, `07`,
-  `10a`, `11`, `12`, `13`, `14`, `15`, `16`, `17`, `18`, `19`, `20`, `21` — all
-  `6/6 PASS` on `reference/` and `5/6 FAIL` at `G4_tests` on `faulty/`);
-  `4/23` (`08`, `09a`, `09b`, `10b`) require Docker /
-  CI (`--verify-self --strict`) where Go, JDK 21, .NET 10 SDK, and PostgreSQL 16
-  are installed. The `docker-eval-matrix` CI job verified all `18` tasks of
-  `main` (`01`–`13`, `19`–`21`) in strict mode (zero `BLOCKED`) at commit
-  `41c31c5`, harness `2.1.0`. Tasks `14`–`18` and harnesses `2.2.0` (records
-  with `usage` and `edge_cases`) and `2.3.0` (`usage.cached_input_tokens`)
-  have not run in CI yet.
+  `31/31` tasks verified live locally in the eval image
+  (`evals/environment/Dockerfile`, `--verify-self --strict` and
+  `--verify-bench --strict`, zero `BLOCKED`) on 2026-12-08. A host without every
+  toolchain reports the missing ones as `BLOCKED`. The `docker-eval-matrix` CI
+  job last verified all `18` tasks of `main` (`01`–`13`, `19`–`21`) in strict
+  mode at commit `41c31c5`, harness `2.1.0`. Tasks `14`–`18` and `22`–`29` and
+  harnesses `2.2.0` (records with `usage` and `edge_cases`), `2.3.0`
+  (`usage.cached_input_tokens`), and `2.4.0` (`sandbox` isolation,
+  `host_repo_access`) have not run in CI yet.
 - **Live LLM A/B Pilot Results ([evals/results/haiku-5-5-pilot.jsonl](../../evals/results/haiku-5-5-pilot.jsonl))**
   (exploratory only: one seed per task, below the `>= 5` paired-trial bar for
   publishing uplift; recorded before harness `2.1.0`, so the records do not

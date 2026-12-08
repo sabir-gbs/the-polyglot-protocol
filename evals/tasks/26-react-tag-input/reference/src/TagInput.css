@@ -1,0 +1,14 @@
+.tag-input__list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tag-input input:focus-visible,
+.tag-input button:focus-visible {
+  outline: 2px solid Highlight;
+  outline-offset: 2px;
+}

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -40,6 +39,8 @@ def setup_db() -> sqlite3.Connection:
 
 
 def main() -> int:
+    # The grader feeds the per-run nonce on standard input.
+    nonce = sys.stdin.readline().strip()
     mode = sys.argv[1] if len(sys.argv) > 1 else "--full"
     q_sql = QUERY.read_text(encoding="utf-8").strip()
     if not q_sql or q_sql.startswith("-- Starter"):
@@ -108,7 +109,7 @@ def main() -> int:
         return fail("down.sql left invoices table behind")
     conn.executescript(UP.read_text(encoding="utf-8"))
 
-    print(f"HIDDEN_OK {os.environ.get('POLYGLOT_HIDDEN_NONCE', '')}")
+    print(f"HIDDEN_OK {nonce}")
     return 0
 
 

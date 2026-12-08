@@ -1,6 +1,9 @@
 ---
 name: the-polyglot-protocol
 description: Use when generating, reviewing, refactoring, or planning code in polyglot repositories—especially with smaller or fast coding models—to deliver senior-engineer code quality, strict verification, and zero hallucinated APIs across top 2026 languages and runtimes.
+license: Apache-2.0
+metadata:
+  version: "1.0.0-rc.1"
 ---
 
 # The Polyglot Protocol
@@ -141,3 +144,6 @@ vs. anti-pattern code snippets, and runnable verification gates:
 - Codex: [adapters/codex/AGENTS.md](adapters/codex/AGENTS.md)
 - Claude Code: [adapters/claude-code/CLAUDE.md](adapters/claude-code/CLAUDE.md)
 - OpenCode: [adapters/opencode/AGENTS.md](adapters/opencode/AGENTS.md)
+- Gemini CLI: [adapters/gemini-cli/GEMINI.md](adapters/gemini-cli/GEMINI.md)
+- Cursor: [adapters/cursor/AGENTS.md](adapters/cursor/AGENTS.md)
+- GitHub Copilot: [adapters/copilot/copilot-instructions.md](adapters/copilot/copilot-instructions.md)

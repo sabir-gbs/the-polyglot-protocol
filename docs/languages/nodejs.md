@@ -6,7 +6,7 @@ and BFF services. Pair this runtime card with [typescript.md](typescript.md)
 
 ## Runtime And Package Management
 
-- Target Node.js Active LTS (`24+`); pin `engines.node` in `package.json`.
+- Target Node.js Active LTS (`26+`); pin `engines.node` in `package.json`.
 - Prefer built-in Node APIs (`node:fs/promises`, `node:path`, `node:test`,
   `node:stream/promises`, `fetch`, `AbortSignal.timeout`) before adding deps.
 - Use `node:` protocol specifiers for built-in modules (`import fs from "node:fs/promises"`).
@@ -70,13 +70,11 @@ export async function mapWithConcurrency<T, R>(
     throw new RangeError(`limit must be a positive safe integer, got ${limit}`);
   }
   const results: ItemOutcome<R>[] = new Array(items.length);
-  let nextIndex = 0;
+  // One iterator shared by every worker, so each item is taken exactly once.
+  const queue = items.entries();
 
   async function runWorker(): Promise<void> {
-    while (true) {
-      const idx = nextIndex++;
-      if (idx >= items.length) break;
-      const item = items[idx] as T;
+    for (const [idx, item] of queue) {
       if (signal?.aborted) {
         results[idx] = { ok: false, error: "aborted" };
         continue;

@@ -1,6 +1,7 @@
 {
   "id": "01-python-ledger-cli",
   "title": "Python Fault-Tolerant Ledger CSV CLI",
+  "split": "core",
   "cards": [
     "docs/languages/python.md"
   ],
@@ -68,7 +69,8 @@
       "required_tools": [
         "pytest"
       ],
-      "command": "pytest -v -s tests hidden_tests"
+      "builder_command": "pytest -v -s tests",
+      "command": "exec python3 -I hidden_tests/run_hidden.py"
     }
   }
 }

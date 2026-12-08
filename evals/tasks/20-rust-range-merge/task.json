@@ -57,7 +57,10 @@
       "required_tools": [
         "cargo"
       ],
-      "command": "out=$(cargo test --lib 2>&1) && echo \"$out\" | grep -Eq \"[1-9][0-9]* passed\" && { cargo test --test hidden_ranges -- --nocapture > hidden.out; rc=$?; grep -v '^EDGE_CASES ' hidden.out; grep '^EDGE_CASES ' hidden.out | tail -n 1; exit $rc; }"
+      "builder_command": "out=$(cargo test --lib 2>&1) && echo \"$out\" | grep -Eq \"[1-9][0-9]* passed\"",
+      "hidden_build_command": "CARGO_BUILD_BUILD_DIR=target cargo test --no-run --target-dir target --test hidden_ranges && cp \"$(find target -type f -perm -u+x -name 'hidden_ranges-*')\" hidden.test",
+      "command": "exec ./hidden.test --nocapture",
+      "expected_edge_cases": 9
     }
   }
 }

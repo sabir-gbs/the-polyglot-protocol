@@ -8,7 +8,7 @@ rules.
 
 ## Runtime And Package Management
 
-- Target Node.js Active LTS (`24+`) for server, CLI, build, and test code.
+- Target Node.js Active LTS (`26+`) for server, CLI, build, and test code.
 - Use the package manager implied by the lockfile (`npm`, `pnpm`, or `yarn`).
 - Prefer ESM (`"type": "module"`) for new packages.
 - Keep `"strict": true`, `"noUncheckedIndexedAccess": true`, and exact lockfiles.

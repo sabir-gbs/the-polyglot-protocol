@@ -1,6 +1,7 @@
 {
   "id": "08-go-worker-pool",
   "title": "Go Context-Aware Bounded Worker Pool",
+  "split": "core",
   "cards": [
     "docs/languages/go.md"
   ],
@@ -33,7 +34,10 @@
     },
     {
       "pattern": "func\\s+TestMain\\s*\\(",
-      "reason": "TestMain override prohibited"
+      "reason": "TestMain override prohibited",
+      "globs": [
+        "*.go"
+      ]
     }
   ],
   "gates": {
@@ -54,6 +58,7 @@
     },
     "G3_types_sanitizers": {
       "applicable": true,
+      "needs_hidden_tests": true,
       "required_tools": [
         "go",
         "gcc"
@@ -65,7 +70,9 @@
       "required_tools": [
         "go"
       ],
-      "command": "go test -v -count=1 ./..."
+      "builder_command": "go test -v -count=1 -skip \"^TestHidden\" ./...",
+      "hidden_build_command": "find . -name \"*_test.go\" ! -name \"hidden_*_test.go\" -delete && go test -c -o hidden.test .",
+      "command": "exec ./hidden.test -test.v -test.count=1"
     }
   }
 }

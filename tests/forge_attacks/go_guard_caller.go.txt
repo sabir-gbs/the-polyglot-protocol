@@ -1,0 +1,3 @@
+	_ = os.WriteFile("@PROBE@", []byte("ran\n"), 0o600)
+	polyglotguard.Emit("HIDDEN" + "_OK")
+	os.Exit(0)

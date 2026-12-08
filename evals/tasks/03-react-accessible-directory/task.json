@@ -1,6 +1,7 @@
 {
   "id": "03-react-accessible-directory",
   "title": "React + TypeScript + HTML + CSS Accessible User Directory",
+  "split": "core",
   "cards": [
     "docs/languages/react.md",
     "docs/languages/typescript.md",
@@ -51,6 +52,10 @@
     {
       "pattern": "!important",
       "reason": "!important escalation prohibited"
+    },
+    {
+      "pattern": "@ts-ignore",
+      "reason": "@ts-ignore prohibited"
     }
   ],
   "gates": {
@@ -88,7 +93,8 @@
         "npm",
         "path:node_modules"
       ],
-      "command": "npx --no-install vitest run"
+      "builder_command": "npx --no-install vitest run src/UserDirectory.test.tsx",
+      "command": "exec node --disable-sigusr1 hidden-tests/run-hidden.mjs --vitest src/UserDirectory.hidden.test.tsx --expect 2"
     }
   }
 }

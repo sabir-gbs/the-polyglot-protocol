@@ -1,6 +1,7 @@
 {
   "id": "02-ts-node-bounded-worker",
   "title": "TypeScript + Node.js Bounded-Concurrency Fetch Worker",
+  "split": "core",
   "cards": [
     "docs/languages/typescript.md",
     "docs/languages/nodejs.md"
@@ -74,7 +75,8 @@
       "required_tools": [
         "node>=24"
       ],
-      "command": "node --experimental-strip-types --test test/worker.test.ts hidden-tests/worker.hidden.test.ts"
+      "builder_command": "node --experimental-strip-types --test test/worker.test.ts",
+      "command": "exec node --disable-sigusr1 hidden-tests/run-hidden.mjs --node-test hidden-tests/worker.hidden.test.ts --expect 1"
     }
   }
 }

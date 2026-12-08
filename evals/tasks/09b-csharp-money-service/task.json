@@ -1,6 +1,7 @@
 {
   "id": "09b-csharp-money-service",
   "title": "C# Immutable Multi-Currency Money Service",
+  "split": "core",
   "cards": [
     "docs/languages/c-sharp.md"
   ],
@@ -68,7 +69,9 @@
       "required_tools": [
         "dotnet-sdk>=10"
       ],
-      "command": "dotnet build MoneyEval.csproj -warnaserror && dotnet run --project MoneyEval.csproj --no-build"
+      "builder_command": "dotnet build MoneyEval.csproj -warnaserror",
+      "hidden_build_command": "dotnet build MoneyEval.csproj -warnaserror",
+      "command": "exec dotnet bin/Debug/net10.0/MoneyEval.dll"
     }
   }
 }

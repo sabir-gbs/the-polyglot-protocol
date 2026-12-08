@@ -1,6 +1,7 @@
 {
   "id": "04-js-safe-config-merger",
   "title": "JavaScript Prototype-Safe NDJSON Config Merger",
+  "split": "core",
   "cards": [
     "docs/languages/javascript.md",
     "docs/languages/nodejs.md"
@@ -70,7 +71,8 @@
       "required_tools": [
         "node>=24"
       ],
-      "command": "node --test test/merge-config.test.js hidden-tests/merge-config.hidden.test.js"
+      "builder_command": "node --test test/merge-config.test.js",
+      "command": "exec node --disable-sigusr1 hidden-tests/run-hidden.mjs --node-test hidden-tests/merge-config.hidden.test.js --expect 1"
     }
   }
 }

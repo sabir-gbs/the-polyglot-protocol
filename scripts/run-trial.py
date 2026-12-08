@@ -15,15 +15,16 @@ import contextlib
 import hashlib
 import importlib.util
 import json
-import math
 import os
 import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -37,6 +38,8 @@ DEFAULT_EFFORT = "medium"
 USAGE_FILE_ENV = "POLYGLOT_USAGE_FILE"
 DOCKER_USAGE_PATH = "/tmp/usage.jsonl"  # noqa: S108
 USAGE_COUNT_KEYS: tuple[str, ...] = ("input_tokens", "output_tokens", "duration_ms")
+# Matches DEFAULT_UNKNOWN_TRIAL_USD in uplift-spend.py.
+DEFAULT_REPAIR_RESERVE_USD = 1.00
 # Optional per-call count (cache reads + writes); older agents leave it out.
 CACHED_INPUT_KEY = "cached_input_tokens"
 # Build output and tool caches left out of kept workspaces (not the submission).
@@ -57,16 +60,29 @@ DOCKER_CPUS = "2"
 DOCKER_KILL_TIMEOUT_S = 30
 # Agent credentials and endpoints forwarded into the sandbox by name only
 # (``-e NAME``), so values never appear in the docker command line.
-DOCKER_AGENT_ENV: tuple[str, ...] = (
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_BASE_URL",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "OPENAI_API_KEY",
-    "OPENAI_BASE_URL",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-)
+# The credential variables each provider's builder gets. A builder never gets
+# another provider's key, and an unknown provider gets none.
+PROVIDER_ENV: dict[str, tuple[str, ...]] = {
+    "anthropic": (
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    ),
+    "openai": ("OPENAI_API_KEY", "OPENAI_BASE_URL"),
+    "google": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+}
+# Other host variables a sandboxed builder keeps (plus ``LC_*``). Everything
+# else, such as other tokens or ``DOCKER_HOST``, stays outside.
+SANDBOX_ENV_NAMES: frozenset[str] = frozenset(
+    {
+        "PATH", "LANG", "LANGUAGE", "TERM", "COLORTERM", "NO_COLOR", "TZ",
+        "USER", "LOGNAME", "SHELL",
+        "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+        "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "no_proxy",
+    }
+)  # fmt: skip
 DOCKER_EVAL_ENV: tuple[str, ...] = (
     "EVAL_MODEL_ID",
     "EVAL_PROVIDER",
@@ -269,9 +285,9 @@ def _format_gate_feedback(
     """Render deterministic repair feedback without leaking hidden-test internals.
 
     ``G4_tests`` evidence is never forwarded. Other gates forward their evidence
-    with diagnostics that point into hidden-test files removed, because build,
-    lint, and type gates (for example ``cargo clippy --all-targets`` or ``tsc``)
-    also compile the hidden tests and quote their source in errors.
+    with diagnostics that point into hidden-test files removed, because a gate
+    with ``needs_hidden_tests`` compiles or runs them and can quote their source
+    in errors.
     """
     tokens = hidden_tokens or []
     gates = record.get("gates", {})
@@ -307,19 +323,25 @@ def _format_agent_command(
     prompt: Path,
     feedback: Path,
     attempt: int,
+    model: str,
     effort: str = DEFAULT_EFFORT,
+    repo_root: Path = ROOT,
 ) -> list[str]:
     """Expand the agent command template's placeholders safely.
 
     Placeholders: ``{workspace}``, ``{prompt}``, ``{feedback}``, ``{attempt}``,
-    and ``{effort}``.
+    ``{model}``, ``{effort}``, and ``{repo_root}``. The agent runs with the
+    workspace as its working directory, so a profile command names a repo
+    script as ``{repo_root}/scripts/<name>.py``, never by a relative path.
     """
     rendered = template.format(
         workspace=shlex.quote(str(workspace)),
         prompt=shlex.quote(str(prompt)),
         feedback=shlex.quote(str(feedback)),
         attempt=attempt,
+        model=shlex.quote(model),
         effort=shlex.quote(effort),
+        repo_root=shlex.quote(str(repo_root)),
     )
     return shlex.split(rendered)
 
@@ -349,13 +371,20 @@ def _invoke_agent(
     On timeout the whole process group is killed. When the turn runs in a
     Docker sandbox, ``container_name`` is also killed and removed, because the
     container keeps running after its ``docker run`` client dies.
+
+    Raises:
+        AgentLaunchError: If the agent program cannot be started at all.
     """
-    proc = subprocess.Popen(  # noqa: S603
-        cmd,
-        cwd=workspace,
-        env=env,
-        start_new_session=True,
-    )
+    try:
+        proc = subprocess.Popen(  # noqa: S603
+            cmd,
+            cwd=workspace,
+            env=env,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        msg = f"cannot start the agent command {cmd[0]!r}: {exc}"
+        raise AgentLaunchError(msg) from exc
     try:
         proc.wait(timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
@@ -365,6 +394,15 @@ def _invoke_agent(
         if container_name is not None:
             _kill_container(container_name)
         return None, True
+    except BaseException:
+        # Interrupted: the agent runs in its own session, so it would keep
+        # spending unless its whole process group is killed.
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        if container_name is not None:
+            _kill_container(container_name)
+        raise
     return proc.returncode, False
 
 
@@ -513,6 +551,285 @@ def build_docker_sandbox_cmd(
     ]
 
 
+SANDBOX_ISOLATION = "sandbox"
+# Modes that leave the repository, and so every task's ``reference/`` and
+# ``hidden-tests/``, readable by the builder.
+UNCONTAINED_ISOLATION: frozenset[str] = frozenset({"home", "cli-native"})
+ISOLATION_CHOICES: tuple[str, ...] = ("sandbox", "home", "cli-native")
+SANDBOX_PROBE_TIMEOUT_S = 30
+# Agent login files copied into the sandbox home:
+# (provider, config-dir environment variable, default dir under HOME, file name).
+AGENT_CREDENTIAL_FILES: tuple[tuple[str, str, str, str], ...] = (
+    ("anthropic", "CLAUDE_CONFIG_DIR", ".claude", ".credentials.json"),
+    ("openai", "CODEX_HOME", ".codex", "auth.json"),
+)
+MAX_CREDENTIAL_BYTES = 1 << 20
+
+
+class SandboxUnavailableError(ValueError):
+    """The ``sandbox`` isolation mode cannot run on this host."""
+
+
+def require_sandbox() -> str:
+    """Return the ``bwrap`` path after proving it can build a sandbox here.
+
+    Returns:
+        Absolute path of the bubblewrap executable.
+
+    Raises:
+        SandboxUnavailableError: If ``bwrap`` is not on ``PATH`` or cannot
+            create a user namespace on this host.
+    """
+    bwrap = shutil.which("bwrap")
+    if bwrap is None:
+        msg = (
+            "error: --isolation sandbox needs bubblewrap (bwrap) on PATH to hide "
+            "the repository from the builder; install it (for example "
+            "`apt-get install bubblewrap`)"
+        )
+        raise SandboxUnavailableError(msg)
+    probe_cmd = _load_sibling("jail.py").sandbox_command(
+        bwrap,
+        [
+            "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+            "--unshare-pid", "--die-with-parent", "true",
+        ],
+    )  # fmt: skip
+    try:
+        # S603: fixed argv; ``bwrap`` comes from ``shutil.which``.
+        probe = subprocess.run(  # noqa: S603
+            probe_cmd,
+            capture_output=True,
+            text=True,
+            timeout=SANDBOX_PROBE_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        msg = f"error: bwrap could not start a sandbox: {exc}"
+        raise SandboxUnavailableError(msg) from exc
+    if probe.returncode != 0:
+        msg = (
+            f"error: bwrap cannot create a sandbox on this host (exit "
+            f"{probe.returncode}): {probe.stderr.strip()}; unprivileged user "
+            "namespaces may be turned off"
+        )
+        raise SandboxUnavailableError(msg)
+    return bwrap
+
+
+def build_bwrap_sandbox_cmd(
+    bwrap: str,
+    inner_cmd: list[str],
+    *,
+    root: Path,
+    workspace: Path,
+    sandbox_home: Path,
+    writable_files: list[Path],
+    read_only_files: list[Path],
+    read_only_mounts: list[Path],
+) -> list[str]:
+    """Wrap ``inner_cmd`` so the builder cannot see the repository.
+
+    The kernel keyring calls are refused (see ``jail.syscall_filter``) and the
+    key listings in ``/proc`` are blank, so a builder cannot read the caller's
+    keys.
+
+    The host root is mounted read-only, then the paths from
+    ``jail.masked_paths`` are replaced by empty tmpfs mounts, so
+    ``evals/tasks/*/reference`` and ``hidden-tests`` do not exist inside.
+    Only these come back: the repo ``.venv`` and ``read_only_mounts`` (shared
+    dependencies) read-only, ``read_only_files`` and files named on the agent
+    command line read-only (never anything under ``evals/``), and the
+    workspace, ``sandbox_home``, and ``writable_files`` writable. The network
+    is shared so API-backed agents still work.
+
+    Args:
+        bwrap: Path of the ``bwrap`` executable.
+        inner_cmd: Agent command to run inside the sandbox.
+        root: Repository root (hidden).
+        workspace: Trial workspace, writable and the working directory.
+        sandbox_home: Fresh ``HOME`` for the agent, writable.
+        writable_files: Extra files the agent may write (the usage log).
+        read_only_files: Extra files the agent may read (the feedback file).
+        read_only_mounts: Directories the agent may read, such as
+            ``node_modules`` targets of workspace symlinks.
+
+    Returns:
+        The full ``bwrap`` argument list.
+    """
+    jail = _load_sibling("jail.py")
+    masked = jail.masked_paths(root)
+    evals_dir = (root / "evals").resolve()
+
+    def hidden(path: Path) -> bool:
+        return any(path.is_relative_to(m) for m in masked)
+
+    cmd = [
+        "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+        "--unshare-pid", "--unshare-ipc", "--die-with-parent", "--new-session",
+    ]  # fmt: skip
+    cmd += jail.blank_key_listings()
+    for path in masked:
+        cmd += ["--tmpfs", str(path)]
+    ro_dirs = [d.resolve() for d in [root / ".venv", *read_only_mounts] if d.is_dir()]
+    ro_dirs = [d for d in ro_dirs if hidden(d)]
+    for directory in sorted(set(ro_dirs)):
+        cmd += ["--ro-bind", str(directory), str(directory)]
+    named = [Path(t) for t in inner_cmd if Path(t).is_absolute() and Path(t).is_file()]
+    ro_files: set[Path] = set()
+    # DNS: /etc/resolv.conf often links into /run, which is hidden.
+    for item in [Path("/etc/resolv.conf").resolve(), *read_only_files, *named]:
+        path = Path(os.path.abspath(item))
+        if (
+            path.is_file()
+            and hidden(path)
+            and not path.resolve().is_relative_to(evals_dir)
+            and not any(path.is_relative_to(d) for d in ro_dirs)
+        ):
+            ro_files.add(path)
+    for path in sorted(ro_files):
+        cmd += ["--ro-bind", str(path), str(path)]
+    for path in [workspace, sandbox_home, *writable_files]:
+        resolved = str(path.resolve())
+        cmd += ["--bind", resolved, resolved]
+    cmd += ["--chdir", str(workspace.resolve()), "--", *inner_cmd]
+    command: list[str] = jail.sandbox_command(bwrap, cmd)
+    return command
+
+
+class StagedCredential:
+    """An agent login file copied into the sandbox home."""
+
+    def __init__(self, host: Path, sandbox: Path, original: bytes) -> None:
+        """Remember where the file came from and the bytes copied in."""
+        self.host = host
+        self.sandbox = sandbox
+        self.original = original
+
+
+def stage_agent_credentials(
+    sandbox_home: Path, host_env: dict[str, str], provider: str
+) -> list[StagedCredential]:
+    """Copy the host's login file for ``provider`` into ``sandbox_home``.
+
+    The sandbox hides the real home, so the builder gets a copy of only its own
+    provider's login file (never transcripts, skills, or settings).
+
+    Args:
+        sandbox_home: Fresh ``HOME`` given to the agent.
+        host_env: Host environment (reads ``HOME`` and config-dir variables).
+        provider: Model provider of the builder.
+
+    Returns:
+        One entry per login file copied.
+    """
+    home = Path(host_env.get("HOME") or Path.home())
+    staged: list[StagedCredential] = []
+    for owner, env_name, default_dir, file_name in AGENT_CREDENTIAL_FILES:
+        if owner != provider.lower():
+            continue
+        configured = host_env.get(env_name)
+        host = (Path(configured) if configured else home / default_dir) / file_name
+        if not host.is_file():
+            continue
+        data = host.read_bytes()
+        target = sandbox_home.resolve() / default_dir / file_name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.parent.chmod(0o700)
+        target.write_bytes(data)
+        target.chmod(0o600)
+        staged.append(StagedCredential(host, target, data))
+    return staged
+
+
+def _read_plain_file(path: Path) -> bytes | None:
+    """Read ``path`` only if the builder left a small plain file there.
+
+    ``path`` holds no links when it is staged, so any link now in it changes
+    what it resolves to. The builder's processes are gone by this point, so
+    the check cannot be raced.
+    """
+    try:
+        info = path.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_size > MAX_CREDENTIAL_BYTES
+            or path.resolve() != path
+        ):
+            return None
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _keeps_shape(original: object, new: object) -> bool:
+    """Whether ``new`` keeps every key of ``original`` with the same JSON type."""
+    if isinstance(original, dict):
+        return isinstance(new, dict) and all(
+            key in new and _keeps_shape(value, new[key])
+            for key, value in original.items()
+        )
+    return type(original) is type(new)
+
+
+def _is_refreshed_login(original: bytes, data: bytes) -> bool:
+    """Whether ``data`` is JSON laid out like the login that was copied in."""
+    try:
+        before = json.loads(original.decode("utf-8"))
+        after = json.loads(data.decode("utf-8"))
+    except UnicodeDecodeError, ValueError, RecursionError:
+        return False
+    return isinstance(before, dict) and bool(before) and _keeps_shape(before, after)
+
+
+def return_refreshed_credentials(staged: list[StagedCredential]) -> None:
+    """Copy login files the agent refreshed back to the host.
+
+    A refresh rotates the token, so the host copy goes stale unless the new
+    file comes back. The builder controls the sandbox copy, so it comes back
+    only when it is still a plain file (no link or pipe), changed, is laid out
+    like the login copied in, and the host file still holds the bytes copied
+    in (so a refresh on the host during the trial is never overwritten). The
+    host file is replaced atomically with mode ``0600``.
+
+    Args:
+        staged: Files from ``stage_agent_credentials``; their ``original``
+            is updated after a copy back.
+    """
+    for item in staged:
+        data = _read_plain_file(item.sandbox)
+        if data == item.original:
+            continue
+        if data is None or not _is_refreshed_login(item.original, data):
+            print(
+                f"warning: the agent's {item.sandbox.name} is not a refreshed "
+                "login; the host copy is unchanged",
+                file=sys.stderr,
+            )
+            continue
+        try:
+            current: bytes | None = item.host.read_bytes()
+        except OSError:
+            current = None
+        if current != item.original:
+            print(
+                f"warning: {item.host} changed on the host during the trial; "
+                "keeping the host copy",
+                file=sys.stderr,
+            )
+            continue
+        fd, tmp_name = tempfile.mkstemp(dir=item.host.parent, prefix=".refresh-")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            Path(tmp_name).chmod(0o600)
+            Path(tmp_name).replace(item.host)
+        except OSError:
+            Path(tmp_name).unlink(missing_ok=True)
+            raise
+        item.original = data
+
+
 def _build_agent_env(
     *,
     root: Path,
@@ -521,6 +838,8 @@ def _build_agent_env(
     isolated_home: Path | None,
     eval_values: dict[str, str],
     docker_network: str | None,
+    provider: str,
+    sandboxed: bool = False,
 ) -> tuple[dict[str, str], list[str]]:
     """Build the agent environment and the names to forward into a sandbox.
 
@@ -530,14 +849,24 @@ def _build_agent_env(
         feedback_file: Repair feedback file.
         isolated_home: Temporary ``HOME`` for ``home`` isolation, else None.
         eval_values: ``EVAL_*`` provenance values for the agent.
-        docker_network: Sandbox network mode, or None when not sandboxed.
+        docker_network: Container network mode, or None without Docker.
+        provider: Model provider; only its credential variables are passed on.
+        sandboxed: True for bubblewrap, which gets a short list of host
+            variables instead of the whole environment.
 
     Returns:
         ``(env, forward_names)``. Agent credentials are forwarded only when the
-        sandbox has a network; with ``none`` they would be useless, so they stay
-        out and a warning explains why API-backed agents will fail.
+        container has a network; with ``none`` they would be useless, so they
+        stay out and a warning explains why API-backed agents will fail.
     """
+    agent_env = PROVIDER_ENV.get(provider.lower(), ())
     env = dict(os.environ)
+    if sandboxed:
+        env = {
+            name: value
+            for name, value in env.items()
+            if name in SANDBOX_ENV_NAMES or name.startswith("LC_") or name in agent_env
+        }
     venv_bin = root / ".venv" / "bin"
     if venv_bin.is_dir():
         env["PATH"] = f"{venv_bin}{os.pathsep}{env.get('PATH', '')}"
@@ -558,7 +887,7 @@ def _build_agent_env(
             file=sys.stderr,
         )
     elif docker_network is not None:
-        forward += [name for name in DOCKER_AGENT_ENV if name in env]
+        forward += [name for name in agent_env if name in env]
     return env, forward
 
 
@@ -593,25 +922,38 @@ def _usage_line(raw: str) -> tuple[float | None, list[int], int | None] | None:
         return None, counts, cached
     if isinstance(cost, bool) or not isinstance(cost, (int, float)) or cost < 0:
         return None
-    # A NaN or infinite cost is not a real amount: count the call as unknown.
-    return (float(cost) if math.isfinite(cost) else None), counts, cached
+    # NaN, infinity, or a huge int is not a real amount: count it as unknown.
+    return (float(cost) if cost <= sys.float_info.max else None), counts, cached
 
 
-def summarize_usage(usage_file: Path) -> dict[str, object] | None:
-    """Sum the per-call usage lines an agent wrote during one trial.
+def _is_caps_line(raw: str) -> bool:
+    """Whether ``raw`` is the adapter's ``{"caps": ...}`` line, not a call."""
+    try:
+        line: object = json.loads(raw)
+    except ValueError:
+        return False
+    return isinstance(line, dict) and set(line) == {"caps"}
 
-    Lines that are not valid usage objects are skipped. ``cost_usd`` is null
-    when any counted call had an unknown cost, because a partial sum would
-    understate spend. ``cached_input_tokens`` sums the calls that reported it
-    and is left out when none did.
+
+def _usage_lines(usage_file: Path) -> list[str]:
+    """Return the usage file's lines, or none when it is missing."""
+    if not usage_file.is_file():
+        return []
+    # Undecodable bytes only spoil their own line, never the whole summary.
+    return usage_file.read_text(encoding="utf-8", errors="replace").splitlines()
+
+
+def builder_caps(usage_file: Path) -> dict[str, object]:
+    """Return the turn and tool caps the builder adapter reported, if any.
+
+    The adapter writes its ``{"caps": ...}`` line before it starts the model,
+    so the first valid value of each cap is kept.
 
     Args:
-        usage_file: JSONL file named by ``POLYGLOT_USAGE_FILE``.
+        usage_file: Trial usage JSONL file.
 
     Returns:
-        ``{"cost_usd", "input_tokens", "output_tokens", "duration_ms",
-        "calls"}`` plus ``cached_input_tokens`` when a call reported it, or
-        None when the file is missing or holds no valid line.
+        Any of ``max_turns`` and ``allowed_tools``; empty without caps.
 
     Raises:
         None.
@@ -622,39 +964,108 @@ def summarize_usage(usage_file: Path) -> dict[str, object] | None:
     Space complexity:
         O(N) for the file text.
     """
-    if not usage_file.is_file():
-        return None
+    found: dict[str, object] = {}
+    for raw in _usage_lines(usage_file):
+        try:
+            line: object = json.loads(raw)
+        except ValueError:
+            continue
+        caps = line.get("caps") if isinstance(line, dict) else None
+        if not isinstance(caps, dict):
+            continue
+        turns, tools = caps.get("max_turns"), caps.get("allowed_tools")
+        if isinstance(turns, int) and not isinstance(turns, bool) and turns > 0:
+            found.setdefault("max_turns", turns)
+        if isinstance(tools, str) and tools:
+            found.setdefault("allowed_tools", tools)
+    return found
+
+
+def summarize_usage(
+    usage_file: Path, *, skip_lines: int = 0
+) -> dict[str, object] | None:
+    """Sum the per-call usage lines an agent wrote during one trial.
+
+    Any other non-empty line (cut off, or not a usage object) counts as a
+    call of unknown cost and adds no tokens; blank and caps lines are not
+    calls. ``cost_usd`` is null
+    when any counted call had an unknown cost, because a partial sum would
+    understate spend; ``known_cost_usd`` and ``unknown_cost_calls`` then keep
+    what is known for the spend ledger. ``cached_input_tokens`` sums the calls
+    that reported it and is left out when none did.
+
+    Args:
+        usage_file: JSONL file named by ``POLYGLOT_USAGE_FILE``.
+        skip_lines: Lines to leave out, so one attempt can be summed alone.
+
+    Returns:
+        ``{"cost_usd", "input_tokens", "output_tokens", "duration_ms",
+        "calls"}`` plus ``cached_input_tokens`` when a call reported it, or
+        None when the file is missing or records no call.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(N), where N is the file size.
+
+    Space complexity:
+        O(N) for the file text.
+    """
     totals = [0] * len(USAGE_COUNT_KEYS)
-    cost_total: float | None = 0.0
+    known_total = 0.0
+    unknown_calls = 0
     cached_total: int | None = None
     calls = 0
-    # Undecodable bytes only spoil their own line, never the whole summary.
-    text = usage_file.read_text(encoding="utf-8", errors="replace")
-    for raw in text.splitlines():
-        parsed = _usage_line(raw) if raw.strip() else None
+    for raw in _usage_lines(usage_file)[skip_lines:]:
+        if not raw.strip() or _is_caps_line(raw):
+            continue
+        calls += 1
+        parsed = _usage_line(raw)
         if parsed is None:
+            unknown_calls += 1
             continue
         cost, counts, cached = parsed
-        calls += 1
         if cached is not None:
             cached_total = (cached_total or 0) + cached
         totals = [a + b for a, b in zip(totals, counts, strict=True)]
-        # One unknown cost makes the trial's total unknown.
-        cost_total = None if cost is None or cost_total is None else cost_total + cost
+        if cost is None:
+            unknown_calls += 1
+        else:
+            known_total += cost
     if calls == 0:
         return None
     summary: dict[str, object] = {
-        "cost_usd": None if cost_total is None else round(cost_total, 6),
+        # One unknown cost makes the trial's total unknown.
+        "cost_usd": None if unknown_calls else round(known_total, 6),
         **dict(zip(USAGE_COUNT_KEYS, totals, strict=True)),
         "calls": calls,
     }
     if cached_total is not None:
         summary[CACHED_INPUT_KEY] = cached_total
+    if unknown_calls:
+        summary["known_cost_usd"] = round(known_total, 6)
+        summary["unknown_cost_calls"] = unknown_calls
     return summary
 
 
+def _collect_usage(agent_usage: Path, usage_file: Path) -> None:
+    """Move one attempt's usage lines into the file no builder can reach.
+
+    The builder runs beside its adapter and can rewrite the file the adapter
+    writes, so each attempt gets that file empty and the totals live here.
+    """
+    if not agent_usage.is_file():
+        return
+    text = agent_usage.read_text(encoding="utf-8", errors="replace")
+    if text:
+        with usage_file.open("a", encoding="utf-8") as handle:
+            handle.write(text if text.endswith("\n") else f"{text}\n")
+    agent_usage.write_text("", encoding="utf-8")
+
+
 def record_timed_out_call(usage_file: Path, timeout_seconds: int) -> None:
-    """Append an unknown-cost usage line for an agent call killed by timeout.
+    """Append an unknown-cost line for a call killed by timeout or Ctrl-C.
 
     The killed agent never wrote its own line, but the model may still have
     billed for the call, so the trial's cost must read as unknown, not low.
@@ -682,10 +1093,18 @@ def record_timed_out_call(usage_file: Path, timeout_seconds: int) -> None:
         "duration_ms": timeout_seconds * 1000,
     }
     # Start on a fresh line if the killed agent left a half-written one.
-    text = usage_file.read_text(encoding="utf-8") if usage_file.is_file() else ""
+    text = (
+        usage_file.read_text(encoding="utf-8", errors="replace")
+        if usage_file.is_file()
+        else ""
+    )
     lead = "\n" if text and not text.endswith("\n") else ""
     with usage_file.open("a", encoding="utf-8") as fh:
         fh.write(lead + json.dumps(line) + "\n")
+
+
+class AgentLaunchError(RuntimeError):
+    """The agent program could not be started (missing binary, no permission)."""
 
 
 class TrialCrashedError(RuntimeError):
@@ -694,12 +1113,299 @@ class TrialCrashedError(RuntimeError):
     The message is the original error's message. ``usage`` holds the spend
     summed from the usage file before the trial directory was deleted (None
     when no call wrote a usage line), so callers can still record it.
+    ``launch_error`` is True when the builder never reached a model (it could
+    not start, or exited on attempt 0 without output; see
+    ``is_launch_failure``): every later trial would fail the same way.
+    ``budget_stop`` is True when a repair attempt was not started because it
+    could take campaign spend past the cap.
     """
 
-    def __init__(self, message: str, *, usage: dict[str, object] | None) -> None:
-        """Store the original ``message`` and the crashed trial's ``usage``."""
+    def __init__(
+        self,
+        message: str,
+        *,
+        usage: dict[str, object] | None,
+        launch_error: bool = False,
+        budget_stop: bool = False,
+    ) -> None:
+        """Store ``message``, the trial's ``usage``, and why it stopped."""
         super().__init__(message)
         self.usage = usage
+        self.launch_error = launch_error
+        self.budget_stop = budget_stop
+
+
+class TrialInterruptedError(KeyboardInterrupt):
+    """Ctrl-C during a trial; ``usage`` holds the spend so far, or None."""
+
+    def __init__(self, *, usage: dict[str, object] | None) -> None:
+        """Keep the trial's ``usage`` for the spend ledger."""
+        super().__init__("trial interrupted")
+        self.usage = usage
+
+
+def trial_spend(usage_file: Path, unknown_call_usd: float) -> float:
+    """Return a trial's spend so far, charging each unknown-cost call a ceiling.
+
+    Args:
+        usage_file: Trial usage JSONL file.
+        unknown_call_usd: Charge for a call whose cost is unknown.
+
+    Returns:
+        Known costs plus ``unknown_call_usd`` per call of unknown cost; 0.0
+        when the file is missing.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(N) for file size N.
+
+    Space complexity:
+        O(N).
+    """
+    if not usage_file.is_file():
+        return 0.0
+    total = 0.0
+    text = usage_file.read_text(encoding="utf-8", errors="replace")
+    for raw in text.splitlines():
+        parsed = _usage_line(raw) if raw.strip() else None
+        if parsed is not None:
+            cost = parsed[0]
+            total += unknown_call_usd if cost is None else cost
+    return total
+
+
+def _check_repair_budget(
+    *,
+    attempt: int,
+    label: str,
+    usage_file: Path,
+    remaining_usd: float | None,
+    reserve_usd: float,
+) -> None:
+    """Refuse a repair attempt whose cost could pass the campaign cap.
+
+    Args:
+        attempt: Zero-based attempt about to start; attempt 0 is never
+            refused here (the suite checked it before the trial).
+        label: Trial label for the message.
+        usage_file: Trial usage JSONL file.
+        remaining_usd: Campaign budget left when the trial started, or None
+            for no cap.
+        reserve_usd: Worst-case cost of one more attempt.
+
+    Returns:
+        None.
+
+    Raises:
+        TrialCrashedError: With ``budget_stop=True`` when the trial's spend
+            plus ``reserve_usd`` would pass ``remaining_usd``.
+
+    Time complexity:
+        O(N) for usage file size N.
+
+    Space complexity:
+        O(N).
+    """
+    if attempt == 0 or remaining_usd is None:
+        return
+    spent = trial_spend(usage_file, reserve_usd)
+    # Written to fail closed: a NaN anywhere stops the repair.
+    if not spent + reserve_usd <= remaining_usd + 1e-9:
+        msg = (
+            f"budget reached: {label} has spent ${spent:.2f}; repair attempt "
+            f"{attempt} (up to ${reserve_usd:.2f}) could pass the "
+            f"${remaining_usd:.2f} left in the campaign, so it was not started "
+            "and the trial was not graded"
+        )
+        raise TrialCrashedError(
+            msg, usage=summarize_usage(usage_file), budget_stop=True
+        )
+
+
+def is_launch_failure(
+    *,
+    exit_code: int | None,
+    timed_out: bool,
+    workspace_changed: bool,
+    usage: dict[str, object] | None,
+) -> bool:
+    """Return whether an attempt-0 agent run failed before reaching a model.
+
+    A launch failure (missing script, bad interpreter, no login) exits non-zero
+    without editing the workspace and without any model output or spend. A
+    timeout, an edit, an output token, or a positive cost is a real model
+    attempt and goes on into the repair loop instead.
+
+    Args:
+        exit_code: Agent exit code, or None when it was killed.
+        timed_out: Whether the attempt hit its wall-clock limit.
+        workspace_changed: Whether any workspace file changed in the attempt.
+        usage: ``summarize_usage`` result for the trial so far, or None.
+
+    Returns:
+        True only for a non-zero exit with no edit, no output tokens, and a
+        cost that is zero or unknown.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(1).
+
+    Space complexity:
+        O(1).
+    """
+    if timed_out or exit_code in (None, 0) or workspace_changed:
+        return False
+    if usage is None:
+        return True
+    output = usage.get("output_tokens")
+    cost = usage.get("cost_usd")
+    no_output = isinstance(output, int) and output == 0
+    return no_output and (cost is None or cost == 0)
+
+
+def workspace_snapshot(workspace: Path) -> dict[str, str]:
+    """Fingerprint every entry under ``workspace`` without following links.
+
+    Args:
+        workspace: Trial workspace.
+
+    Returns:
+        ``{hex of the relative path: fingerprint}``: a regular file's
+        SHA-256, a symlink's target, ``"dir"``, or ``"special"`` for a FIFO,
+        socket, or device (never opened).
+
+    Raises:
+        OSError: If an entry cannot be read.
+
+    Time complexity:
+        O(B) for B bytes under the workspace (linked folders are not walked).
+
+    Space complexity:
+        O(N) for N entries.
+    """
+    snapshot: dict[str, str] = {}
+    for dirpath, dirnames, filenames in os.walk(workspace):
+        base = Path(dirpath)
+        for name in [*dirnames, *filenames]:
+            item = base / name
+            key = os.fsencode(item.relative_to(workspace)).hex()
+            if item.is_symlink():
+                snapshot[key] = "link:" + os.fsencode(os.readlink(item)).hex()
+            elif item.is_dir():
+                snapshot[key] = "dir"
+            elif item.is_file():
+                snapshot[key] = hashlib.sha256(item.read_bytes()).hexdigest()
+            else:
+                # Never open a FIFO or device: reading it could block forever.
+                snapshot[key] = "special"
+    return snapshot
+
+
+NO_SPEND: dict[str, object] = {
+    "cost_usd": 0.0,
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "duration_ms": 0,
+    "calls": 0,
+}
+
+
+def _launch_crash(
+    label: str, program: str, reason: str, usage_file: Path, *, found: bool
+) -> TrialCrashedError:
+    """Return the error for a builder that never reached a model.
+
+    When the program is not even ``found``, nothing can have been spent.
+    """
+    msg = (
+        f"error: builder launch failed on {label}: {reason}. Check that the "
+        f"agent command starts ({program}) and is logged in; nothing was graded."
+    )
+    usage = summarize_usage(usage_file)
+    if usage is None and not found:
+        usage = dict(NO_SPEND)
+    return TrialCrashedError(msg, usage=usage, launch_error=True)
+
+
+def _run_agent_attempt(
+    cmd: list[str],
+    *,
+    label: str,
+    program: str,
+    found: bool,
+    workspace: Path,
+    env: dict[str, str],
+    timeout_seconds: int,
+    container_name: str | None,
+    usage_file: Path,
+    agent_usage: Path,
+    staged: list[StagedCredential],
+) -> None:
+    """Run one agent attempt and stop the trial if it never reached a model.
+
+    Args:
+        cmd: Full command, sandbox wrapper included.
+        label: ``"attempt N of <task> <arm>"``, for the error message.
+        program: The agent command before any sandbox wrapper, for the error.
+        found: Whether the agent program exists (always True under Docker).
+        workspace: Trial workspace (the agent's working directory).
+        env: Agent environment.
+        timeout_seconds: Wall-clock limit for the attempt.
+        container_name: Docker container to kill on timeout, or None.
+        usage_file: Trial usage JSONL file, out of the agent's reach.
+        agent_usage: Empty usage file the agent writes this attempt.
+        staged: Credentials staged into the sandbox home.
+
+    Returns:
+        None.
+
+    Raises:
+        TrialCrashedError: With ``launch_error=True`` if the agent cannot be
+            started, or if the attempt is a launch failure.
+        KeyboardInterrupt: If interrupted; the call is first logged with an
+            unknown cost.
+
+    Time complexity:
+        O(T + B) for agent run time T and workspace size B.
+
+    Space complexity:
+        O(N) for the workspace snapshot of N entries.
+    """
+    before = workspace_snapshot(workspace)
+    earlier_lines = len(_usage_lines(usage_file))
+    try:
+        try:
+            exit_code, timed_out = _invoke_agent(
+                cmd,
+                workspace=workspace,
+                env=env,
+                timeout_seconds=timeout_seconds,
+                container_name=container_name,
+            )
+        finally:
+            _collect_usage(agent_usage, usage_file)
+    except AgentLaunchError as exc:
+        raise _launch_crash(label, program, str(exc), usage_file, found=found) from exc
+    except KeyboardInterrupt:
+        record_timed_out_call(usage_file, 0)
+        raise
+    return_refreshed_credentials(staged)
+    if timed_out:
+        record_timed_out_call(usage_file, timeout_seconds)
+    if is_launch_failure(
+        exit_code=exit_code,
+        timed_out=timed_out,
+        workspace_changed=workspace_snapshot(workspace) != before,
+        usage=summarize_usage(usage_file, skip_lines=earlier_lines),
+    ):
+        reason = (
+            f"exit {exit_code} with no workspace edit, no model output, and no spend"
+        )
+        raise _launch_crash(label, program, reason, usage_file, found=found)
 
 
 @contextlib.contextmanager
@@ -714,6 +1420,7 @@ def _carry_usage_on_crash(usage_file: Path) -> Iterator[None]:
 
     Raises:
         TrialCrashedError: Wrapping any ``Exception`` raised inside the block.
+        TrialInterruptedError: Wrapping a ``KeyboardInterrupt``.
 
     Time complexity:
         O(N) on error, where N is the usage file size; O(1) otherwise.
@@ -725,6 +1432,8 @@ def _carry_usage_on_crash(usage_file: Path) -> Iterator[None]:
         yield
     except TrialCrashedError:
         raise
+    except KeyboardInterrupt as exc:
+        raise TrialInterruptedError(usage=summarize_usage(usage_file)) from exc
     except Exception as exc:
         raise TrialCrashedError(str(exc), usage=summarize_usage(usage_file)) from exc
 
@@ -761,7 +1470,8 @@ def keep_workspace_copy(workspace: Path, dest: Path) -> None:
 
     Symlinks (such as a shared ``node_modules``) are copied as links, and
     build output and tool caches (``target/``, ``__pycache__/``, ...) are left
-    out because they are not part of the submission.
+    out because they are not part of the submission. The copy is built in a
+    temporary sibling folder and renamed, so ``dest`` is complete or absent.
 
     Args:
         workspace: Trial workspace after the last agent attempt.
@@ -772,6 +1482,7 @@ def keep_workspace_copy(workspace: Path, dest: Path) -> None:
 
     Raises:
         FileExistsError: If ``dest`` already exists.
+        OSError: If a file cannot be copied.
 
     Time complexity:
         O(B), where B is the copied byte size.
@@ -783,7 +1494,44 @@ def keep_workspace_copy(workspace: Path, dest: Path) -> None:
         msg = f"error: keep-workspace destination already exists: {dest}"
         raise FileExistsError(msg)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(workspace, dest, symlinks=True, ignore=_ignore_build_dirs)
+    with tempfile.TemporaryDirectory(prefix=".tmp-", dir=dest.parent) as staging:
+        staged = Path(staging) / dest.name
+        shutil.copytree(workspace, staged, symlinks=True, ignore=_ignore_build_dirs)
+        staged.rename(dest)
+
+
+def _sandbox_for(isolation: str, docker_image: str | None) -> str | None:
+    """Validate ``isolation``; return the ``bwrap`` path when it is used.
+
+    Raises:
+        ValueError: If ``isolation`` is not a known mode.
+        SandboxUnavailableError: If ``sandbox`` cannot run on this host.
+    """
+    if isolation not in ISOLATION_CHOICES:
+        msg = f"isolation must be one of {', '.join(ISOLATION_CHOICES)}: {isolation}"
+        raise ValueError(msg)
+    if isolation == SANDBOX_ISOLATION and not docker_image:
+        return require_sandbox()
+    return None
+
+
+def _prepare_sandbox_home(
+    env: dict[str, str], sandbox_home: Path, *, provider: str, enabled: bool
+) -> list[StagedCredential]:
+    """Point the agent at its sandbox home and copy its login file in.
+
+    Returns:
+        The staged login files (empty when ``enabled`` is False).
+    """
+    if not enabled:
+        return []
+    staged = stage_agent_credentials(sandbox_home, dict(os.environ), provider)
+    claude_dir = sandbox_home / ".claude"
+    claude_dir.mkdir(mode=0o700, exist_ok=True)
+    env["CLAUDE_CONFIG_DIR"] = str(claude_dir)
+    # S108: /tmp inside the sandbox is a fresh, private tmpfs.
+    env["TMPDIR"] = "/tmp"  # noqa: S108
+    return staged
 
 
 def run_single_trial(
@@ -794,7 +1542,7 @@ def run_single_trial(
     model_id: str,
     provider: str,
     cohort: str = "small-fast",
-    temperature: float = 0.0,
+    temperature: float | None = None,
     max_output_tokens: int = 4096,
     seed: int | None = 0,
     pair_id: str | None = None,
@@ -805,6 +1553,9 @@ def run_single_trial(
     isolation: str = "home",
     effort: str = DEFAULT_EFFORT,
     keep_workspace: Path | None = None,
+    baseline_gates_mode: str = "full",
+    budget_remaining_usd: float | None = None,
+    repair_reserve_usd: float = DEFAULT_REPAIR_RESERVE_USD,
     root: Path = ROOT,
 ) -> dict[str, object]:
     """Execute one isolated trial (1 initial attempt + up to ``max_repairs``).
@@ -815,11 +1566,13 @@ def run_single_trial(
         agent_cmd: Command template executed in the workspace; receives
             ``EVAL_PROMPT_FILE``, ``EVAL_FEEDBACK_FILE``, ``EVAL_ATTEMPT``,
             ``EVAL_EFFORT``, ``POLYGLOT_USAGE_FILE``, and isolated ``HOME`` /
-            ``XDG_CONFIG_HOME`` / ``CODEX_HOME``.
+            ``XDG_CONFIG_HOME`` / ``CODEX_HOME``. Its placeholders are listed
+            in ``_format_agent_command``; ``{model}`` is ``model_id``.
         model_id: Model identifier for provenance.
         provider: Model provider for provenance.
         cohort: Model size cohort.
-        temperature: Sampling temperature.
+        temperature: Sampling temperature the agent applies, or None when it
+            is not controlled (recorded as null, no ``EVAL_TEMPERATURE``).
         max_output_tokens: Output token budget.
         seed: Optional seed.
         pair_id: Optional ``<task>:seed-<n>`` key shared by paired arms.
@@ -827,11 +1580,19 @@ def run_single_trial(
         agent_timeout_seconds: Wall-clock limit for each agent attempt.
         docker_image: Optional sandbox image.
         docker_network: Sandbox network mode.
-        isolation: ``home`` or ``cli-native`` (``docker`` when sandboxed).
+        isolation: ``sandbox`` (bubblewrap hides the repo, home, and temp
+            dirs), ``home``, or ``cli-native``; recorded as ``docker`` when
+            ``docker_image`` is set. The record's ``host_repo_access`` is
+            True for ``home`` and ``cli-native``.
         effort: Builder reasoning effort, exported as ``EVAL_EFFORT`` and the
             ``{effort}`` template placeholder.
         keep_workspace: Optional directory that receives a copy of the final
             workspace; it must not exist yet.
+        budget_remaining_usd: Campaign budget left when the trial starts, or
+            None for no cap. Before each repair attempt the trial's spend so
+            far plus ``repair_reserve_usd`` must fit in it.
+        repair_reserve_usd: Worst-case cost of one repair attempt (also
+            charged for a call of unknown cost).
         root: Repository root directory.
 
     Returns:
@@ -840,12 +1601,18 @@ def run_single_trial(
         (null when the agent wrote no usage line).
 
     Raises:
-        ValueError: If ``max_repairs`` exceeds 3.
+        ValueError: If ``max_repairs`` exceeds 3 or ``isolation`` is unknown.
+        SandboxUnavailableError: If ``sandbox`` isolation cannot run here.
         TrialCrashedError: If anything fails after the trial directory exists,
             for example grader-owned files changing during an agent attempt, a
             grader error, or a schema-invalid record. It is a ``RuntimeError``
             that keeps the original message and carries the trial's ``usage``.
-            A failed ``keep_workspace`` copy only prints a warning.
+            It has ``launch_error=True``, with no record and no repair
+            attempt, when the agent cannot start or attempt 0 fails before
+            reaching a model (``is_launch_failure``). It has
+            ``budget_stop=True``, with no record, when a repair attempt could
+            pass ``budget_remaining_usd`` and was not started. A failed
+            ``keep_workspace`` copy only prints a warning.
 
     Time complexity:
         O(R * T), where R <= 4 attempts and T is agent + grading runtime.
@@ -856,6 +1623,7 @@ def run_single_trial(
     if not (0 <= max_repairs <= MAX_REPAIRS):
         msg = f"max_repairs must be between 0 and {MAX_REPAIRS}, got {max_repairs}"
         raise ValueError(msg)
+    bwrap = _sandbox_for(isolation, docker_image)
 
     runner = _load_sibling("run-eval.py", root)
     grader = _load_sibling("grade-eval.py", root)
@@ -868,6 +1636,9 @@ def run_single_trial(
         # Outside the workspace, so usage lines are never graded or blinded.
         usage_file = tmp_root / "usage.jsonl"
         usage_file.write_text("", encoding="utf-8")
+        # The only usage file the agent gets; emptied after every attempt.
+        agent_usage = tmp_root / "agent-usage.jsonl"
+        agent_usage.write_text("", encoding="utf-8")
         # Entered last so it exits first: it reads the usage file before the
         # temporary directory, and the spend it holds, is deleted.
         stack.enter_context(_carry_usage_on_crash(usage_file))
@@ -879,37 +1650,63 @@ def run_single_trial(
         feedback_file.write_text("", encoding="utf-8")
 
         ctx = runner.provision_workspace(
-            task_id, arm, workspace, context_out=context_file, root=root
+            task_id,
+            arm,
+            workspace,
+            context_out=context_file,
+            baseline_gates_mode=baseline_gates_mode,
+            root=root,
         )
         loaded_files = [str(x) for x in ctx["loaded_files"]]
         instr_hash = str(ctx["instructions_sha256"])
         guarded_paths = _grader_owned_paths(root, task_dir)
         expected_digest = compute_integrity_digest(guarded_paths)
         recorded_isolation = "docker" if docker_image else isolation
+        # Fixed before the builder runs: a link it makes later is never mounted.
+        shared_mounts = external_symlink_targets(workspace)
         hidden_tokens = hidden_test_tokens(task_dir)
 
         env, docker_forward = _build_agent_env(
             root=root,
             workspace=workspace,
             feedback_file=feedback_file,
-            isolated_home=isolated_home if isolation == "home" else None,
+            isolated_home=(
+                isolated_home if isolation in {"home", SANDBOX_ISOLATION} else None
+            ),
             eval_values={
                 "EVAL_MODEL_ID": model_id,
                 "EVAL_PROVIDER": provider,
-                "EVAL_TEMPERATURE": str(temperature),
+                **(
+                    {"EVAL_TEMPERATURE": str(temperature)}
+                    if temperature is not None
+                    else {}
+                ),
                 "EVAL_MAX_OUTPUT_TOKENS": str(max_output_tokens),
                 **({"EVAL_SEED": str(seed)} if seed is not None else {}),
                 "EVAL_EFFORT": effort,
             },
             docker_network=docker_network if docker_image else None,
+            provider=provider,
+            sandboxed=bwrap is not None,
         )
-        env[USAGE_FILE_ENV] = str(usage_file)
+        env[USAGE_FILE_ENV] = str(agent_usage)
+        staged = _prepare_sandbox_home(
+            env, isolated_home, provider=provider, enabled=bwrap is not None
+        )
 
+        started = time.monotonic()
         initial_passed: int | None = None
         last_record: dict[str, object] = {}
         repairs_used = 0
 
         for attempt in range(max_repairs + 1):
+            _check_repair_budget(
+                attempt=attempt,
+                label=f"{task_id} {arm}",
+                usage_file=usage_file,
+                remaining_usd=budget_remaining_usd,
+                reserve_usd=repair_reserve_usd,
+            )
             env["EVAL_ATTEMPT"] = str(attempt)
             ws_arg = Path("/workspace") if docker_image else workspace
             prompt_arg = ws_arg / "PROMPT.md"
@@ -920,8 +1717,12 @@ def run_single_trial(
                 prompt=prompt_arg,
                 feedback=fb_arg,
                 attempt=attempt,
+                model=model_id,
                 effort=effort,
+                repo_root=root,
             )
+            program = shlex.join(cmd)
+            found = bool(docker_image) or shutil.which(cmd[0]) is not None
             container_name: str | None = None
             if docker_image:
                 container_name = f"polyglot-trial-{uuid.uuid4().hex[:12]}-a{attempt}"
@@ -933,19 +1734,34 @@ def run_single_trial(
                     attempt=attempt,
                     network=docker_network,
                     container_name=container_name,
-                    read_only_mounts=external_symlink_targets(workspace),
+                    read_only_mounts=shared_mounts,
                     forward_env=docker_forward,
-                    usage_file=usage_file,
+                    usage_file=agent_usage,
                 )
-            _exit_code, timed_out = _invoke_agent(
+            elif bwrap is not None:
+                cmd = build_bwrap_sandbox_cmd(
+                    bwrap,
+                    cmd,
+                    root=root,
+                    workspace=workspace,
+                    sandbox_home=isolated_home,
+                    writable_files=[agent_usage],
+                    read_only_files=[feedback_file],
+                    read_only_mounts=shared_mounts,
+                )
+            _run_agent_attempt(
                 cmd,
+                label=f"attempt {attempt} of {task_id} {arm}",
+                program=program,
+                found=found,
                 workspace=workspace,
                 env=env,
                 timeout_seconds=agent_timeout_seconds,
                 container_name=container_name,
+                usage_file=usage_file,
+                agent_usage=agent_usage,
+                staged=staged,
             )
-            if timed_out:
-                record_timed_out_call(usage_file, agent_timeout_seconds)
             _assert_grader_files_unchanged(
                 guarded_paths, expected_digest, attempt=attempt, task_id=task_id
             )
@@ -982,7 +1798,12 @@ def run_single_trial(
             )
 
         last_record["repair_iterations"] = repairs_used
+        last_record["wall_seconds"] = round(time.monotonic() - started, 3)
         last_record["usage"] = summarize_usage(usage_file)
+        last_record.update(builder_caps(usage_file))
+        if baseline_gates_mode != "full":
+            last_record["baseline_gates_mode"] = baseline_gates_mode
+        last_record["host_repo_access"] = recorded_isolation in UNCONTAINED_ISOLATION
         inv_errors = grader.validate_record_invariants(last_record)
         if inv_errors:
             msg = f"error: trial emitted schema-invalid record: {inv_errors}"
@@ -990,6 +1811,15 @@ def run_single_trial(
         if keep_workspace is not None:
             _keep_workspace_or_warn(workspace, keep_workspace)
         return last_record
+
+
+def _positive_int(text: str) -> int:
+    """Parse an argparse value that must be a whole number of at least 1."""
+    value = int(text)
+    if value < 1:
+        msg = f"must be at least 1, got {value}"
+        raise argparse.ArgumentTypeError(msg)
+    return value
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1011,7 +1841,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("small-fast", "mid-tier", "frontier-control"),
         default="small-fast",
     )
-    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--temperature", type=float, default=None)
     parser.add_argument("--max-output-tokens", type=int, default=4096)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--pair-id", default=None)
@@ -1027,13 +1857,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--isolation",
-        choices=("home", "cli-native"),
-        default="home",
-        help="home=temp HOME isolation; cli-native=rely on CLI --setting-sources flags",
+        choices=ISOLATION_CHOICES,
+        default=SANDBOX_ISOLATION,
+        help="sandbox (default)=bubblewrap hides the repo and home, keeps agent "
+        "login; "
+        "home=temp HOME only; cli-native=rely on CLI --setting-sources flags "
+        "(home and cli-native leave reference/ and hidden-tests/ readable)",
     )
     parser.add_argument(
         "--agent-timeout-seconds",
-        type=int,
+        type=_positive_int,
         default=DEFAULT_AGENT_TIMEOUT_S,
         help=f"wall-clock limit per agent attempt (default: {DEFAULT_AGENT_TIMEOUT_S})",
     )
@@ -1041,6 +1874,26 @@ def build_parser() -> argparse.ArgumentParser:
         "--effort",
         default=DEFAULT_EFFORT,
         help=f"builder reasoning effort as EVAL_EFFORT (default: {DEFAULT_EFFORT})",
+    )
+    parser.add_argument(
+        "--baseline-gates-mode",
+        choices=("full", "minimal"),
+        default="full",
+        help="what the baseline arms' GATES.md says (default: full)",
+    )
+    parser.add_argument(
+        "--max-repairs",
+        type=int,
+        choices=tuple(range(MAX_REPAIRS + 1)),
+        default=MAX_REPAIRS,
+        help=f"repair attempts after the first (default: {MAX_REPAIRS})",
+    )
+    parser.add_argument(
+        "--keep-workspace",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="copy the finished workspace to DIR (must not exist)",
     )
     parser.add_argument("--out", type=Path, help="JSONL file to append trial record")
     return parser
@@ -1050,6 +1903,9 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entry point for ``run-trial.py``."""
     parser = build_parser()
     args = parser.parse_args(argv)
+    if not (ROOT / "evals" / "tasks" / args.task / "task.json").is_file():
+        print(f"error: unknown task: {args.task}", file=sys.stderr)
+        return 2
     try:
         record = run_single_trial(
             args.task,
@@ -1067,12 +1923,19 @@ def main(argv: list[str] | None = None) -> int:
             isolation=args.isolation,
             agent_timeout_seconds=args.agent_timeout_seconds,
             effort=args.effort,
+            baseline_gates_mode=args.baseline_gates_mode,
+            max_repairs=args.max_repairs,
+            keep_workspace=args.keep_workspace,
             root=ROOT,
         )
     except TrialCrashedError as exc:
         # Show the spend so a crashed trial's cost is never invisible.
         print(f"{exc}\ncrashed trial usage: {json.dumps(exc.usage)}", file=sys.stderr)
         return 1
+    except (OSError, ValueError) as exc:
+        # Bad input found before any builder call (unknown task, say).
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         with args.out.open("a", encoding="utf-8") as fh:

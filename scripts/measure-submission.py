@@ -1,65 +1,163 @@
 """Measure the runtime cost of a graded submission for the uplift benchmark.
 
-Copies the submission, the task's locked scaffold files, and the grader-owned
-``bench/`` inputs into a temporary workdir, runs the optional ``build`` command,
-then runs each ``measure.commands`` entry ``repeats`` times. Every repeat runs in
-its own fresh helper process that reads ``RUSAGE_CHILDREN`` after the command
-exits, so peak memory from one repeat never leaks into the next. A repeat that
-crashes or times out makes the whole command ``FAILED`` with no timing fields,
-so a broken run can never look fast.
+Stages a temporary workdir from the task's ``scaffold/``, then only the
+submission's regular files named by ``required_files`` or ``source_globs``
+(never its symlinks, context bundle, or stray files such as
+``sitecustomize.py``), then the grader-owned ``bench/`` inputs and the locked
+scaffold files; a ``scaffold/node_modules`` is linked in. It runs the optional
+``build`` command, then each ``measure.commands`` entry ``repeats`` times.
+Every repeat runs in its own fresh helper process that reads
+``RUSAGE_CHILDREN`` after the command exits, so peak memory from one repeat
+never leaks into the next. A repeat that crashes, times out, or prints the
+same KPI name twice makes the whole command ``FAILED`` with no timing fields,
+so a broken or forged run can never look fast. Commands get an allowlisted
+environment with a throwaway ``HOME`` and ``TMPDIR``: no API key, token, or
+other host secret reaches the code under test.
+
+For a ``uses_gpu`` task the jail also gets the NVIDIA device nodes, and
+``nvidia-smi`` is sampled for the command's own processes: ``gpu_mem_mib`` is
+their peak memory and ``gpu_time_ms`` the time their kernels were running,
+estimated from per-process utilisation and summed over devices. It is never
+wall-clock time; runs of a second or less are resolved only roughly.
 
 Usage:
     python3 scripts/measure-submission.py --task ID --submission DIR --arm ARM \\
-        --pair-id P --seed N --model-id M --out FILE
+        --pair-id P --seed N --model-id M --out FILE [--repeats-override N]
     python3 scripts/measure-submission.py --run-dir evals/results/<run-name>
 
 A crash while measuring one submission (or a kept workspace that is missing)
 is written as ``FAILED`` records, so a run-directory loop never stops early
 and never drops a submission. A ``--run-dir`` rerun skips every trial (model,
 pair, arm) that already has a row in the output file, so it never duplicates
-rows and only measures trials added since; delete a trial's rows to measure
-it again.
+rows and only measures trials added since. ``--run-dir --overwrite`` measures
+every trial again and replaces the output file with the new rows, written in
+one atomic step once all trials are measured. Kept workspaces are read from
+``workspaces/<model>/<task>/<pair>/<arm>/`` (``scripts/uplift-paths.py``), or
+the older ``workspaces/<task>/<pair>/<arm>/`` when only that exists.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib.util
 import json
 import math
 import os
 import re
+import secrets
 import shutil
 import signal
+import stat
 import statistics
 import subprocess
 import sys
 import tempfile
 import threading
-from pathlib import Path
+import time
+from pathlib import Path, PurePosixPath
+from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_sibling(name: str) -> ModuleType:
+    """Import a sibling script whose file name may contain hyphens."""
+    path = Path(__file__).resolve().with_name(name)
+    stem = "polyglot_" + path.stem.replace("-", "_")
+    spec = importlib.util.spec_from_file_location(stem, path)
+    if spec is None or spec.loader is None:
+        msg = f"cannot load {path}"
+        raise RuntimeError(msg)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_jail = _load_sibling("jail.py")
+_grader = _load_sibling("grade-eval.py")
 EVALS_DIR = ROOT / "evals" / "tasks"
 DEFAULT_BUILD_TIMEOUT = 600
 GPU_SAMPLE_SECONDS = 0.2
+GPU_DEVICE_DIR = Path("/dev")
 KPI_PATTERN = re.compile(r"^KPI (\S+) (\S+) (\S+)\s*$")
+# The only host variables a measured command sees: locale, the tool search
+# path, and toolchain and GPU locations. Everything else (API keys, tokens,
+# cloud credentials, POLYGLOT_* harness values) is dropped.
+ENV_ALLOWLIST = (
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "CC",
+    "CXX",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "GOROOT",
+    "JAVA_HOME",
+    "DOTNET_ROOT",
+    "LD_LIBRARY_PATH",
+    "CUDA_HOME",
+    "CUDA_PATH",
+    "CUDA_VISIBLE_DEVICES",
+    "NVIDIA_VISIBLE_DEVICES",
+)
+# Toolchain homes that default to the real ``HOME``, which commands do not get.
+HOME_TOOLCHAINS = (("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo"))
+PROC = Path("/proc")
 GPU_QUERY = [
     "nvidia-smi",
     "--query-compute-apps=pid,used_gpu_memory",
     "--format=csv,noheader,nounits",
 ]
+GPU_UTIL_QUERY = ["nvidia-smi", "pmon", "-c", "1", "-s", "u"]
 
-# Runs inside a fresh interpreter: start the command, wait, report rusage.
+# Runs inside a fresh interpreter: start the command, wait, report rusage. It
+# hides itself from the command and signs its report with a token read from
+# standard input, so the command can neither read nor fake the report.
 HELPER_CODE = """
-import json, resource, subprocess, sys, time
+import ctypes, json, os, resource, signal, subprocess, sys, time
 cmd, cwd = sys.argv[1], sys.argv[2]
+token = sys.stdin.read()
+if sys.platform == "linux":
+    libc = ctypes.CDLL(None)
+    libc.prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE off
+    libc.prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER: orphans come back here
 start = time.perf_counter()
 proc = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True,
-                      errors="replace")
+                      errors="replace", stdin=subprocess.DEVNULL)
 wall = time.perf_counter() - start
+
+
+def parent_of(pid):
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as stat:
+            return int(stat.read().rsplit(b")", 1)[1].split()[1])
+    except OSError:
+        return None
+
+
+# Wait for every descendant, ending those still running: CPU time and memory
+# are only counted for processes that have been waited for.
+while sys.platform == "linux":
+    try:
+        reaped, _ = os.waitpid(-1, os.WNOHANG)
+    except ChildProcessError:
+        break
+    if reaped == 0:
+        for entry in os.listdir("/proc"):
+            if entry.isdigit() and parent_of(entry) == os.getpid():
+                try:
+                    os.kill(int(entry), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        time.sleep(0.001)
 ru = resource.getrusage(resource.RUSAGE_CHILDREN)
-print(json.dumps({"exit": proc.returncode, "wall": wall,
-                  "cpu": ru.ru_utime + ru.ru_stime, "rss": ru.ru_maxrss,
+# KiB: macOS reports ru_maxrss in bytes, Linux and the BSDs in KiB.
+rss = ru.ru_maxrss / 1024.0 if sys.platform == "darwin" else float(ru.ru_maxrss)
+print(json.dumps({"token": token, "exit": proc.returncode, "wall": wall,
+                  "cpu": ru.ru_utime + ru.ru_stime, "rss": rss,
                   "stdout": proc.stdout, "stderr": proc.stderr[-2000:]}))
 """
 
@@ -92,6 +190,8 @@ def summarize(values: list[float]) -> dict[str, float]:
 def process_tree(root_pid: int) -> set[int]:
     """List a process and all of its descendants using ``/proc``.
 
+    Without ``/proc`` (macOS) only ``root_pid`` can be named.
+
     Args:
         root_pid: Process id at the top of the tree.
 
@@ -107,8 +207,10 @@ def process_tree(root_pid: int) -> set[int]:
     Space complexity:
         O(P) for the parent map.
     """
+    if not PROC.is_dir():
+        return {root_pid}
     children: dict[int, list[int]] = {}
-    for entry in Path("/proc").iterdir():
+    for entry in PROC.iterdir():
         if not entry.name.isdigit():
             continue
         try:
@@ -161,13 +263,71 @@ def query_gpu_processes() -> dict[int, int] | None:
     return usage
 
 
-def _sample_gpu(root_pid: int, stop: threading.Event, peak: list[float]) -> None:
-    """Sample GPU memory for a process tree until ``stop`` is set.
+def query_gpu_utilization() -> dict[int, int] | None:
+    """Read how busy each process kept the GPUs from ``nvidia-smi pmon``.
+
+    Args:
+        None.
+
+    Returns:
+        Mapping of pid to percent of the last sampling period its kernels ran,
+        summed over devices, or ``None`` when ``pmon`` cannot be read.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(G) for G GPU processes.
+
+    Space complexity:
+        O(G).
+    """
+    try:
+        out = subprocess.run(  # noqa: S603
+            GPU_UTIL_QUERY, capture_output=True, text=True, timeout=10, check=False
+        )
+    except OSError, subprocess.SubprocessError:
+        return None
+    columns: list[str] = []
+    busy: dict[int, int] = {}
+    for line in out.stdout.splitlines():
+        if line.startswith("#"):
+            # The first comment line names the columns, which vary by driver.
+            columns = columns or line.lstrip("#").split()
+            continue
+        row = dict(zip(columns, line.split(), strict=False))
+        pid, percent = row.get("pid", ""), row.get("sm", "")
+        if pid.isdigit() and percent.isdigit():
+            busy[int(pid)] = busy.get(int(pid), 0) + min(int(percent), 100)
+    if out.returncode != 0 or not {"pid", "sm"} <= set(columns):
+        return None
+    return busy
+
+
+class _GpuUsage:
+    """GPU use seen for one process tree."""
+
+    def __init__(self) -> None:
+        self.peak_mib = 0.0
+        self.samples = 0
+        self.busy_ms = 0.0
+        self.busy_complete = True
+
+    def memory(self) -> float | None:
+        return self.peak_mib if self.samples else None
+
+    def time_ms(self) -> float | None:
+        # A total with a gap in it would read as less GPU work than was done.
+        return self.busy_ms if self.samples and self.busy_complete else None
+
+
+def _sample_gpu(root_pid: int, stop: threading.Event, usage: _GpuUsage) -> None:
+    """Sample GPU memory and busy time for a process tree until ``stop`` is set.
 
     Args:
         root_pid: Helper process id whose tree is watched.
         stop: Event that ends sampling.
-        peak: Two-item list: max MiB seen, and count of successful samples.
+        usage: Totals updated in place.
 
     Returns:
         None.
@@ -181,16 +341,61 @@ def _sample_gpu(root_pid: int, stop: threading.Event, peak: list[float]) -> None
     Space complexity:
         O(P).
     """
+    previous = time.monotonic()
     while True:
-        usage = query_gpu_processes()
-        if usage is None:
+        memory = query_gpu_processes()
+        if memory is None:
+            usage.busy_complete = False
             return
+        busy = query_gpu_utilization()
         tree = process_tree(root_pid)
-        total = sum(mib for pid, mib in usage.items() if pid in tree)
-        peak[0] = max(peak[0], float(total))
-        peak[1] += 1.0
+        now = time.monotonic()
+        total = sum(mib for pid, mib in memory.items() if pid in tree)
+        usage.peak_mib = max(usage.peak_mib, float(total))
+        usage.samples += 1
+        if busy is None:
+            usage.busy_complete = False
+        else:
+            percent = sum(share for pid, share in busy.items() if pid in tree)
+            usage.busy_ms += (now - previous) * 1000 * percent / 100
+        previous = now
         if stop.wait(GPU_SAMPLE_SECONDS):
             return
+
+
+def measure_env(home: Path, tmpdir: Path) -> dict[str, str]:
+    """Build the allowlisted environment for measured commands.
+
+    Args:
+        home: Throwaway ``HOME`` for the commands.
+        tmpdir: Throwaway ``TMPDIR`` for the commands.
+
+    Returns:
+        ``ENV_ALLOWLIST`` variables from the host, the repo ``.venv/bin`` first
+        on ``PATH`` when present, ``HOME`` and ``TMPDIR``, and the host's
+        ``~/.rustup`` / ``~/.cargo`` as ``RUSTUP_HOME`` / ``CARGO_HOME`` when
+        unset but present (cargo cannot find its toolchain otherwise).
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(A) for the allowlist size A.
+
+    Space complexity:
+        O(A).
+    """
+    env = {name: os.environ[name] for name in ENV_ALLOWLIST if name in os.environ}
+    venv_bin = ROOT / ".venv" / "bin"
+    if venv_bin.is_dir():
+        env["PATH"] = f"{venv_bin}{os.pathsep}{env.get('PATH', os.defpath)}"
+    for name, folder in HOME_TOOLCHAINS:
+        default = Path.home() / folder
+        if name not in env and default.is_dir():
+            env[name] = str(default)
+    env["HOME"] = str(home)
+    env["TMPDIR"] = str(tmpdir)
+    return env
 
 
 def _kill_group(proc: subprocess.Popen[str]) -> None:
@@ -200,19 +405,29 @@ def _kill_group(proc: subprocess.Popen[str]) -> None:
 
 
 def run_once(
-    command: str, workdir: Path, timeout: float, *, sample_gpu: bool
+    command: str,
+    workdir: Path,
+    timeout: float,
+    *,
+    sample_gpu: bool,
+    env: dict[str, str] | None = None,
+    read_only: tuple[Path, ...] = (),
 ) -> dict[str, object]:
-    """Run one repeat of a command in a fresh helper process.
+    """Run one repeat of a command in a fresh, jailed helper process.
 
     Args:
         command: Shell command to run.
         workdir: Working directory for the command.
         timeout: Wall-clock limit in seconds.
-        sample_gpu: Whether to sample GPU memory while the command runs.
+        sample_gpu: Whether the command may use the GPU, and to sample it.
+        env: Environment for the helper and the command (see
+            ``measure_env``); None inherits this process's environment.
+        read_only: Shared folders the command may read.
 
     Returns:
         Dict with ``error`` (str or None) and, on success, ``wall``, ``cpu``,
-        ``rss``, ``stdout``, and ``gpu`` (MiB peak or None).
+        ``rss``, ``stdout``, ``gpu`` (MiB peak or None), and ``gpu_time_ms``
+        (busy milliseconds or None).
 
     Raises:
         None.
@@ -223,23 +438,37 @@ def run_once(
     Space complexity:
         O(O) for captured output O.
     """
+    command_env = dict(os.environ) if env is None else env
+    # The private HOME and TMPDIR sit next to the work folder.
+    private = [Path(env[n]) for n in ("HOME", "TMPDIR") if env and n in env]
+    argv = _jail.wrap(
+        [sys.executable, "-I", "-c", HELPER_CODE, command, str(workdir)],
+        root=ROOT,
+        env=command_env,
+        writable=[workdir, *private],
+        read_only=list(read_only),
+        devices=sorted(GPU_DEVICE_DIR.glob("nvidia*")) if sample_gpu else [],
+    )
+    token = secrets.token_hex(16)
     proc = subprocess.Popen(  # noqa: S603
-        [sys.executable, "-c", HELPER_CODE, command, str(workdir)],
+        argv,
+        env=env,
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
     )
     stop = threading.Event()
-    peak = [0.0, 0.0]
+    usage = _GpuUsage()
     sampler: threading.Thread | None = None
     if sample_gpu:
         sampler = threading.Thread(
-            target=_sample_gpu, args=(proc.pid, stop, peak), daemon=True
+            target=_sample_gpu, args=(proc.pid, stop, usage), daemon=True
         )
         sampler.start()
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
+        stdout, stderr = proc.communicate(input=token, timeout=timeout)
     except subprocess.TimeoutExpired:
         _kill_group(proc)
         proc.communicate()
@@ -250,18 +479,26 @@ def run_once(
             sampler.join(timeout=15)
     try:
         info = json.loads(stdout.strip().splitlines()[-1])
-    except ValueError, IndexError:
+        signed = proc.returncode == 0 and info.pop("token") == token
+    except ValueError, IndexError, KeyError, AttributeError, TypeError:
+        signed = False
+    if not signed:
         return {"error": f"measurement helper failed: {stderr.strip()[-300:]}"}
     if info["exit"] != 0:
         tail = str(info["stderr"]).strip()[-300:]
         return {"error": f"exit code {info['exit']}: {tail}"}
     info["error"] = None
-    info["gpu"] = peak[0] if peak[1] > 0 else None
+    info["gpu"] = usage.memory()
+    info["gpu_time_ms"] = usage.time_ms()
     return dict(info)
 
 
 def parse_kpis(stdout: str) -> dict[str, tuple[float, str]]:
-    """Parse ``KPI <name> <value> <unit>`` lines, keeping the last per name.
+    """Parse ``KPI <name> <value> <unit>`` lines; each name may appear once.
+
+    A bench prints each KPI once, so a second line with the same name can
+    only come from the code under test (for example an exit hook) trying to
+    overwrite the real value: the repeat is rejected.
 
     Args:
         stdout: Captured command output.
@@ -270,7 +507,8 @@ def parse_kpis(stdout: str) -> dict[str, tuple[float, str]]:
         Mapping of name to ``(value, unit)``.
 
     Raises:
-        ValueError: If a KPI value is ``nan`` or infinite.
+        ValueError: If a KPI value is ``nan`` or infinite, or a KPI name is
+            printed twice (``duplicate KPI emission``).
 
     Time complexity:
         O(L) for L lines.
@@ -290,6 +528,9 @@ def parse_kpis(stdout: str) -> dict[str, tuple[float, str]]:
         if not math.isfinite(value):
             msg = f"KPI {match.group(1)} is not finite: {match.group(2)}"
             raise ValueError(msg)
+        if match.group(1) in found:
+            msg = f"duplicate KPI emission: {match.group(1)}"
+            raise ValueError(msg)
         found[match.group(1)] = (value, match.group(3))
     return found
 
@@ -307,9 +548,79 @@ def _record(
         "cpu_s": None,
         "max_rss_kib": None,
         "gpu_mem_mib": None,
+        "gpu_time_ms": None,
         "kpis": {},
         "error": error,
     }
+
+
+def _incomplete_kpi(kpi_values: dict[str, list[float]], repeats: int) -> str | None:
+    """Name the first KPI that some repeats did not print, or None.
+
+    A median over the others would hide the repeats that said nothing.
+    """
+    for kpi, values in sorted(kpi_values.items()):
+        if len(values) != repeats:
+            return f"KPI {kpi} appeared in {len(values)} of {repeats} repeats"
+    return None
+
+
+def _num(value: object) -> float | None:
+    return float(value) if isinstance(value, (int, float)) else None
+
+
+def _gpu_stats(gpu: dict[str, list[float | None]]) -> dict[str, object]:
+    """Summarize each GPU metric that every repeat measured, and note the rest."""
+    tools = {"gpu_mem_mib": "nvidia-smi", "gpu_time_ms": "nvidia-smi pmon"}
+    stats: dict[str, object] = {}
+    notes: list[str] = []
+    for metric, values in gpu.items():
+        known = [value for value in values if value is not None]
+        if known and len(known) == len(values):
+            stats[metric] = summarize(known)
+        else:
+            notes.append(f"{tools[metric]} unavailable; {metric} not recorded")
+    if notes:
+        stats["error"] = "; ".join(notes)
+    return stats
+
+
+def _special_files(folder: str, names: list[str]) -> list[str]:
+    """Names ``copytree`` cannot copy: sockets and pipes a build server left."""
+    skipped = []
+    for name in names:
+        mode = (Path(folder) / name).lstat().st_mode
+        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISLNK(mode)):
+            skipped.append(name)
+    return skipped
+
+
+class _Stage:
+    """The folders a measured command may write, as the build left them.
+
+    The code under test can write to all of them, so each repeat gets fresh
+    copies: a repeat cannot rewrite the bench or leave anything for the next.
+    """
+
+    def __init__(self, folders: list[Path], store: Path) -> None:
+        self.folders = folders
+        self.store = store
+        store.mkdir()
+        for folder in folders:
+            self._copy(folder, store / folder.name)
+
+    @staticmethod
+    def _copy(source: Path, target: Path) -> None:
+        shutil.copytree(source, target, symlinks=True, ignore=_special_files)
+
+    def reset(self) -> None:
+        """Replace every folder with its post-build copy."""
+        for folder in self.folders:
+            used = Path(tempfile.mkdtemp(dir=self.store))
+            folder.rename(used / folder.name)
+            # What cannot be removed now goes with the temporary directory.
+            shutil.rmtree(used, ignore_errors=True)
+            self._copy(self.store / folder.name, folder)
 
 
 def _measure_command(
@@ -318,6 +629,9 @@ def _measure_command(
     repeats: int,
     uses_gpu: bool,
     base: dict[str, object],
+    env: dict[str, str] | None = None,
+    read_only: tuple[Path, ...] = (),
+    stage: _Stage | None = None,
 ) -> dict[str, object]:
     """Run all repeats of one command and build its measurement record."""
     name = str(spec["name"])
@@ -325,22 +639,28 @@ def _measure_command(
     walls: list[float] = []
     cpus: list[float] = []
     rss: list[float] = []
-    gpus: list[float] = []
+    gpu: dict[str, list[float | None]] = {"gpu_mem_mib": [], "gpu_time_ms": []}
     kpi_values: dict[str, list[float]] = {}
     units: dict[str, str] = {}
-    gpu_missing = False
     for index in range(1, repeats + 1):
-        result = run_once(str(spec["command"]), workdir, timeout, sample_gpu=uses_gpu)
+        if stage is not None:
+            stage.reset()
+        result = run_once(
+            str(spec["command"]),
+            workdir,
+            timeout,
+            sample_gpu=uses_gpu,
+            env=env,
+            read_only=read_only,
+        )
         if result["error"] is not None:
             return _record(base, name, "FAILED", f"repeat {index}: {result['error']}")
         walls.append(float(str(result["wall"])))
         cpus.append(float(str(result["cpu"])))
         rss.append(float(str(result["rss"])))
         if uses_gpu:
-            if result["gpu"] is None:
-                gpu_missing = True
-            else:
-                gpus.append(float(str(result["gpu"])))
+            gpu["gpu_mem_mib"].append(_num(result["gpu"]))
+            gpu["gpu_time_ms"].append(_num(result["gpu_time_ms"]))
         try:
             parsed = parse_kpis(str(result["stdout"]))
         except ValueError as err:
@@ -348,15 +668,16 @@ def _measure_command(
         for kpi, (value, unit) in parsed.items():
             kpi_values.setdefault(kpi, []).append(value)
             units[kpi] = unit
+    short = _incomplete_kpi(kpi_values, repeats)
+    if short is not None:
+        return _record(base, name, "FAILED", short)
     record = _record(base, name, "OK", None)
     record["repeats"] = repeats
     record["wall_s"] = summarize(walls)
     record["cpu_s"] = summarize(cpus)
     record["max_rss_kib"] = summarize(rss)
-    if gpus and not gpu_missing:
-        record["gpu_mem_mib"] = summarize(gpus)
-    elif uses_gpu:
-        record["error"] = "nvidia-smi unavailable; gpu_mem_mib not recorded"
+    if uses_gpu:
+        record.update(_gpu_stats(gpu))
     record["kpis"] = {
         kpi: {"median": float(statistics.median(vals)), "unit": units[kpi]}
         for kpi, vals in kpi_values.items()
@@ -364,13 +685,31 @@ def _measure_command(
     return record
 
 
+def _clear(path: Path, workdir: Path) -> None:
+    """Remove a link, file, or directory at ``path``, which must be in ``workdir``.
+
+    Raises:
+        ValueError: If ``path`` is not lexically inside ``workdir``.
+        OSError: If it cannot be removed.
+    """
+    path.relative_to(workdir)  # never delete outside the workdir
+    if path.is_symlink() or (path.exists() and not path.is_dir()):
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
 def _copy_without_links(src: Path, workdir: Path, rel: Path) -> None:
-    """Copy one file to ``workdir/rel`` without ever writing through a symlink.
+    """Copy one file to ``workdir/rel``, clearing whatever is in the way.
+
+    A symlink, or a file where a directory must go (or a directory where the
+    file must go), is removed first, so a submission can neither redirect the
+    write nor make it fail. Nothing outside ``workdir`` is touched.
 
     Args:
-        src: Grader-owned source file.
+        src: Source file.
         workdir: Root of the measurement workdir.
-        rel: Destination path relative to ``workdir``.
+        rel: Destination path relative to ``workdir`` (no ``..``).
 
     Returns:
         None.
@@ -379,7 +718,7 @@ def _copy_without_links(src: Path, workdir: Path, rel: Path) -> None:
         OSError: If a directory or file cannot be created.
 
     Time complexity:
-        O(D) for path depth D, plus the file copy.
+        O(D) for path depth D, plus the file copy (and any removal).
 
     Space complexity:
         O(1).
@@ -387,30 +726,137 @@ def _copy_without_links(src: Path, workdir: Path, rel: Path) -> None:
     current = workdir
     for part in rel.parent.parts:
         current = current / part
-        if current.is_symlink():
-            current.unlink()
+        if current.is_symlink() or (current.exists() and not current.is_dir()):
+            _clear(current, workdir)
         current.mkdir(exist_ok=True)
     dest = workdir / rel
-    if dest.is_symlink():
-        dest.unlink()
+    if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+        _clear(dest, workdir)
     shutil.copy2(src, dest)
 
 
+def _safe_rel(value: object) -> Path:
+    """Return a manifest path as a relative path, rejecting escapes.
+
+    Raises:
+        ValueError: If it is empty, absolute, or contains ``..``.
+    """
+    rel = PurePosixPath(str(value))
+    if not rel.parts or rel.is_absolute() or ".." in rel.parts:
+        msg = f"unsafe path in task.json: {value!r}"
+        raise ValueError(msg)
+    return Path(*rel.parts)
+
+
+def _submission_files(submission: Path) -> list[Path]:
+    """List the submission's regular files (never symlinks) as relative paths."""
+    found: list[Path] = []
+    for dirpath, _dirnames, filenames in os.walk(submission):
+        base = Path(dirpath)
+        for name in filenames:
+            path = base / name
+            if not path.is_symlink() and path.is_file():
+                found.append(path.relative_to(submission))
+    return sorted(found)
+
+
+def _selected_files(manifest: dict[str, object], submission: Path) -> list[Path]:
+    """Return the submission files that are staged: required or source files."""
+    raw_required = manifest.get("required_files", [])
+    raw_globs = manifest.get("source_globs", [])
+    names = raw_required if isinstance(raw_required, list) else []
+    required = {_safe_rel(str(rel)).as_posix() for rel in names}
+    globs = [str(g) for g in raw_globs] if isinstance(raw_globs, list) else []
+    selected: list[Path] = []
+    for rel in _submission_files(submission):
+        name = PurePosixPath(rel.as_posix())
+        if name.as_posix() in required or any(name.full_match(g) for g in globs):
+            selected.append(rel)
+    return selected
+
+
+def integrity_issues(manifest: dict[str, object], submission: Path) -> list[str]:
+    """Return the grader's integrity findings for the files to be measured.
+
+    Code with a load-time hook or a patched built-in can print its own KPI
+    figures, so such a submission is not measured.
+    """
+    files = [rel.as_posix() for rel in _selected_files(manifest, submission)]
+    found: list[str] = _grader.scan_submission_integrity(submission, files)
+    return found
+
+
 def _prepare_workdir(task_dir: Path, submission: Path, workdir: Path) -> None:
-    """Copy submission, locked scaffold files, and bench inputs into ``workdir``."""
-    shutil.copytree(submission, workdir, symlinks=True, dirs_exist_ok=True)
+    """Stage the scaffold, the submission's source files, bench, and locks.
+
+    Order: ``scaffold/`` (without ``node_modules``); the submission's regular
+    files that are in ``required_files`` or match ``source_globs``; a fresh
+    ``bench/`` from the task; every ``locked_files`` entry from the scaffold;
+    and a link to ``scaffold/node_modules`` when ``scaffold/package.json``
+    exists.
+
+    Args:
+        task_dir: Task directory with ``task.json``, ``scaffold/``, ``bench/``.
+        submission: Submitted workspace.
+        workdir: Workdir to fill (created if missing).
+
+    Returns:
+        None.
+
+    Raises:
+        ValueError: If a manifest path is absolute or contains ``..``.
+        OSError: If a file cannot be read or written.
+
+    Time complexity:
+        O(F * G) for F submission files and G source globs, plus the copies.
+
+    Space complexity:
+        O(S) on disk for the staged files.
+    """
     manifest = json.loads((task_dir / "task.json").read_text(encoding="utf-8"))
-    for rel in manifest.get("locked_files", []):
-        src = task_dir / "scaffold" / rel
-        if src.is_file():
-            _copy_without_links(src, workdir, Path(rel))
-    bench = task_dir / "bench"
+    locked = [_safe_rel(rel) for rel in manifest.get("locked_files", [])]
+    scaffold = task_dir / "scaffold"
+    workdir.mkdir(parents=True, exist_ok=True)
+    if scaffold.is_dir():
+        shutil.copytree(
+            scaffold,
+            workdir,
+            symlinks=True,
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns("node_modules"),
+        )
+    for rel in _selected_files(manifest, submission):
+        _copy_without_links(submission / rel, workdir, rel)
+    _stage_bench(task_dir / "bench", workdir)
+    for rel in locked:
+        if (scaffold / rel).is_file():
+            _copy_without_links(scaffold / rel, workdir, rel)
+    _link_node_modules(scaffold, workdir)
+
+
+def _stage_bench(bench: Path, workdir: Path) -> None:
+    """Replace whatever is at ``workdir/bench`` with the task's ``bench/``."""
+    dest = workdir / "bench"
+    if dest.is_symlink() or dest.exists():
+        _clear(dest, workdir)
     if bench.is_dir():
         for item in sorted(bench.rglob("*")):
             if item.is_file():
                 _copy_without_links(
                     item, workdir, Path("bench") / item.relative_to(bench)
                 )
+
+
+def _link_node_modules(scaffold: Path, workdir: Path) -> None:
+    """Link a Node task's preinstalled ``node_modules``, as the grader does."""
+    found = _grader._shared_deps(scaffold.parent.name, scaffold)
+    if not ((scaffold / "package.json").is_file() and found):
+        return
+    (modules,) = found
+    link = workdir / "node_modules"
+    if link.is_symlink() or link.exists():
+        _clear(link, workdir)
+    link.symlink_to(modules.resolve(), target_is_directory=True)
 
 
 def measure_submission(
@@ -421,6 +867,7 @@ def measure_submission(
     pair_id: str,
     seed: int,
     model_id: str,
+    repeats_override: int | None = None,
 ) -> list[dict[str, object]]:
     """Measure every ``measure.commands`` entry of a task against a submission.
 
@@ -431,6 +878,8 @@ def measure_submission(
         pair_id: Pair identifier.
         seed: Pair seed.
         model_id: Builder model identifier.
+        repeats_override: Repeat count that replaces ``measure.repeats`` for a
+            smoke run.
 
     Returns:
         One measurement record per command; empty when the task has no
@@ -443,7 +892,7 @@ def measure_submission(
         O(C * R * T) for C commands, R repeats, and command time T.
 
     Space complexity:
-        O(S + B) for the submission and bench copies.
+        O(S + B + H) for the staged files, bench and build caches, held twice.
     """
     manifest = json.loads((task_dir / "task.json").read_text(encoding="utf-8"))
     measure = manifest.get("measure")
@@ -457,24 +906,46 @@ def measure_submission(
         "model_id": model_id,
     }
     commands: list[dict[str, object]] = measure["commands"]
-    repeats = int(measure["repeats"])
+    repeats = repeats_override or int(measure["repeats"])
     uses_gpu = bool(measure.get("uses_gpu", False))
+    flagged = integrity_issues(manifest, submission)
+    if flagged:
+        msg = f"submission failed the integrity check: {'; '.join(flagged[:3])}"
+        return [_record(base, str(spec["name"]), "FAILED", msg) for spec in commands]
     with tempfile.TemporaryDirectory(prefix="measure-") as tmp:
         workdir = Path(tmp) / "work"
         _prepare_workdir(task_dir, submission, workdir)
+        (Path(tmp) / "home").mkdir()
+        (Path(tmp) / "tmp").mkdir()
+        env = measure_env(Path(tmp) / "home", Path(tmp) / "tmp")
+        deps = _grader._shared_deps(task_dir.name, task_dir / "scaffold")
         build = measure.get("build")
         if isinstance(build, str) and build.strip():
-            result = run_once(build, workdir, DEFAULT_BUILD_TIMEOUT, sample_gpu=False)
+            result = run_once(
+                build,
+                workdir,
+                DEFAULT_BUILD_TIMEOUT,
+                sample_gpu=False,
+                env=env,
+                read_only=deps,
+            )
             if result["error"] is not None:
                 msg = f"build failed: {result['error']}"
                 return [
                     _record(base, str(spec["name"]), "SKIPPED", msg)
                     for spec in commands
                 ]
-        return [
-            _measure_command(spec, workdir, repeats, uses_gpu, base)
-            for spec in commands
-        ]
+        writable = [workdir, Path(tmp) / "home", Path(tmp) / "tmp"]
+        stage = _Stage(writable, Path(tmp) / "pristine")
+        records = []
+        for spec in commands:
+            started = time.monotonic()
+            record = _measure_command(
+                spec, workdir, repeats, uses_gpu, base, env, deps, stage
+            )
+            record["elapsed_s"] = round(time.monotonic() - started, 3)
+            records.append(record)
+        return records
 
 
 def _failed_records(
@@ -528,6 +999,7 @@ def measure_or_fail(
     pair_id: str,
     seed: int,
     model_id: str,
+    repeats_override: int | None = None,
 ) -> list[dict[str, object]]:
     """Measure one submission; a crash becomes ``FAILED`` records, not an abort.
 
@@ -538,6 +1010,7 @@ def measure_or_fail(
         pair_id: Pair identifier.
         seed: Pair seed.
         model_id: Builder model identifier.
+        repeats_override: Passed to ``measure_submission``.
 
     Returns:
         The records from ``measure_submission``, or ``FAILED`` records naming
@@ -569,6 +1042,7 @@ def measure_or_fail(
             pair_id=pair_id,
             seed=seed,
             model_id=model_id,
+            repeats_override=repeats_override,
         )
     except Exception as err:
         # Any crash must become a record, so the run loop never loses a row.
@@ -606,6 +1080,43 @@ def measured_trials(path: Path) -> set[tuple[str, str, str]]:
     return {_trial_key(json.loads(line)) for line in lines if line.strip()}
 
 
+def _load_paths() -> ModuleType:
+    """Load the sibling ``uplift-paths.py`` (run-directory path helpers)."""
+    spec = importlib.util.spec_from_file_location(
+        "uplift_paths", Path(__file__).with_name("uplift-paths.py")
+    )
+    if spec is None or spec.loader is None:
+        msg = "cannot load uplift-paths.py"
+        raise ImportError(msg)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_paths = _load_paths()
+
+
+def _check_trial_record(record: object, where: str) -> None:
+    """Require the fields a measurement row is keyed by.
+
+    Raises:
+        ValueError: If ``task_id`` or ``pair_id`` is missing or blank, or
+            ``seed`` is not an integer or null.
+    """
+    if not isinstance(record, dict):
+        msg = f"{where}: not a JSON object"
+        raise ValueError(msg)
+    for key in ("task_id", "pair_id"):
+        value = record.get(key)
+        if not isinstance(value, str) or not value.strip():
+            msg = f"{where}: needs a non-empty {key}"
+            raise ValueError(msg)
+    seed = record.get("seed")
+    if isinstance(seed, bool) or not isinstance(seed, int | None):
+        msg = f"{where}: seed must be an integer or null, got {seed!r}"
+        raise ValueError(msg)
+
+
 def measure_run_dir(
     run_dir: Path,
     tasks_dir: Path,
@@ -613,7 +1124,9 @@ def measure_run_dir(
 ) -> list[dict[str, object]]:
     """Measure every kept workspace listed in ``<run_dir>/records.jsonl``.
 
-    Each record's workspace is ``workspaces/<task_id>/<pair_id>/<arm>/``. A
+    Each record's workspace is ``workspaces/<model>/<task>/<pair>/<arm>/``,
+    or the older ``workspaces/<task_id>/<pair_id>/<arm>/`` when only that
+    exists. A
     missing workspace or a crash for one submission is recorded as ``FAILED``
     and the loop goes on. A trial in ``done`` (or listed twice) is skipped
     with a ``SKIP`` line on stderr, so a rerun never duplicates rows.
@@ -639,10 +1152,11 @@ def measure_run_dir(
     rows: list[dict[str, object]] = []
     seen = set(done or ())
     text = (run_dir / "records.jsonl").read_text(encoding="utf-8")
-    for line in text.splitlines():
-        if not line.strip():
-            continue
-        record = json.loads(line)
+    records = [json.loads(line) for line in text.splitlines() if line.strip()]
+    # Check every row first, so a bad one stops the run before any work.
+    for number, record in enumerate(records, start=1):
+        _check_trial_record(record, f"{run_dir / 'records.jsonl'} record {number}")
+    for record in records:
         key = _trial_key(record)
         if key in seen:
             print(
@@ -651,17 +1165,30 @@ def measure_run_dir(
             )
             continue
         seen.add(key)
+        model_id, pair_id, arm = key
         task_id = str(record.get("task_id"))
-        pair_id = str(record.get("pair_id"))
-        arm = str(record.get("arm"))
         seed = record.get("seed")
+        models = {
+            str(other.get("model_id"))
+            for other in records
+            if str(other.get("pair_id")) == pair_id
+        }
+        owner = _paths.legacy_owner(run_dir, task_id, pair_id, models)
+        workspace: Path = _paths.find_workspace(
+            run_dir,
+            model_id,
+            task_id,
+            pair_id,
+            arm,
+            legacy_allowed=owner == model_id,
+        )
         rows += measure_or_fail(
             tasks_dir / task_id,
-            run_dir / "workspaces" / task_id / pair_id / arm,
+            workspace,
             arm=arm,
             pair_id=pair_id,
             seed=seed if isinstance(seed, int) else -1,
-            model_id=str(record.get("model_id")),
+            model_id=model_id,
         )
     return rows
 
@@ -678,7 +1205,38 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int)
     parser.add_argument("--model-id")
     parser.add_argument("--out", type=Path)
+    parser.add_argument(
+        "--repeats-override",
+        type=int,
+        default=None,
+        help="smoke run: use this repeat count instead of measure.repeats "
+        "(single submission only)",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="with --run-dir: measure every trial again and replace the "
+        "output file instead of skipping trials it already holds",
+    )
     return parser
+
+
+def _write_rows(out: Path, records: list[dict[str, object]], *, replace: bool) -> None:
+    """Append ``records`` to ``out``, or replace its contents atomically."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    text = "".join(json.dumps(record, sort_keys=True) + "\n" for record in records)
+    if not replace:
+        with out.open("a", encoding="utf-8") as handle:
+            handle.write(text)
+        return
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", dir=out.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        Path(tmp_name).replace(out)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -686,7 +1244,8 @@ def main(argv: list[str] | None = None) -> int:
 
     With ``--run-dir`` every kept workspace of the run is measured into
     ``<run-dir>/measurements.jsonl`` (or ``--out``), skipping trials that
-    already have a row there. Otherwise one submission
+    already have a row there; with ``--overwrite`` every trial is measured
+    again and the file is replaced. Otherwise one submission
     is measured and ``--task``, ``--submission``, ``--arm``, ``--pair-id``,
     ``--seed``, ``--model-id``, and ``--out`` are required. A crash while
     measuring a submission is written as ``FAILED`` records.
@@ -695,8 +1254,9 @@ def main(argv: list[str] | None = None) -> int:
         argv: Optional argument list (defaults to ``sys.argv[1:]``).
 
     Returns:
-        Process exit code: ``0`` on success, ``2`` for bad arguments or an
-        unknown task.
+        Process exit code: ``0`` on success, ``2`` for bad arguments
+        (``--overwrite`` without ``--run-dir``, or a bad ``--repeats-override``)
+        or an unknown task.
 
     Raises:
         None.
@@ -708,20 +1268,40 @@ def main(argv: list[str] | None = None) -> int:
         O(S + B).
     """
     parser = build_parser()
+    # Measured code must not read this process's environment through /proc.
+    _jail.hide_this_process()
     args = parser.parse_args(argv)
     tasks_dir: Path = args.tasks_dir
+    if args.overwrite and args.run_dir is None:
+        print("--overwrite needs --run-dir", file=sys.stderr)
+        return 2
+    override: int | None = args.repeats_override
+    if override is not None and (override < 1 or args.run_dir is not None):
+        print(
+            "--repeats-override needs a value >= 1 and cannot be used with --run-dir",
+            file=sys.stderr,
+        )
+        return 2
     if args.run_dir is not None:
         if not (args.run_dir / "records.jsonl").is_file():
             print(f"missing records.jsonl in {args.run_dir}", file=sys.stderr)
             return 2
         out: Path = args.out or args.run_dir / "measurements.jsonl"
-        records = measure_run_dir(args.run_dir, tasks_dir, measured_trials(out))
+        try:
+            done = set() if args.overwrite else measured_trials(out)
+            records = measure_run_dir(args.run_dir, tasks_dir, done)
+        except (OSError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     else:
         needed = ("task", "submission", "arm", "pair_id", "seed", "model_id", "out")
         missing = [name for name in needed if getattr(args, name) is None]
         if missing:
             flags = ", ".join("--" + name.replace("_", "-") for name in missing)
             print(f"missing required arguments: {flags}", file=sys.stderr)
+            return 2
+        if not args.pair_id.strip():
+            print("--pair-id must not be blank", file=sys.stderr)
             return 2
         task_dir = tasks_dir / args.task
         if not (task_dir / "task.json").is_file():
@@ -735,11 +1315,9 @@ def main(argv: list[str] | None = None) -> int:
             pair_id=args.pair_id,
             seed=args.seed,
             model_id=args.model_id,
+            repeats_override=override,
         )
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with out.open("a", encoding="utf-8") as handle:
-        for record in records:
-            handle.write(json.dumps(record, sort_keys=True) + "\n")
+    _write_rows(out, records, replace=args.overwrite)
     return 0
 
 

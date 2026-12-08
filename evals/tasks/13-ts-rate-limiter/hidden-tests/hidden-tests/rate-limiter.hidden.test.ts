@@ -41,5 +41,4 @@ test("hidden: refill math, retryAfterMs, clock regression guard, LRU eviction, v
   assert.throws(() => rl.consume("t1", 4), RangeError);
   assert.throws(() => createRateLimiter({ capacity: 0, refillPerSecond: 1, maxTenants: 1 }), RangeError);
 
-  console.log(`HIDDEN_OK ${process.env.POLYGLOT_HIDDEN_NONCE ?? ""}`);
 });

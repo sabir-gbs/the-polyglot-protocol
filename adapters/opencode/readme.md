@@ -8,5 +8,7 @@ guidance links resolve from the skill root.
 - Model profile for open-weight models: `profiles/opencode-open-weights.md`
 
 OpenCode reads global skills from `~/.config/opencode/skills` and
-`~/.agents/skills`. Validate from the skill root:
-`python scripts/validate-workspace.py`.
+`~/.agents/skills`.
+
+Run `python3 scripts/validate-workspace.py` from the skill root only when you
+edit this protocol skill. It checks the skill, not your project.

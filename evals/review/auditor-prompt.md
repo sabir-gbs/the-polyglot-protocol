@@ -18,7 +18,10 @@ measurement that differs is evidence you can cite.
 
 ## What to Do
 
-1. Read both versions fully: source files, their own tests, and build files.
+{{blinding_note}}
+
+1. Read both versions fully: source files, any tests they include, and build
+   files.
 2. Score each version from `0` (worst) to `10` (best) on each criterion. Judge
    each version on its own merits; do not split points between them.
 

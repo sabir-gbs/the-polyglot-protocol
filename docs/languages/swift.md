@@ -33,6 +33,42 @@ properties, packages, and framework APIs. Document actor isolation, async
 behavior, errors, platform availability, and UI accessibility assumptions. Use
 inline comments for intent, lifecycle, and platform workarounds only.
 
+## Small-Model Failure Traps
+
+| Trap | Why It Fails | Exact Fix |
+|---|---|---|
+| `!`, `try!`, or `as!` on outside data | Crashes the app | `guard let`, `throws`, `as?` |
+| `array[index]` unchecked | Traps when out of range | Check `array.indices.contains(index)` |
+| A stored closure that uses `self` | Retain cycle | `[weak self]` |
+| A bare `Task { }` | Its error is dropped and nothing cancels it | Keep the handle, or use `async let` or a task group |
+| Checking actor state, then `await` | Other calls can change it while suspended | Check again after the `await` |
+
+## Idiomatic Code Patterns
+
+```swift
+// BAD: crashes when PORT is missing or not a number
+func badPort(_ environment: [String: String]) -> Int {
+    Int(environment["PORT"]!)!
+}
+```
+
+GOOD:
+
+```swift
+enum PortError: Error, Equatable {
+    case invalid(String)
+}
+
+/// Returns the configured port, 8080 when unset, or throws for bad text.
+func port(from environment: [String: String]) throws -> Int {
+    guard let raw = environment["PORT"] else { return 8080 }
+    guard let port = Int(raw), (1...65535).contains(port) else {
+        throw PortError.invalid(raw)
+    }
+    return port
+}
+```
+
 ## Best Practice Examples
 
 - Bad: force unwrap values from user input or network data. Good: validate,
@@ -73,6 +109,31 @@ retry policy, telemetry, and idempotency for network mutations.
 ## Concurrency Parallelism And Hardware Acceleration
 
 Use Swift concurrency, actors, tasks, and operation queues with cancellation and main-actor boundaries. Keep UI work on the main actor and CPU-heavy work off it. Use Metal, Accelerate, Core ML, or GPU-backed frameworks only when profiling shows large numeric, image, ML, or rendering workloads benefit. Protect battery, thermal limits, and memory.
+
+## Edge-Case Checklist
+
+Add these rows to the edge-case matrix in
+`docs/workflow/edge-case-protocol.md`. Each names an input to test and the
+runtime bug it catches.
+
+- `removeFirst()` and `removeLast()` trap on an empty array.
+- `Int.max + 1` and `abs(Int.min)` trap; use `addingReportingOverflow`.
+- `String.count` counts user-visible characters, not bytes, and there is no
+  integer subscript.
+- A cancelled task keeps running unless it calls `Task.checkCancellation()`
+  or awaits something that does.
+- JSON with a missing key, `null`, or a wrong type: decide per property.
+- Fixed date formats need the `en_US_POSIX` locale.
+
+## Verification Gate
+
+Run all applicable gates (if `GATES.md` exists, it replaces this section):
+
+```sh
+swift format lint --strict --recursive Sources Tests
+swift build -Xswiftc -warnings-as-errors
+swift test
+```
 
 ## Universal Guardrails
 

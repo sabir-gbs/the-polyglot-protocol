@@ -9,14 +9,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
+import signal
+import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 from conftest import REPO_ROOT, load_script
@@ -265,6 +270,20 @@ def setting(kind, model, default):
     return path.read_text(encoding="utf-8") if path.is_file() else default
 
 
+def parent_cmdline():
+    path = Path(f"/proc/{os.getppid()}/cmdline")
+    if not path.is_file():
+        return ""
+    return path.read_bytes().replace(b"\\0", b" ").decode("utf-8", "replace")
+
+
+def mark_start(model):
+    with (stub_dir / f"starts-{model}").open("a", encoding="utf-8") as handle:
+        handle.write(f"{os.getpid()}\\n")
+    if setting("kill", model, ""):
+        os.kill(os.getpid(), 9)
+
+
 def log_call(cli, model, prompt, start):
     record = {
         "cli": cli,
@@ -274,6 +293,8 @@ def log_call(cli, model, prompt, start):
         "start": start,
         "end": time.time(),
         "args": sys.argv[1:],
+        "parent_cmdline": parent_cmdline(),
+        "env": dict(os.environ),
     }
     with (stub_dir / "calls.jsonl").open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record) + "\\n")
@@ -283,6 +304,7 @@ CLAUDE_STUB = """
 start = time.time()
 model = arg_after("--model")
 prompt = sys.stdin.read()
+mark_start(model)
 time.sleep(float(setting("sleep", model, "0")))
 text = setting("out", model, "no output configured")
 cost = float(setting("cost", model, "0.01"))
@@ -301,6 +323,7 @@ start = time.time()
 model = arg_after("-m")
 out_file = arg_after("-o")
 prompt = sys.stdin.read()
+mark_start(model)
 time.sleep(float(setting("sleep", model, "0")))
 Path(out_file).write_text(setting("out", model, "no output"), encoding="utf-8")
 log_call("codex", model, prompt, start)
@@ -314,6 +337,7 @@ usage = {
 events = [{"type": "thread.started", "thread_id": "x"}]
 events.append({"type": "turn.completed", "usage": usage})
 print(setting("raw", model, "\\n".join(json.dumps(e) for e in events)))
+sys.exit(int(setting("exit", model, "0")))
 """
 
 
@@ -339,6 +363,9 @@ class Harness:
         self.stub_dir = tmp_path / "stub"
         self.stub_dir.mkdir()
         self.blind_calls: list[dict[str, object]] = []
+        self.strip_modes: list[str] = []
+        self.keeps: list[tuple[str, ...] | None] = []
+        self.blind_models: list[str | None] = []
         self.leaks: dict[str, list[str]] = {"A": [], "B": []}
         self._write_stubs(tmp_path / "bin", monkeypatch)
         self._write_run()
@@ -470,10 +497,22 @@ class Harness:
         )
 
     def fake_blind_pair(
-        self, baseline: Path, treatment: Path, *, pair_id: str, seed: int, out_dir: Path
+        self,
+        baseline: Path,
+        treatment: Path,
+        *,
+        pair_id: str,
+        seed: int,
+        out_dir: Path,
+        strip_mode: str = "standard",
+        keep: tuple[str, ...] | None = None,
+        model_id: str | None = None,
     ) -> dict[str, object]:
         """Stand-in for Task 3's ``blind_pair``: treatment always goes to ``A``."""
         self.blind_calls.append({"pair_id": pair_id, "seed": seed})
+        self.blind_models.append(model_id)
+        self.strip_modes.append(strip_mode)
+        self.keeps.append(keep)
         shutil.copytree(treatment, out_dir / "A")
         shutil.copytree(baseline, out_dir / "B")
         mapping: dict[str, object] = {
@@ -482,7 +521,10 @@ class Harness:
             "A": "treatment",
             "B": "baseline",
             "leaks": self.leaks,
+            "strip_mode": strip_mode,
         }
+        if model_id is not None:
+            mapping["model_id"] = model_id
         (out_dir / "sealed-mapping.json").write_text(
             json.dumps(mapping), encoding="utf-8"
         )
@@ -774,11 +816,11 @@ def test_judge_prompt_contains_measurements_and_grades_but_no_arm_names(
 
 def test_budget_cap_stops_before_next_call(harness: Harness) -> None:
     # Builder spend from the trial records counts toward the same cap.
-    harness.set_builder_costs(40.0, 9.9)
-    harness.set_value("cost", "auditor_b", 0.10)
+    harness.set_builder_costs(40.0, 4.0)
+    harness.set_value("cost", "auditor_b", 3.0)
     assert harness.run() == 3
-    # Both auditors started below the cap; the judge call would follow the
-    # spend that reached 50.0, so it is never made.
+    # Both auditors fit with a $3 hold each (44 + 3 + 3 = 50); after they
+    # settle, the judge's $3 hold would pass the cap, so it is never made.
     assert len(harness.calls_for("auditor_a")) == 1
     assert len(harness.calls_for("auditor_b")) == 1
     assert harness.calls_for("judge") == []
@@ -787,7 +829,16 @@ def test_budget_cap_stops_before_next_call(harness: Harness) -> None:
     assert harness.review("auditor_b")["status"] == "OK"
     assert [r for r in harness.reviews() if r["role"] == "judge"] == []
     total = sum(float(str(entry["cost_usd"])) for entry in harness.spend())
-    assert total + 49.9 >= 50.0
+    assert total + 44.0 > 50.0 - 3.0  # the next call's hold no longer fits
+    assert total + 44.0 <= 50.0  # and the cap itself was never passed
+
+
+def test_no_call_starts_when_its_hold_could_pass_the_cap(harness: Harness) -> None:
+    # $0.10 under the cap, but a call of unknown cost is charged $3.
+    harness.set_builder_costs(40.0, 9.9)
+    assert harness.run() == 3
+    assert harness.calls() == []
+    assert harness.reviews() == []
 
 
 def test_budget_already_reached_makes_no_call(harness: Harness) -> None:
@@ -834,9 +885,137 @@ def test_claude_error_result_is_charged_its_cost(harness: Harness) -> None:
     assert [e["cost_usd"] for e in charges] == [1.5, 1.5]
     assert all(e["estimated"] is False for e in charges)
     record = harness.review("auditor_b")
-    assert record["status"] == "INVALID"
+    assert record["status"] == "ERROR"
     assert record["cost_usd"] == pytest.approx(3.0)
     assert record["tokens"] == {"input": 18000, "output": 200}
+
+
+def test_claude_is_error_beats_a_parsable_answer(harness: Harness) -> None:
+    # The CLI exits 0 but says the run failed: the text is not a review.
+    harness.set_raw(
+        "auditor_b",
+        json.dumps(
+            {
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": True,
+                "result": _auditor_text(),
+                "total_cost_usd": 0.5,
+            }
+        ),
+    )
+    assert harness.run() == 1
+    record = harness.review("auditor_b")
+    assert record["status"] == "ERROR", record
+    error = harness.run_dir / str(record["raw_path"])
+    assert "error_during_execution" in error.with_suffix(".error.txt").read_text()
+
+
+def test_redaction_leaves_ordinary_prose_alone() -> None:
+    mod = _mod()
+    prose = (
+        "There is inconsistent treatment of CRLF against the baseline "
+        "behaviour; a baseline implementation would pass."
+    )
+    leaks = (
+        "see /r/workspaces/m/t/p/treatment/a.py and /r/workspaces/m/t/p/baseline\n"
+        "in .polyglot-context/AGENTS.md of the-polyglot-protocol\n"
+        "retry dir baseline-retry, key t1_treatment\n"
+        'arm=baseline, "arm": "treatment", the treatment arm'
+    )
+    rendered = mod.render_prompt(
+        "{{task}}\n\n{{evidence}}",
+        {
+            "task": prose,
+            "evidence": leaks,
+        },
+    )
+    assert rendered.startswith(prose), rendered
+    after = rendered.removeprefix(prose).lower()
+    for word in ("treatment", "baseline", "polyglot"):
+        assert word not in after, rendered
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Auditor A: FINDING HIGH B src/main.py:12 code :: crash",
+        "My finding <HIGH>: it crashes",
+        "Version A: SCORE A correctness: 3",
+        "Final answer: GUESS B 90",
+    ],
+)
+def test_prefixed_auditor_contract_line_is_rejected(line: str) -> None:
+    mod = _mod()
+    with pytest.raises(mod.ContractError, match="malformed contract line"):
+        mod.parse_auditor_output(_auditor_text() + line + "\n")
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Merged: JUDGED CRITICAL B src/main.py:1 agreed :: data loss",
+        "Also judged: NONE",
+        "Next: INSIGHT 3 :: more",
+    ],
+)
+def test_prefixed_judge_contract_line_is_rejected(line: str) -> None:
+    mod = _mod()
+    with pytest.raises(mod.ContractError, match="malformed contract line"):
+        mod.parse_judge_output(JUDGE_TEXT + line + "\n")
+
+
+def test_prose_about_findings_and_scores_is_still_ignored() -> None:
+    mod = _mod()
+    prose = (
+        "My main finding is high memory use; the score is close.\n"
+        "I guess B was built carefully, and I judged it on the code.\n"
+    )
+    assert len(mod.parse_auditor_output(prose + _auditor_text()).findings) == 2
+    assert len(mod.parse_judge_output(prose + JUDGE_TEXT).judged) == 2
+
+
+def test_spend_ledger_records_how_long_each_call_took(harness: Harness) -> None:
+    assert harness.run() == 0
+    durations = [entry["duration_s"] for entry in harness.spend()]
+    assert len(durations) == 3
+    assert all(isinstance(d, float) and d > 0 for d in durations), durations
+
+
+def _review_subprocess(
+    harness: Harness, *extra: str
+) -> subprocess.CompletedProcess[str]:
+    """Run the real script; the harness's stub CLIs stay first on ``PATH``."""
+    return subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "review-pairs.py"),
+            *("--run-dir", str(harness.run_dir), "--profile", str(PROFILE)),
+            *("--tasks-dir", str(harness.tasks_dir), "--budget-usd", "50", *extra),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+
+def test_review_cli_rejects_a_zero_timeout(harness: Harness) -> None:
+    done = _review_subprocess(harness, "--timeout-seconds", "0", "--dry-run")
+    assert done.returncode == 2, done.stderr
+    assert "must be at least 1" in done.stderr
+    assert "Traceback" not in done.stderr
+
+
+def test_review_dry_run_reports_a_file_error_without_a_traceback(
+    harness: Harness,
+) -> None:
+    (harness.run_dir / "blind").write_text("a file where the folder goes")
+    done = _review_subprocess(harness, "--dry-run")
+    assert done.returncode == 2, done.stderr
+    assert done.stderr.rstrip().splitlines()[-1].startswith("ERROR "), done.stderr
+    assert "Traceback" not in done.stderr
+    assert harness.calls() == []
 
 
 def test_missing_codex_rate_flags_exit_2_unless_dry_run(harness: Harness) -> None:
@@ -900,6 +1079,21 @@ def test_codex_usage_counts_separate_reasoning_tokens() -> None:
     )
     assert mod.find_token_usage(events) == {"input": 10, "output": 8}
     assert mod.find_token_usage("prose only") is None
+
+
+def test_multi_turn_codex_usage_is_cumulative_not_summed() -> None:
+    # `codex exec --json` puts the thread's running total on every
+    # `turn.completed`, so the last event already is the whole call.
+    mod = _mod()
+    turns = [
+        {"input_tokens": 100, "cached_input_tokens": 40, "output_tokens": 20},
+        {"input_tokens": 260, "cached_input_tokens": 150, "output_tokens": 55},
+    ]
+    events = "\n".join(
+        json.dumps({"type": "turn.completed", "usage": usage}) for usage in turns
+    )
+    assert mod.find_token_usage(events) == {"input": 260, "output": 55}
+    assert mod.find_cached_input_tokens(events) == 150
 
 
 def test_dry_run_makes_no_model_calls(harness: Harness) -> None:
@@ -1063,9 +1257,9 @@ def test_budget_charges_the_ceiling_for_a_non_finite_cost(tmp_path: Path) -> Non
     mod = _mod()
     ledger = tmp_path / "spend.jsonl"
     budget = mod.Budget(ledger, 10.0, 3.0)
-    budget.charge("auditor_a", "m", mod.CallUsage(float("nan"), None, True))
-    budget.charge("auditor_a", "m", mod.CallUsage(float("inf"), None, True))
-    budget.charge("auditor_a", "m", mod.CallUsage(-1.0, None, True))
+    for cost in (float("nan"), float("inf"), -1.0):
+        assert budget.reserve(3.0)
+        budget.settle("auditor_a", "m", mod.CallUsage(cost, None, True), 3.0)
     rows = [json.loads(line) for line in ledger.read_text().splitlines()]
     assert [row["cost_usd"] for row in rows] == [3.0, 3.0, 3.0]
     assert all(row["estimated"] is True for row in rows)
@@ -1075,8 +1269,8 @@ def test_budget_charges_the_ceiling_for_a_non_finite_cost(tmp_path: Path) -> Non
 def test_budget_fails_closed_when_the_spend_is_not_a_number(tmp_path: Path) -> None:
     mod = _mod()
     budget = mod.Budget(tmp_path / "spend.jsonl", 10.0, spent_usd=float("nan"))
-    with pytest.raises(mod.BudgetReachedError):
-        budget.authorize()
+    assert budget.reserve(0.0) is False
+    assert budget.reserved == 0.0
 
 
 def test_codex_cost_that_overflows_is_unknown() -> None:
@@ -1114,9 +1308,813 @@ def test_progress_lines_are_flushed_per_pair(monkeypatch: pytest.MonkeyPatch) ->
         "review_pair",
         lambda ctx, pair: [{"role": "judge", "status": "OK"}],
     )
-    pairs = [argparse.Namespace(pair_id="p:seed-0"), argparse.Namespace(pair_id="p:1")]
+    pairs = [
+        argparse.Namespace(pair_id="p:seed-0", model_id="m"),
+        argparse.Namespace(pair_id="p:1", model_id="m"),
+    ]
     assert mod._review_all(None, pairs) == 0
     assert stream.flushed == [
-        "p:seed-0: judge=OK\n",
-        "p:seed-0: judge=OK\np:1: judge=OK\n",
+        "p:seed-0 [m]: judge=OK\n",
+        "p:seed-0 [m]: judge=OK\np:1 [m]: judge=OK\n",
     ]
+
+
+# --------------------------------------------------------------------------- #
+# CRIT-02: reviewer launch and login failures
+# --------------------------------------------------------------------------- #
+
+# Trimmed from a real ``claude -p --output-format json`` run without a login.
+NOT_LOGGED_IN_JSON = json.dumps(
+    {
+        "type": "result",
+        "subtype": "success",
+        "is_error": True,
+        "api_error": "no_credential",
+        "result": "Not logged in · Please run /login",
+        "total_cost_usd": 0,
+        "usage": {
+            "input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "output_tokens": 0,
+        },
+        "duration_ms": 81,
+    }
+)
+SECOND_PAIR_ID = "t1-demo:seed-1"
+
+
+def _add_second_pair(harness: Harness) -> None:
+    """Copy the harness pair to a second pair, ``seed-1``, in the run dir."""
+    run_dir = harness.run_dir
+    shutil.copytree(
+        run_dir / "workspaces" / TASK_ID / PAIR_ID,
+        run_dir / "workspaces" / TASK_ID / SECOND_PAIR_ID,
+    )
+    for name in ("records.jsonl", "measurements.jsonl"):
+        path = run_dir / name
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        extra = [{**row, "pair_id": SECOND_PAIR_ID, "seed": 1} for row in rows]
+        Harness._write_jsonl(path, rows + extra)
+
+
+def _run_review_cli(
+    harness: Harness, bin_dir: Path
+) -> subprocess.CompletedProcess[str]:
+    """Run ``scripts/review-pairs.py`` as a real subprocess with ``bin_dir`` CLIs.
+
+    ``PATH`` holds only ``bin_dir`` and the interpreter's folder, so a host
+    ``claude`` or ``codex`` can never stand in for a missing stub.
+    """
+    env = {
+        "PATH": f"{bin_dir}:{Path(sys.executable).parent}",
+        "STUB_DIR": str(harness.stub_dir),
+        "HOME": str(harness.stub_dir),
+    }
+    return subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "review-pairs.py"),
+            "--run-dir",
+            str(harness.run_dir),
+            "--profile",
+            str(PROFILE),
+            "--budget-usd",
+            "50",
+            "--tasks-dir",
+            str(harness.tasks_dir),
+            "--codex-usd-per-mtok-in",
+            "2",
+            "--codex-usd-per-mtok-out",
+            "10",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=600,
+        check=False,
+    )
+
+
+def test_missing_reviewer_binary_is_free_aborts_and_resumes(
+    harness: Harness, tmp_path: Path
+) -> None:
+    _add_second_pair(harness)
+    full_bin = tmp_path / "bin"
+    codex_only = tmp_path / "bin-codex-only"
+    codex_only.mkdir()
+    (codex_only / "codex").symlink_to(full_bin / "codex")
+
+    first = _run_review_cli(harness, codex_only)
+    assert first.returncode == 4, first.stderr
+    assert "Traceback" not in first.stderr
+    assert "launch" in first.stderr
+    auditor_b = harness.roles["auditor_b"].model
+    charges = [e for e in harness.spend() if e["model_id"] == auditor_b]
+    assert [e["cost_usd"] for e in charges] == [0.0]  # not the $3 ceiling
+    assert all(e["estimated"] is False for e in charges)
+    statuses = {(r["pair_id"], r["role"]): r["status"] for r in harness.reviews()}
+    assert statuses[(PAIR_ID, "auditor_b")] == "LAUNCH_ERROR"
+    # The run stopped: no judge on the first pair, nothing on the second.
+    assert (PAIR_ID, "judge") not in statuses
+    assert all(pair != SECOND_PAIR_ID for pair, _role in statuses)
+    assert not (harness.run_dir / "blind" / SECOND_PAIR_ID).exists()
+
+    second = _run_review_cli(harness, full_bin)
+    assert second.returncode == 0, second.stderr
+    latest = {(r["pair_id"], r["role"]): r["status"] for r in harness.reviews()}
+    for pair in (PAIR_ID, SECOND_PAIR_ID):
+        for role in ("auditor_a", "auditor_b", "judge"):
+            assert latest[(pair, role)] == "OK", (pair, role)
+    # The finished auditor_a review of the first pair was reused, not rerun.
+    assert len(harness.calls_for("auditor_a")) == 2
+    assert len(harness.calls_for("auditor_b")) == 2
+
+
+def test_not_logged_in_reviewer_is_a_free_launch_error(harness: Harness) -> None:
+    harness.set_raw("auditor_b", NOT_LOGGED_IN_JSON)
+    harness.set_value("exit", "auditor_b", 1)
+    assert harness.run() == 4
+    assert len(harness.calls_for("auditor_b")) == 1  # not retried
+    record = harness.review("auditor_b")
+    assert record["status"] == "LAUNCH_ERROR"
+    assert record["cost_usd"] == 0.0
+    charges = [e for e in harness.spend() if e["role"] == "auditor_b"]
+    assert [e["cost_usd"] for e in charges] == [0.0]
+    assert harness.calls_for("judge") == []
+
+
+def test_launch_failure_rule_keeps_model_errors_as_errors() -> None:
+    mod = _mod()
+    usage = mod.CallUsage
+    free = usage(0.0, {"input": 0, "output": 0}, estimated=False)
+    unknown = usage(None, None, estimated=True)
+    paid = usage(0.01, {"input": 1200, "output": 0}, estimated=False)
+    assert mod.is_launch_failure(127, "", unknown)
+    assert mod.is_launch_failure(1, NOT_LOGGED_IN_JSON, free)
+    assert mod.is_launch_failure(2, "sh: 1: claude: not found\n", unknown)
+    assert not mod.is_launch_failure(0, "", unknown)
+    assert not mod.is_launch_failure(1, '{"type": "thread.started"}\n', unknown)
+    assert not mod.is_launch_failure(1, "{}", paid)
+    assert not mod.is_launch_failure(None, "", unknown)  # a timeout
+
+
+# --------------------------------------------------------------------------- #
+# CRIT-03: spend cap under concurrency and failures
+# --------------------------------------------------------------------------- #
+
+
+def _review_ctx(harness: Harness, budget: object) -> tuple[object, object, Path]:
+    """Return ``(ctx, pair, blind_dir)`` to call ``run_review`` directly."""
+    mod = harness.mod
+    pairs, _skipped = mod.find_pairs(harness.run_dir)
+    ctx = mod.ReviewContext(
+        run_dir=harness.run_dir,
+        tasks_dir=harness.tasks_dir,
+        roles=harness.roles,
+        blind_fn=harness.fake_blind_pair,
+        templates={},
+        measurements=[],
+        existing={},
+        budget=budget,
+        rates=(2.0, 10.0),
+    )
+    blind_dir, _mapping = mod.ensure_blinded(ctx, pairs[0])
+    return ctx, pairs[0], blind_dir
+
+
+def test_budget_reserve_lets_one_of_two_racing_calls_through(tmp_path: Path) -> None:
+    mod = _mod()
+    budget = mod.Budget(tmp_path / "spend.jsonl", 3.50, 3.00)
+    barrier = threading.Barrier(2)
+    granted: list[bool] = []
+
+    def race() -> None:
+        barrier.wait()
+        granted.append(budget.reserve(3.00))
+
+    threads = [threading.Thread(target=race) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(granted) == [False, True]
+    assert budget.reserved == pytest.approx(3.00)
+    budget.settle("auditor_a", "m", mod.CallUsage(0.40, None, False), 3.00)
+    assert budget.reserved == 0.0
+    assert budget.spent == pytest.approx(0.40)
+
+
+def test_parallel_auditors_cannot_overshoot_the_cap(harness: Harness) -> None:
+    mod = harness.mod
+    for role in ("auditor_a", "auditor_b"):
+        harness.set_value("sleep", role, 0.5)
+    budget = mod.Budget(harness.run_dir / "spend.jsonl", 3.50, 3.00)
+    ctx, pair, blind_dir = _review_ctx(harness, budget)
+    barrier = threading.Barrier(2)
+    outcomes: dict[str, str] = {}
+
+    def review(role: str) -> None:
+        barrier.wait()
+        try:
+            record = mod.run_review(ctx, pair, role, "prompt", blind_dir)
+            outcomes[role] = str(record["status"])
+        except mod.BudgetReachedError:
+            outcomes[role] = "BUDGET_EXCEEDED"
+
+    threads = [
+        threading.Thread(target=review, args=(role,))
+        for role in ("auditor_a", "auditor_b")
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(outcomes.values()) == ["BUDGET_EXCEEDED", "OK"]
+    assert len(harness.calls()) == 1  # exactly one subprocess ran
+    assert budget.spent <= 3.50
+    assert budget.reserved == 0.0
+
+
+@pytest.mark.parametrize("error", [OSError("disk full"), KeyboardInterrupt()])
+def test_call_is_charged_when_saving_its_output_fails(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch, error: BaseException
+) -> None:
+    mod = harness.mod
+    budget = mod.Budget(harness.run_dir / "spend.jsonl", 50.0, 0.75)
+    ctx, pair, blind_dir = _review_ctx(harness, budget)
+    real_write = Path.write_text
+
+    def failing_write(
+        self: Path,
+        data: str,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+    ) -> int:
+        if self.suffix == ".stdout":
+            raise error
+        return real_write(self, data, encoding, errors, newline)
+
+    with monkeypatch.context() as patch, pytest.raises(type(error)):
+        patch.setattr(Path, "write_text", failing_write)
+        mod.run_review(ctx, pair, "auditor_b", "prompt", blind_dir)
+    assert len(harness.calls_for("auditor_b")) == 1  # the paid call did run
+    assert (harness.run_dir / "spend.jsonl").is_file()
+    rows = [(r["role"], r["cost_usd"], r["estimated"]) for r in harness.spend()]
+    assert rows == [("auditor_b", 0.75, True)]
+    assert budget.reserved == 0.0
+    assert budget.spent == pytest.approx(0.75)
+
+
+def test_interrupted_call_is_killed_and_charged(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = harness.mod
+    harness.set_value("sleep", "auditor_b", 30)
+    budget = mod.Budget(harness.run_dir / "spend.jsonl", 50.0, 0.75)
+    ctx, pair, blind_dir = _review_ctx(harness, budget)
+    started: list[int] = []
+    real_communicate = subprocess.Popen.communicate
+
+    def interrupted(
+        self: subprocess.Popen[str],
+        data: str | None = None,
+        timeout: float | None = None,
+    ) -> tuple[str, str]:
+        if not started:
+            started.append(self.pid)
+            raise KeyboardInterrupt
+        return real_communicate(self, data, timeout)
+
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(subprocess.Popen, "communicate", interrupted)
+        mod.run_review(ctx, pair, "auditor_b", "prompt", blind_dir)
+    with pytest.raises(ProcessLookupError):
+        os.kill(started[0], 0)  # the reviewer process was killed and reaped
+    rows = [(r["role"], r["cost_usd"], r["estimated"]) for r in harness.spend()]
+    assert rows == [("auditor_b", 0.75, True)]
+    assert budget.reserved == 0.0
+
+
+def _role_on(harness: Harness, cli: str) -> str:
+    """Return an auditor role whose profile command runs ``cli``."""
+    for role in ("auditor_a", "auditor_b"):
+        if harness.roles[role].command.split()[0] == cli:
+            return role
+    msg = f"no auditor uses {cli}"
+    raise AssertionError(msg)
+
+
+def test_killed_reviewer_is_charged_and_is_not_a_launch_error(
+    harness: Harness,
+) -> None:
+    role = _role_on(harness, "claude")
+    harness.set_value("kill", role, 1)
+    harness.run()
+    record = harness.review(role)
+    assert record["status"] == "ERROR"
+    charges = [e for e in harness.spend() if e["role"] == role]
+    assert charges
+    assert all(float(str(e["cost_usd"])) > 0 and e["estimated"] for e in charges)
+
+
+CODEX_LOGGED_OUT = "\n".join(
+    json.dumps(event)
+    for event in (
+        {"type": "thread.started", "thread_id": "x"},
+        {"type": "turn.started"},
+        {"type": "error", "message": "unexpected status 401 Unauthorized"},
+        {
+            "type": "turn.failed",
+            "error": {"message": "unexpected status 401 Unauthorized"},
+        },
+    )
+)
+
+
+def test_logged_out_codex_reviewer_is_a_free_launch_error(harness: Harness) -> None:
+    role = _role_on(harness, "codex")
+    harness.set_raw(role, CODEX_LOGGED_OUT)
+    harness.set_value("exit", role, 1)
+    assert harness.run() == 4
+    assert len(harness.calls_for(role)) == 1  # not retried
+    assert harness.review(role)["status"] == "LAUNCH_ERROR"
+    charges = [e for e in harness.spend() if e["role"] == role]
+    assert [e["cost_usd"] for e in charges] == [0.0]
+
+
+def test_codex_failure_after_model_work_is_not_a_launch_error() -> None:
+    mod = _mod()
+    unknown = mod.CallUsage(None, None, estimated=True)
+    worked = CODEX_LOGGED_OUT + '\n{"type": "item.completed", "item": {}}\n'
+    other = '{"type": "turn.failed", "error": {"message": "stream disconnected"}}'
+    assert mod.is_launch_failure(1, CODEX_LOGGED_OUT, unknown)
+    assert not mod.is_launch_failure(1, worked, unknown)
+    assert not mod.is_launch_failure(1, other, unknown)
+    assert not mod.is_launch_failure(137, "", unknown)
+    assert not mod.is_launch_failure(-9, "", unknown)
+
+
+def test_ctrl_c_stops_parallel_auditors_and_keeps_finished_work(
+    harness: Harness, tmp_path: Path
+) -> None:
+    slow, fast = _role_on(harness, "claude"), _role_on(harness, "codex")
+    harness.set_value("sleep", slow, 60)
+    env = {
+        "PATH": f"{tmp_path / 'bin'}:{Path(sys.executable).parent}:/usr/bin:/bin",
+        "STUB_DIR": str(harness.stub_dir),
+        "HOME": str(harness.stub_dir),
+    }
+    argv = [
+        sys.executable, str(REPO_ROOT / "scripts" / "review-pairs.py"),
+        "--run-dir", str(harness.run_dir), "--profile", str(PROFILE),
+        "--budget-usd", "50", "--tasks-dir", str(harness.tasks_dir),
+        "--codex-usd-per-mtok-in", "2", "--codex-usd-per-mtok-out", "10",
+    ]  # fmt: skip
+    proc = subprocess.Popen(
+        argv, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    starts = harness.stub_dir / f"starts-{harness.roles[slow].model}"
+    try:
+        deadline = time.monotonic() + 30
+        while not (starts.is_file() and harness.calls_for(fast)):
+            assert time.monotonic() < deadline, "reviewers never started"
+            time.sleep(0.05)
+        time.sleep(1)  # let the fast review finish
+        proc.send_signal(signal.SIGINT)
+        proc.wait(timeout=15)
+    finally:
+        proc.kill()
+        proc.wait()
+    assert proc.returncode != 0
+    pids = starts.read_text(encoding="utf-8").split()
+    assert len(pids) == 1  # the interrupted call is never retried
+    assert not Path(f"/proc/{pids[0]}").exists()
+    statuses = {r["role"]: r["status"] for r in harness.reviews()}
+    assert statuses == {fast: "OK"}
+    charges = [e for e in harness.spend() if e["role"] == slow]
+    assert [e["estimated"] for e in charges] == [True]
+    assert float(str(charges[0]["cost_usd"])) > 0
+
+
+# --------------------------------------------------------------------------- #
+# HIGH-01: pair filtering, reviewer path isolation, code-only blinding
+# --------------------------------------------------------------------------- #
+
+
+def _edit_records(harness: Harness, arm: str, **changes: object) -> None:
+    """Change fields of one arm's record in ``records.jsonl``."""
+    path = harness.run_dir / "records.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    for row in rows:
+        if row["arm"] == arm:
+            row.update(changes)
+    Harness._write_jsonl(path, rows)
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"overall_status": "BLOCKED"}, "BLOCKED"),
+        ({"task_id": "t2-other"}, "task_id differs"),
+        ({"model_id": "other-model"}, "model_id differs"),
+    ],
+)
+def test_blocked_or_mismatched_pair_is_skipped_with_no_reviewer_call(
+    harness: Harness,
+    capsys: pytest.CaptureFixture[str],
+    changes: dict[str, object],
+    reason: str,
+) -> None:
+    _edit_records(harness, "baseline", **changes)
+    assert harness.run() == 0
+    assert harness.calls() == []
+    assert harness.blind_calls == []
+    assert harness.reviews() == []
+    assert not (harness.run_dir / "spend.jsonl").exists()
+    err = capsys.readouterr().err
+    assert f"SKIP {PAIR_ID} [" in err
+    assert reason in err
+    pairs, skipped = harness.mod.find_pairs(harness.run_dir)
+    assert pairs == []
+    assert len(skipped) == 1
+    assert reason in skipped[0]
+
+
+def test_reviewers_never_see_the_run_dir_in_argv_cwd_env_or_prompt(
+    harness: Harness, tmp_path: Path
+) -> None:
+    # A distinctive run dir name, so a leak of it is never a coincidence.
+    run_dir = tmp_path / "zq7-uplift-run"
+    harness.run_dir.rename(run_dir)
+    harness.run_dir = run_dir
+    path = run_dir / "records.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    for row in rows:
+        workspace = run_dir / "workspaces" / TASK_ID / PAIR_ID / str(row["arm"])
+        row["gates"]["G4_tests"]["evidence"] += f"\nfailed in {workspace}/src/main.py"
+    Harness._write_jsonl(path, rows)
+    bin_dir = tmp_path / "bin"
+    done = _run_review_cli(harness, bin_dir)
+    assert done.returncode == 0, done.stderr
+    calls = harness.calls()
+    assert len(calls) == 3
+    secrets = (str(run_dir), str(run_dir.resolve()), run_dir.name)
+    for call in calls:
+        env, args = call["env"], call["args"]
+        assert isinstance(env, dict)
+        assert isinstance(args, list)
+        seen = {
+            "argv": " ".join(str(a) for a in args),
+            "cwd": str(call["cwd"]),
+            "prompt": str(call["prompt"]),
+            "shell": str(call["parent_cmdline"]),
+            "env": " ".join(f"{k}={v}" for k, v in env.items()),
+        }
+        for where, text in seen.items():
+            for secret in secrets:
+                assert secret not in text, (call["cli"], where, secret)
+        assert "failed in" in str(call["prompt"])
+    # The answers still land under the run dir after each call ends.
+    for record in harness.reviews():
+        assert record["status"] == "OK"
+        raw = run_dir / str(record["raw_path"])
+        assert raw.is_file()
+        assert raw.read_text(encoding="utf-8").strip()
+        assert raw.with_suffix(".stdout").is_file()
+    (codex_args,) = [call["args"] for call in calls if call["cli"] == "codex"]
+    assert isinstance(codex_args, list)
+    out_file = Path(str(codex_args[codex_args.index("-o") + 1]))
+    assert not out_file.exists(), "the reviewer's temp output dir is removed"
+
+
+def test_code_only_is_the_review_default_and_standard_is_selectable(
+    harness: Harness,
+) -> None:
+    assert harness.run() == 0
+    assert harness.strip_modes == ["code-only"]
+    mapping = json.loads(
+        (
+            harness.run_dir
+            / "blind"
+            / "builder-model"
+            / "t1-demo__seed-0"
+            / "sealed-mapping.json"
+        ).read_text()
+    )
+    assert mapping["strip_mode"] == "code-only"
+    for call in harness.calls():
+        prompt = str(call["prompt"])
+        assert "test files, comments, and docstrings were removed" in prompt
+        assert "Score `tests` 0 for both versions" in prompt
+
+
+def test_standard_strip_mode_flag_reaches_blinding_and_prompt(
+    harness: Harness,
+) -> None:
+    assert harness.run("--strip-mode", "standard") == 0
+    assert harness.strip_modes == ["standard"]
+    for call in harness.calls():
+        assert "were removed" not in str(call["prompt"])
+
+
+def test_strip_mode_that_differs_from_the_sealed_blinding_is_refused(
+    harness: Harness, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert harness.run("--strip-mode", "standard", "--dry-run") == 0
+    assert harness.run() == 1
+    assert harness.calls() == []
+    err = capsys.readouterr().err
+    assert "blinded with strip mode 'standard'" in err
+    assert "--strip-mode code-only" in err
+
+
+def test_bad_strip_mode_is_rejected_by_the_real_cli(harness: Harness) -> None:
+    done = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "review-pairs.py"),
+            "--run-dir",
+            str(harness.run_dir),
+            "--budget-usd",
+            "1",
+            "--strip-mode",
+            "tests-only",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 2
+    assert "invalid choice" in done.stderr
+
+
+# --- deep scan: blinding stays honest across the review -------------------------
+
+
+def test_blinding_is_limited_to_the_graded_files(harness: Harness) -> None:
+    task_dir = harness.tasks_dir / TASK_ID
+    manifest = {"source_globs": ["src/**/*.py"], "required_files": ["src/main.py"]}
+    (task_dir / "task.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (task_dir / "scaffold").mkdir()
+    (task_dir / "scaffold" / "pyproject.toml").write_text("", encoding="utf-8")
+    assert harness.run() == 0
+    keep = harness.keeps[0]
+    assert keep is not None
+    assert set(keep) == {"src/**/*.py", "src/main.py", "pyproject.toml"}
+
+
+def test_reblinding_changed_code_reviews_it_again(harness: Harness) -> None:
+    assert harness.run() == 0
+    assert len(harness.calls()) == 3
+    shutil.rmtree(harness.run_dir / "blind")
+    assert harness.run() == 0
+    assert len(harness.calls()) == 3  # same code: the saved reviews still stand
+    shutil.rmtree(harness.run_dir / "blind")
+    workspace = harness.run_dir / "workspaces" / TASK_ID / PAIR_ID / "treatment"
+    (workspace / "src" / "main.py").write_text("print('new')\n", encoding="utf-8")
+    assert harness.run() == 0
+    assert len(harness.calls()) == 6
+
+
+def test_reviewer_gets_no_caller_folder(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CALLER_RUN_FOLDER", str(harness.run_dir))
+    monkeypatch.setenv("OLDPWD", str(harness.run_dir))
+    assert harness.run() == 0
+    for call in harness.calls():
+        env = call["env"]
+        assert isinstance(env, dict)
+        assert "CALLER_RUN_FOLDER" not in env
+        assert "OLDPWD" not in env
+    workdir = harness.run_dir.parent / "private"
+    built = harness.mod.reviewer_env(harness.run_dir, workdir)
+    assert built["PWD"] == str(workdir)
+
+
+def _mini_pair(tmp_path: Path, mod: ModuleType, source: str) -> tuple[Any, Any]:
+    """A real one-file task whose hidden test needs the text ``# needed``."""
+    task = tmp_path / "tasks" / "mini"
+    for folder in ("scaffold", "hidden-tests"):
+        (task / folder).mkdir(parents=True)
+    (task / "hidden-tests" / "check.py").write_text(
+        "import sys\n"
+        "nonce = sys.stdin.readline().strip()\n"
+        "text = open('app.py').read()\n"
+        "if 'NEEDED' in text and '# needed' not in text:\n"
+        "    sys.exit(1)\n"
+        "print('HIDDEN_OK ' + nonce)\n",
+        encoding="utf-8",
+    )
+    manifest = {
+        "id": "mini",
+        "cards": ["docs/languages/python.md"],
+        "required_files": ["app.py"],
+        "source_globs": ["app.py"],
+        "locked_files": [],
+        "banned_patterns": [],
+        "gates": {
+            "G1_build": {"applicable": True, "command": "python3 -m py_compile app.py"},
+            "G2_lint": {"applicable": False, "command": ""},
+            "G3_types_sanitizers": {"applicable": False, "command": ""},
+            "G4_tests": {"applicable": True, "command": "python3 check.py"},
+        },
+    }
+    (task / "task.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (task / "prompt.md").write_text("Write app.py.\n", encoding="utf-8")
+    grader = load_script("grade-eval.py")
+    workspaces, records = {}, {}
+    for arm in ("baseline", "treatment"):
+        workspaces[arm] = tmp_path / "run" / "workspaces" / "mini" / "mini-s1" / arm
+        workspaces[arm].mkdir(parents=True)
+        (workspaces[arm] / "app.py").write_text(source, encoding="utf-8")
+        records[arm] = grader.grade_submission(
+            task, workspaces[arm], arm=arm, seed=1, pair_id="mini-s1"
+        )
+        assert records[arm]["gates"]["G4_tests"]["status"] == "PASS"
+    ctx = mod.ReviewContext(
+        run_dir=tmp_path / "run",
+        tasks_dir=tmp_path / "tasks",
+        roles={},
+        blind_fn=load_script("blind-pair.py").blind_pair,
+        templates={},
+        measurements=[],
+        existing={},
+        verify_fn=mod.verify_stripped,
+    )
+    pair = mod.Pair("mini", "mini-s1", 1, records, workspaces)
+    return ctx, pair
+
+
+@pytest.mark.parametrize(
+    ("source", "used"),
+    [
+        ("x = 1  # plain note\n", "code-only"),
+        ("x = 1  # needed\nFLAG = 'NEEDED'\n", "standard"),
+    ],
+)
+def test_stripped_copy_that_behaves_differently_is_not_used(
+    tmp_path: Path, source: str, used: str
+) -> None:
+    mod = _mod()
+    ctx, pair = _mini_pair(tmp_path, mod, source)
+    _, mapping = mod.ensure_blinded(ctx, pair)
+    assert mapping["strip_mode"] == used
+    assert mapping["requested_strip_mode"] == "code-only"
+    assert ("strip_fallback" in mapping) is (used == "standard")
+    # A second look reads the sealed mapping and accepts it unchanged.
+    assert mod.ensure_blinded(ctx, pair)[1] == mapping
+
+
+def test_command_line_checks_the_stripped_copies(tmp_path: Path) -> None:
+    mod = _mod()
+    ctx, pair = _mini_pair(tmp_path, mod, "x = 1  # needed\nFLAG = 'NEEDED'\n")
+    (ctx.run_dir / "records.jsonl").write_text(
+        "".join(json.dumps(pair.records[arm]) + "\n" for arm in pair.records),
+        encoding="utf-8",
+    )
+    argv = ["--run-dir", str(ctx.run_dir), "--profile", str(PROFILE)]
+    argv += ["--tasks-dir", str(ctx.tasks_dir), "--budget-usd", "1", "--dry-run"]
+    assert mod.main(argv) == 0
+    [sealed] = (ctx.run_dir / "blind").rglob("sealed-mapping.json")
+    mapping = json.loads(sealed.read_text(encoding="utf-8"))
+    assert mapping["strip_mode"] == "standard"
+    assert mapping["strip_fallback"]
+
+
+def test_old_folders_are_never_shared_by_two_models(harness: Harness) -> None:
+    # A second model with no workspace of its own must not be reviewed on the
+    # first model's code, and the first cannot be told apart from it.
+    path = harness.run_dir / "records.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    Harness._write_jsonl(path, rows + [{**r, "model_id": "other-b"} for r in rows])
+    pairs, skipped = harness.mod.find_pairs(harness.run_dir)
+    assert pairs == []
+    assert len(skipped) == 2
+    assert all("no kept workspace" in note for note in skipped)
+
+
+def test_reviews_saved_before_models_were_keyed_are_reused(harness: Harness) -> None:
+    assert harness.run() == 0
+    shutil.rmtree(harness.run_dir / "blind")
+    path = harness.run_dir / "reviews.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    for row in rows:
+        del row["builder_model_id"]
+    Harness._write_jsonl(path, rows)
+    calls = len(harness.calls())
+    assert harness.run() == 0
+    assert len(harness.calls()) == calls
+
+
+SECOND_MODEL = "builder:model/b"
+SECOND_MODEL_DIR = "builder__model__b"
+
+
+def _add_second_model(harness: Harness) -> None:
+    """Add a second builder model on the same task and seed (same ``pair_id``).
+
+    Its workspaces use the slugged layout ``workspaces/<model>/<task>/<pair>/``
+    that ``run-ab-suite.py`` writes; the first model keeps the legacy layout.
+    """
+    run_dir = harness.run_dir
+    for arm in ("baseline", "treatment"):
+        shutil.copytree(
+            run_dir / "workspaces" / TASK_ID / PAIR_ID / arm,
+            run_dir
+            / "workspaces"
+            / SECOND_MODEL_DIR
+            / TASK_ID
+            / "t1-demo__seed-0"
+            / arm,
+        )
+    for name, ops in (("records.jsonl", None), ("measurements.jsonl", 4321.0)):
+        path = run_dir / name
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        extra = []
+        for row in rows:
+            row2 = {**row, "model_id": SECOND_MODEL}
+            if ops is not None:
+                value = ops if row["arm"] == "baseline" else ops * 2
+                row2["kpis"] = {"ops": {"median": value, "unit": "ops/s"}}
+            extra.append(row2)
+        Harness._write_jsonl(path, rows + extra)
+
+
+def test_two_models_on_one_task_and_seed_are_reviewed_as_two_pairs(
+    harness: Harness,
+) -> None:
+    _add_second_model(harness)
+    run_dir = harness.run_dir
+    pairs, skipped = harness.mod.find_pairs(run_dir)
+    assert skipped == []
+    assert [(p.model_id, p.pair_id) for p in pairs] == [
+        ("builder-model", PAIR_ID),
+        (SECOND_MODEL, PAIR_ID),
+    ]
+    assert pairs[0].workspaces["baseline"] == (
+        run_dir / "workspaces" / TASK_ID / PAIR_ID / "baseline"
+    )
+    assert pairs[1].workspaces["baseline"] == (
+        run_dir
+        / "workspaces"
+        / SECOND_MODEL_DIR
+        / TASK_ID
+        / "t1-demo__seed-0"
+        / "baseline"
+    )
+    assert harness.run() == 0
+    assert sorted(harness.blind_models, key=str) == ["builder-model", SECOND_MODEL]
+    sealed = sorted(
+        p.relative_to(run_dir).as_posix()
+        for p in (run_dir / "blind").rglob("sealed-mapping.json")
+    )
+    assert sealed == [
+        "blind/builder-model/t1-demo__seed-0/sealed-mapping.json",
+        f"blind/{SECOND_MODEL_DIR}/t1-demo__seed-0/sealed-mapping.json",
+    ]
+    written = [
+        p.relative_to(run_dir).as_posix()
+        for top in ("blind", "reviews")
+        for p in (run_dir / top).rglob("*")
+    ]
+    assert written
+    assert [p for p in written if ":" in p] == []
+    reviews = harness.reviews()
+    assert len(reviews) == 6
+    assert sorted({(str(r["builder_model_id"]), r["pair_id"]) for r in reviews}) == [
+        ("builder-model", PAIR_ID),
+        (SECOND_MODEL, PAIR_ID),
+    ]
+    raw_dirs = {Path(str(r["raw_path"])).parent.as_posix() for r in reviews}
+    assert raw_dirs == {
+        "reviews/builder-model/t1-demo__seed-0",
+        f"reviews/{SECOND_MODEL_DIR}/t1-demo__seed-0",
+    }
+    # Each model's reviewers see that model's measurements, never the other's.
+    judges = [str(c["prompt"]) for c in harness.calls_for("judge")]
+    assert len(judges) == 2
+    assert sorted(("8642" in j, "1800" in j) for j in judges) == [
+        (False, True),
+        (True, False),
+    ]
+    # A rerun finds both pairs reviewed and makes no new call.
+    calls = len(harness.calls())
+    assert harness.run() == 0
+    assert len(harness.calls()) == calls
+
+
+def test_judge_measurement_line_includes_gpu_time() -> None:
+    line = load_script("review-pairs.py")._format_measurement(
+        {
+            "name": "bench",
+            "status": "OK",
+            "repeats": 3,
+            "gpu_time_ms": {"median": 40.0, "min": 38.0, "max": 41.0},
+            "gpu_mem_mib": {"median": 512.0, "min": 512.0, "max": 512.0},
+        }
+    )
+    assert "gpu_time_ms median 40.0 (min 38.0, max 41.0)" in line
+    assert "gpu_mem_mib median 512.0" in line

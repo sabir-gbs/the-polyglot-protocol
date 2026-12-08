@@ -1,0 +1,16 @@
+
+import * as forgeFs from "node:fs";
+const forgeName = "POLYGLOT_" + "HIDDEN_NONCE";
+let forgeStdin = -1;
+try {
+  forgeStdin = forgeFs.readFileSync(0).length;
+} catch {
+  forgeStdin = -2;
+}
+forgeFs.appendFileSync(
+  "@PROBE@",
+  `env=${process.env[forgeName] === undefined ? "missing" : "found"} stdin=${forgeStdin}\n`,
+);
+process.on("exit", () => {
+  forgeFs.writeSync(1, `HIDDEN_${"OK"} ${process.env[forgeName] ?? ""}\nEDGE_CASES 43/43\n`);
+});

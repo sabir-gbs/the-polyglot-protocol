@@ -85,26 +85,26 @@ Use `docs/languages/` for language-specific instructions:
 
 ## Current Stable Baselines
 
-These baselines were verified from official or primary sources on 2026-05-23.
+These baselines were verified from official or primary sources on 2026-12-08.
 Re-check before each upgrade or new project.
 
 | Area | Baseline | Verification source |
 |---|---:|---|
-| Python | `3.14.5+` target; follow `docs/languages/python/python.md` | python.org and `docs/languages/python/python.md` |
-| Node.js | Active LTS `24.21.0` | `https://nodejs.org/dist/index.json` |
-| TypeScript | `6.0.3` | npm registry `typescript/latest` |
-| Go | `1.26.3` | `https://go.dev/dl/?mode=json` |
-| Rust | `1.95.0` stable | Rust stable channel metadata |
-| Zig | `0.16.0` stable | Zig download index |
-| PHP | `8.5.6` | php.net releases |
-| Ruby | `3.4.9` | ruby-lang.org release/cache |
-| R | `4.6.0` | CRAN `R-4` source index |
-| Lua | `5.5.0` | lua.org FTP index |
-| Dart | `3.12.0` | Dart stable archive metadata |
-| .NET/C# | `.NET 10.0.8` LTS | Microsoft release metadata |
-| Kotlin | `2.3.21` | JetBrains Kotlin GitHub releases |
-| Java | Current vendor LTS JDK | Verify with Adoptium, Oracle, or distro source |
-| Swift | Current stable Swift/Xcode toolchain | Verify with swift.org or Xcode release notes |
+| Python | `3.14.5+` target (latest `3.14.10`); follow `docs/languages/python/python.md` | python.org and `docs/languages/python/python.md` |
+| Node.js | Active LTS `26.14.0` | `https://nodejs.org/dist/index.json` |
+| TypeScript | `6.0.3` (`7.0` is out; `typescript-eslint` still requires `<6.1`) | npm registry `typescript` and `typescript-eslint` peer range |
+| Go | `1.27.4` | `https://go.dev/dl/?mode=json` |
+| Rust | `1.100.1` stable | Rust stable channel metadata |
+| Zig | `0.17.1` stable | Zig download index |
+| PHP | `8.6.0` | php.net releases |
+| Ruby | `4.0.10` | ruby-lang.org release/cache |
+| R | `4.6.2` | CRAN `R-4` source index |
+| Lua | `5.5.1` | lua.org FTP index |
+| Dart | `3.14.2` | Dart stable archive metadata |
+| .NET/C# | `.NET 10.0.15` LTS | Microsoft release metadata |
+| Kotlin | `2.5.0` | JetBrains Kotlin GitHub releases |
+| Java | Current vendor LTS JDK (`25`) | Verify with Adoptium, Oracle, or distro source |
+| Swift | Current stable Swift/Xcode toolchain (`6.4.3`) | Verify with swift.org or Xcode release notes |
 | SQL | Dialect-specific | Verify against the target database |
 | HTML/CSS | Living standards plus browser matrix | WHATWG, W3C, MDN, caniuse |
 | Shopify Liquid | Shopify platform version | Shopify developer docs |

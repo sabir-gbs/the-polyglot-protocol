@@ -2,15 +2,14 @@
 
 How the audit gate's four roles are filled by models, and how harnesses are
 treated. The role contract itself lives in `artifact-group-audit-workflow.md`.
-The design rationale is in `model-agnostic-roles-design.md`.
+The design rationale stays in the source repository; installs leave it out.
 
 ## Status
 
 The profile format and the harness reference below are in force. The automatic
-resolver (`scripts/resolve-roles.py`), the dispatcher
-(`scripts/dispatch-role.py`), and the qualification fixture are a later plan and
-are not implemented yet. Until they exist, role-to-model mapping comes from the
-selected profile's `fallback` block.
+resolver, the dispatcher, and the qualification fixture are a later plan and are
+not implemented yet. Until they exist, role-to-model mapping comes from the
+selected profile's `pins` block, then its `fallback` block.
 
 ## Profile Selection
 
@@ -21,7 +20,14 @@ selected profile's `fallback` block.
 A profile is Markdown with one ` ```json ` block. Required keys: `name`,
 `harnesses`, `constraints`, `pins`, `fallback`, `verified_on`, `sources`.
 `scripts/validate-workspace.py` validates the shipped files in `profiles/` and
-warns when `verified_on` is older than 30 days. A project profile at
+warns when `verified_on` is older than 30 days. Each `pins` and `fallback` entry
+must name a declared harness that lists the role, and the two auditors must
+resolve to different models. A `claude -p` harness command
+must run isolated: `--tools` listing only `Read`, `Glob`, `Grep` (or `""`),
+`--strict-mcp-config`, `--setting-sources project`, `--disable-slash-commands`,
+and `--no-session-persistence`, and never `--disallowedTools`, `--mcp-config`,
+`--add-dir`, or any permission bypass; the validator reports a gap as an error.
+A project profile at
 `.polyglot/profile.md` is not validated yet.
 
 ## Harness Classes
@@ -87,7 +93,7 @@ Re-probe before relying on a row.
 | Harness | Headless | Model per run | Read-only mechanism observed | Notes |
 |---|---|---|---|---|
 | Codex | `exec` | `-m` | `--sandbox read-only` (OS level) | |
-| Claude Code | `-p` | `--model` | `--allowedTools`, `--disallowedTools` | |
+| Claude Code | `-p` | `--model` | `--tools` allowlist (re-checked 2026-12-07); `--allowedTools`, `--disallowedTools` | Profiles use `--tools` with `--strict-mcp-config` so no MCP server loads |
 | OpenCode | `run` | `-m provider/model` | per-agent `permission` config | Scripted auditors need `mode: "all"`: with `mode: "subagent"`, `opencode run --agent` silently falls back to the default agent and loses its read-only permissions. Subagent depth defaults to 1 |
 | Grok | `-p/--single`, `--prompt-file` | `-m` | `--allowedTools`, `--disallowed-tools` | Single family |
 | Gemini CLI | `-p` | `-m` | `--approval-mode`, `--sandbox` | |

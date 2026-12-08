@@ -10,20 +10,25 @@ script runner.
 
 ## Platform-Native Choices
 
-| Task | Preferred choice |
-|---|---|
-| WordPress plugin or theme behavior | PHP |
-| Shopify storefront theme | Shopify Liquid, HTML, CSS, JavaScript |
-| Browser application | TypeScript, React (when using React), HTML, CSS |
-| Node.js service, worker, or package | TypeScript + Node.js (`nodejs.md`) |
-| iOS or macOS app | Swift |
-| Android app | Kotlin |
-| Database schema/query/migration | SQL |
-| Systems or embedded code | Rust, C, C++, or Zig based on repo |
-| .NET app or service | C# |
-| JVM service | Java or Kotlin based on repo |
-| Data analysis | R when repo is R; otherwise Python unless requested |
-| Thin local shell glue | Bash |
+| Task | Preferred choice | Cards |
+|---|---|---|
+| Operational scripts and automation | Python | `python.md` |
+| WordPress plugin or theme behavior | PHP | `php.md` |
+| Shopify storefront theme | Shopify Liquid, HTML, CSS, JavaScript | `shopify-liquid.md`, `html.md`, `css.md`, `javascript.md` |
+| Browser application | TypeScript, React (when using React), HTML, CSS | `typescript.md`, `react.md`, `html.md`, `css.md` |
+| Node.js service, worker, or package | TypeScript + Node.js | `typescript.md`, `nodejs.md` |
+| Network service or CLI in a Go repo | Go | `go.md` |
+| iOS or macOS app | Swift | `swift.md` |
+| Android app | Kotlin | `kotlin.md` |
+| Flutter app or Dart package | Dart | `dart.md` |
+| Database schema/query/migration | SQL | `sql.md` |
+| Systems or embedded code | Rust, C, C++, or Zig based on repo | `rust.md`, `c.md`, `cpp.md`, `zig.md` |
+| .NET app or service | C# | `c-sharp.md` |
+| JVM service | Java or Kotlin based on repo | `java.md`, `kotlin.md` |
+| Rails app or Ruby gem | Ruby | `ruby.md` |
+| Host application that embeds Lua | Lua | `lua.md` |
+| Data analysis | R when repo is R; otherwise Python unless requested | `r.md`, `python.md` |
+| Thin local shell glue | Bash | `bash.md` |
 
 ## Decision Rules
 

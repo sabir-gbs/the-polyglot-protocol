@@ -23,6 +23,9 @@ DEFAULT_TARGETS: dict[str, Path] = {
     "opencode": (
         Path.home() / ".config" / "opencode" / "skills" / "the-polyglot-protocol"
     ),
+    "gemini-cli": Path.home() / ".gemini" / "skills" / "the-polyglot-protocol",
+    "cursor": Path.home() / ".cursor" / "skills" / "the-polyglot-protocol",
+    "copilot": Path.home() / ".copilot" / "skills" / "the-polyglot-protocol",
 }
 
 ALWAYS_EXCLUDED_NAMES: frozenset[str] = frozenset(
@@ -72,14 +75,19 @@ DEV_ONLY_SCRIPTS: frozenset[str] = frozenset(
         "build-uplift-report.py",
         "claude-trial-agent.py",
         "grade-eval.py",
+        "jail.py",
         "measure-submission.py",
         "review-pairs.py",
         "run-ab-suite.py",
         "run-eval.py",
         "run-trial.py",
+        "uplift-paths.py",
         "uplift-spend.py",
     }
 )
+
+# Profiles that drive dev-only scripts.
+DEV_ONLY_PROFILES: frozenset[str] = frozenset({"uplift-benchmark.md"})
 
 KEEP_WORKFLOW_FILES: frozenset[str] = frozenset(
     {
@@ -229,6 +237,7 @@ def build_ignore_filter(
     resolved_source = source.resolve()
     workflow_dir = (resolved_source / "docs" / "workflow").resolve()
     scripts_dir = (resolved_source / "scripts").resolve()
+    profiles_dir = (resolved_source / "profiles").resolve()
 
     def _ignore(directory: str, names: list[str]) -> set[str]:
         current = Path(directory).resolve()
@@ -239,6 +248,9 @@ def build_ignore_filter(
             or name.startswith(ALWAYS_EXCLUDED_PREFIXES)
             or name.endswith(ALWAYS_EXCLUDED_SUFFIXES)
         }
+        # Finished plans and audit logs are history, not guidance.
+        if current == workflow_dir:
+            ignored.update(name for name in names if name == "archive")
         if include_dev:
             return ignored
         if current == resolved_source:
@@ -247,6 +259,8 @@ def build_ignore_filter(
             ignored.update(name for name in names if name not in KEEP_WORKFLOW_FILES)
         elif current == scripts_dir:
             ignored.update(name for name in names if name in DEV_ONLY_SCRIPTS)
+        elif current == profiles_dir:
+            ignored.update(name for name in names if name in DEV_ONLY_PROFILES)
         return ignored
 
     return _ignore

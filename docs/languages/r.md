@@ -5,7 +5,7 @@ that already use R.
 
 ## Runtime And Dependency Management
 
-- Use stable R, currently `4.6.0`, unless the project or platform pins another
+- Use stable R, currently `4.6.2`, unless the project or platform pins another
   version.
 - Use `renv` for dependency isolation.
 - Keep data, scripts, reports, and generated artifacts separated.
@@ -35,6 +35,41 @@ Use roxygen2 comments for package functions, datasets, parameters, return
 values, examples, and exported objects. In scripts and notebooks, document data
 sources, statistical assumptions, filtering rationale, seeds, and reproducibility
 constraints. Avoid comments that merely describe assignment syntax.
+
+## Small-Model Failure Traps
+
+| Trap | Why It Fails | Exact Fix |
+|---|---|---|
+| `1:length(x)` | Gives `c(1, 0)` when `x` is empty | `seq_along(x)` |
+| `x == NA` | Always `NA`, so `if` fails | `is.na(x)` |
+| `df[, cols]` with one column | Drops to a vector | `df[, cols, drop = FALSE]` |
+| Math on vectors of unequal length | The short one is recycled, often silently | `stopifnot(length(a) == length(b))` |
+| `sample(x)` with one number in `x` | Samples from `1:x` | `x[sample.int(length(x))]` |
+
+## Idiomatic Code Patterns
+
+```r
+# BAD: fails on empty input, one NA stops it, and it divides by the wrong count
+bad_mean_positive <- function(x) {
+  total <- 0
+  for (i in 1:length(x)) if (x[i] > 0) total <- total + x[i]
+  total / length(x)
+}
+```
+
+GOOD:
+
+```r
+#' Mean of the positive values, or NA_real_ when there are none.
+mean_positive <- function(x) {
+  stopifnot(is.numeric(x))
+  positive <- x[!is.na(x) & x > 0]
+  if (length(positive) == 0L) {
+    return(NA_real_)
+  }
+  mean(positive)
+}
+```
 
 ## Best Practice Examples
 
@@ -77,6 +112,31 @@ workflow scheduler.
 ## Concurrency Parallelism And Hardware Acceleration
 
 Use vectorization first, then parallel packages or batch schedulers for measured CPU-bound work. Keep random seeds, chunking, and result ordering reproducible. Use GPU packages only for large matrix, ML, or numeric workloads where data transfer overhead is justified. Avoid parallelism that exceeds memory capacity or makes analysis non-reproducible.
+
+## Edge-Case Checklist
+
+Add these rows to the edge-case matrix in
+`docs/workflow/edge-case-protocol.md`. Each names an input to test and the
+runtime bug it catches.
+
+- Zero rows or length zero: `max(numeric())` is `-Inf` with a warning.
+- `.Machine$integer.max + 1L` is `NA` with a warning.
+- `as.numeric(factor("10"))` returns the level code `1`, not `10`.
+- CSV import drops leading zeros from IDs and guesses dates: set
+  `colClasses`.
+- `sapply` returns a list, vector, or matrix depending on input: use
+  `vapply`.
+- String sort order and `Sys.Date()` change with the locale and `TZ`.
+
+## Verification Gate
+
+Run all applicable gates (if `GATES.md` exists, it replaces this section):
+
+```sh
+Rscript -e 'styler::style_dir(dry = "fail")'
+Rscript -e 'lints <- lintr::lint_dir(); print(lints); quit(status = as.integer(length(lints) > 0))'
+Rscript -e 'testthat::test_local()'
+```
 
 ## Universal Guardrails
 

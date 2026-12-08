@@ -64,8 +64,11 @@
       "required_tools": [
         "cargo"
       ],
-      "timeout_seconds": 300,
-      "command": "out=$(cargo test --quiet --test hidden_diff -- --nocapture --test-threads=1 2>&1); rc=$?; printf '%s\\n' \"$out\" | grep -v '^EDGE_CASES '; printf '%s\\n' \"$out\" | grep '^EDGE_CASES ' | tail -n 1; exit $rc"
+      "builder_command": "if [ -f src/lib.rs ]; then lib=--lib; else lib=; fi; cargo test $lib --bins --test public_cli",
+      "hidden_build_command": "CARGO_BUILD_BUILD_DIR=target cargo test --no-run --target-dir target --test hidden_diff && cp \"$(find target -type f -perm -u+x -name 'hidden_diff-*')\" hidden.test",
+      "command": "exec ./hidden.test --quiet --nocapture --test-threads=1",
+      "expected_edge_cases": 27,
+      "timeout_seconds": 300
     }
   },
   "measure": {
@@ -73,7 +76,7 @@
     "commands": [
       {
         "name": "diff-20k",
-        "command": "sh bench/run-diff.sh",
+        "command": "exec python3 -I bench/run-diff.py",
         "timeout_seconds": 60
       }
     ],

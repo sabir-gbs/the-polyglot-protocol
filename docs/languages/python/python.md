@@ -163,12 +163,12 @@ Python guidance changes by runtime surface. Identify the target surface before c
 - **No dependency injection frameworks.** If one seems necessary, ask the user.
 - **Dev dependencies**: Install these baseline tools in every project venv. Keep exact pins in `requirements-dev.txt` or a dedicated dev lockfile, and update them intentionally after running the full validation suite:
   ```
-  ruff==0.15.14
-  mypy==2.1.0
-  pytest==9.0.3
+  ruff==0.17.6
+  mypy==2.4.1
+  pytest==9.2.0
   pytest-cov==7.1.0
-  build==1.5.0
-  pip-audit==2.10.0
+  build==1.6.1
+  pip-audit==2.10.1
   ```
 - **Editable install**: Use `python -m pip install -e .` to install the project in development mode.
 
@@ -498,12 +498,12 @@ Use these templates for new projects unless the existing repository already has 
 **`requirements-dev.txt`**
 
 ```txt
-ruff==0.15.14
-mypy==2.1.0
-pytest==9.0.3
+ruff==0.17.6
+mypy==2.4.1
+pytest==9.2.0
 pytest-cov==7.1.0
-build==1.5.0
-pip-audit==2.10.0
+build==1.6.1
+pip-audit==2.10.1
 ```
 
 **`src/project_name/__main__.py`**
@@ -1415,6 +1415,10 @@ These libraries require explicit approval before introduction:
 The following libraries are pre-approved only when the matching section of this document applies: `pytest`, `pytest-cov`, `ruff`, `mypy`, `build`, `pip-audit`, `hatchling`, `pydantic`, `pydantic-settings`, `requests`, `httpx`, and `tenacity`. If a library is not explicitly pre-approved or already present in the project, ask before introducing it.
 
 ## Production Audit Workflow
+
+> **Precedence:** on the fast path and during benchmark evals,
+> `docs/workflow/small-model-execution-loop.md` overrides this section: run the
+> binary verification gates with the 1+3 repair budget, not the ten rounds.
 
 Use this workflow before declaring Python work complete. Score each criterion from 0 to 10. A project reaches production quality only at 100/100, with no criterion below 10.
 

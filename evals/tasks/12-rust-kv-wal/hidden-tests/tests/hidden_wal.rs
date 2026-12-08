@@ -1,10 +1,17 @@
 #![allow(clippy::expect_used, clippy::indexing_slicing)]
 
+#[path = "polyglot_guard/polyglot_guard.rs"]
+mod polyglot_guard;
+
 use kv_wal::{MAX_RECORD_BYTES, WalError, encode_delete, encode_put, replay};
 use std::io::Cursor;
 
 #[test]
 fn hidden_wal_put_delete_torn_tail_and_corruption() {
+    assert!(
+        polyglot_guard::take(),
+        "no hidden-test nonce on standard input"
+    );
     let mut buf = Vec::new();
     encode_put(&mut buf, b"user:1", b"ada").expect("put 1");
     encode_put(&mut buf, b"user:2", b"grace").expect("put 2");
@@ -64,6 +71,6 @@ fn hidden_wal_put_delete_torn_tail_and_corruption() {
         Err(WalError::CorruptFrame { offset }) if offset == bad_offset
     ));
 
-    let nonce = std::env::var("POLYGLOT_HIDDEN_NONCE").unwrap_or_default();
-    println!("HIDDEN_OK {nonce}");
+    polyglot_guard::emit("HIDDEN_OK");
+    polyglot_guard::finish(0);
 }

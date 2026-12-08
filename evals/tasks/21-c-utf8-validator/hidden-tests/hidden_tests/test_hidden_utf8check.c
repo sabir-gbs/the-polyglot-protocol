@@ -2,8 +2,11 @@
  * Hidden edge-case tests. Each case records failures instead of aborting, so
  * one failure does not hide the others. The runner prints
  * "HIDDEN_OK <nonce>" only when every case passes, then
- * "EDGE_CASES <passed>/<total>" as the last line.
+ * "EDGE_CASES <passed>/<total> <nonce>" as the last line. The nonce arrives
+ * on standard input (read by polyglot_guard.h before main runs).
  */
+#include "polyglot_guard.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -130,6 +133,10 @@ static void argument_errors_zero_outputs(void) {
 }
 
 int main(void) {
+    if (!pg_has_nonce()) {
+        printf("no hidden-test nonce on standard input\n");
+        pg_finish(1);
+    }
     void (*const cases[])(void) = {
         empty_input,
         embedded_nul,
@@ -150,10 +157,10 @@ int main(void) {
             ++passed;
         }
     }
+    pg_leak_check();
     if (passed == total) {
-        const char *nonce = getenv("POLYGLOT_HIDDEN_NONCE");
-        printf("HIDDEN_OK %s\n", nonce != NULL ? nonce : "");
+        pg_emit("HIDDEN_OK");
     }
-    printf("EDGE_CASES %zu/%zu\n", passed, total);
-    return passed == total ? 0 : 1;
+    pg_emit_edge_cases(passed, total);
+    pg_finish(passed == total ? 0 : 1);
 }

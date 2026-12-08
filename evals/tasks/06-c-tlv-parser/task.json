@@ -1,6 +1,7 @@
 {
   "id": "06-c-tlv-parser",
   "title": "C23 Bounds-Checked Binary TLV Frame Parser",
+  "split": "core",
   "cards": [
     "docs/languages/c.md"
   ],
@@ -20,7 +21,7 @@
   ],
   "public_commands": [
     "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Iinclude -c src/tlv.c -o build_tlv.o",
-    "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude src/tlv.c tests/test_tlv.c -o test_tlv_san && ./test_tlv_san"
+    "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude src/tlv.c tests/test_tlv.c -o test_tlv_san && ./test_tlv_san"
   ],
   "banned_patterns": [
     {
@@ -52,14 +53,17 @@
       "required_tools": [
         "gcc>=14"
       ],
-      "command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude src/tlv.c tests/test_tlv.c -o test_tlv_san && ./test_tlv_san"
+      "command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude src/tlv.c tests/test_tlv.c -o test_tlv_san && ./test_tlv_san"
     },
     "G4_tests": {
       "applicable": true,
       "required_tools": [
-        "gcc>=14"
+        "gcc>=14",
+        "python3"
       ],
-      "command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude src/tlv.c tests/test_tlv.c -o test_tlv_san && ./test_tlv_san && gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude src/tlv.c hidden_tests/test_hidden_tlv.c -o test_tlv_hidden && ./test_tlv_hidden"
+      "builder_command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude src/tlv.c tests/test_tlv.c -o test_tlv_san && ./test_tlv_san",
+      "hidden_build_command": "gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude -c src/tlv.c -o hidden_symbols.o && python3 -I hidden_tests/check_native.py symbols --api tlv_ hidden_symbols.o && gcc -std=c23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude hidden_tests/test_hidden_tlv.c hidden_symbols.o -o test_tlv_hidden",
+      "command": "exec ./test_tlv_hidden"
     }
   }
 }

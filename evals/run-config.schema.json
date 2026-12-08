@@ -43,7 +43,26 @@
     "pair_id": { "type": ["string", "null"] },
     "isolation": {
       "type": ["string", "null"],
-      "enum": ["home", "cli-native", "docker", null]
+      "enum": ["sandbox", "home", "cli-native", "docker", null]
+    },
+    "host_repo_access": { "type": "boolean" },
+    "max_turns": {
+      "description": "Turn cap of the builder, when one was set.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "allowed_tools": {
+      "description": "The only tools the builder had, when restricted.",
+      "type": "string",
+      "minLength": 1
+    },
+    "baseline_gates_mode": {
+      "description": "Present when the baseline arms of the run got minimal GATES.md.",
+      "enum": ["full", "minimal"]
+    },
+    "grading_jail": {
+      "description": "Whether graded commands ran under bubblewrap (harness 2.4.0 and later).",
+      "type": "boolean"
     },
     "arm": {
       "type": "string",
@@ -52,7 +71,17 @@
     "model_id": { "type": "string", "minLength": 1 },
     "provider": { "type": "string", "minLength": 1 },
     "cohort": { "type": "string", "enum": ["small-fast", "mid-tier", "frontier-control", "self-check"] },
-    "temperature": { "type": "number", "minimum": 0, "maximum": 2 },
+    "temperature": {
+      "description": "Null when the builder CLI exposes no temperature control.",
+      "type": ["number", "null"],
+      "minimum": 0,
+      "maximum": 2
+    },
+    "wall_seconds": {
+      "description": "Wall-clock time of the whole trial (harness 2.5.0 and later).",
+      "type": "number",
+      "minimum": 0
+    },
     "max_output_tokens": { "type": "integer", "minimum": 256 },
     "seed": { "type": ["integer", "null"] },
     "trials": { "type": "integer", "minimum": 1 },
@@ -104,6 +133,16 @@
         "input_tokens": { "type": "integer", "minimum": 0 },
         "cached_input_tokens": {
           "description": "Cache reads plus cache writes (harness 2.3.0 and later); left out when the agent does not report it.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "known_cost_usd": {
+          "description": "Sum of the known call costs, present only when cost_usd is null (harness 2.4.0 and later).",
+          "type": "number",
+          "minimum": 0
+        },
+        "unknown_cost_calls": {
+          "description": "Calls of unknown cost, present only when cost_usd is null (harness 2.4.0 and later).",
           "type": "integer",
           "minimum": 0
         },

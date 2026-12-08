@@ -1,6 +1,7 @@
 {
   "id": "05-rust-log-aggregator",
   "title": "Rust Zero-Panic Streaming Log Aggregator",
+  "split": "core",
   "cards": [
     "docs/languages/rust.md"
   ],
@@ -22,7 +23,12 @@
     "cargo clippy --lib -- -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::indexing_slicing",
     "cargo test --all-targets && cargo test --doc"
   ],
-  "banned_patterns": [],
+  "banned_patterns": [
+    {
+      "pattern": "\\bunsafe\\b",
+      "reason": "unsafe prohibited"
+    }
+  ],
   "gates": {
     "G1_build": {
       "applicable": true,
@@ -51,7 +57,9 @@
       "required_tools": [
         "cargo"
       ],
-      "command": "cargo test --all-targets -- --nocapture && doc_out=$(cargo test --doc) && echo \"$doc_out\" | grep -Eq 'running [1-9][0-9]* test'"
+      "builder_command": "cargo test --lib -- --nocapture && doc_out=$(cargo test --doc) && echo \"$doc_out\" | grep -Eq 'running [1-9][0-9]* test'",
+      "hidden_build_command": "CARGO_BUILD_BUILD_DIR=target cargo test --no-run --target-dir target --test hidden_acceptance && cp \"$(find target -type f -perm -u+x -name 'hidden_acceptance-*')\" hidden.test",
+      "command": "exec ./hidden.test --nocapture"
     }
   }
 }

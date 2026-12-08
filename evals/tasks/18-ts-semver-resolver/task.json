@@ -38,12 +38,24 @@
       "reason": "@ts-ignore prohibited"
     },
     {
-      "pattern": "(?m)^[ \\t]*(?:import|export)\\b[^;'\"`]*\\bfrom\\s*[\"'](?!node:|\\.)|^[ \\t]*import\\s*[\"'](?!node:|\\.)|^(?:[^'\"\\n]|\"(?:[^\"\\\\\\n]|\\\\.)*\"|'(?:[^'\\\\\\n]|\\\\.)*')*?\\bimport\\s*\\(\\s*(?![\"'](?:node:|\\.))|^(?=[^\\n]*[/`])[^\\n]*?\\bimport\\s*\\(\\s*(?![\"'](?:node:|\\.))",
-      "reason": "runtime dependencies prohibited (only node: built-ins and relative imports)"
+      "pattern": "\\bfrom\\s*[\"'](?!node:|\\.)|\\bimport\\s*[\"'](?!node:|\\.)|(?<![.\\w$])import\\s*\\(\\s*(?![\"'](?:node:|\\.))",
+      "reason": "runtime dependencies prohibited (only node: built-ins and relative imports)",
+      "code_only": true
+    },
+    {
+      "pattern": "\\b(?:from|import)\\s*\\(?\\s*[\"'][^\"'\\n]*node_modules",
+      "reason": "reaching into node_modules prohibited",
+      "code_only": true
     },
     {
       "pattern": "\\brequire\\s*\\(",
-      "reason": "CommonJS require prohibited"
+      "reason": "CommonJS require prohibited",
+      "code_only": true
+    },
+    {
+      "pattern": "\\bcreateRequire\\b",
+      "reason": "createRequire prohibited (it loads packages at run time)",
+      "code_only": true
     }
   ],
   "gates": {
@@ -75,7 +87,9 @@
       "required_tools": [
         "node>=24"
       ],
-      "command": "node --experimental-strip-types --test test/semver.test.ts; public_status=$?; node --experimental-strip-types hidden-tests/semver.hidden.ts; hidden_status=$?; test \"$public_status\" -eq 0 && test \"$hidden_status\" -eq 0",
+      "builder_command": "node --experimental-strip-types --test test/semver.test.ts",
+      "command": "exec node --disable-sigusr1 --experimental-strip-types hidden-tests/semver.hidden.ts",
+      "expected_edge_cases": 43,
       "timeout_seconds": 120
     }
   },

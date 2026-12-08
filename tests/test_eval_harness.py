@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -578,6 +579,9 @@ def test_run_ab_suite_counterbalanced_schedule_and_execution(tmp_path: Path) -> 
         model_id="mock-inkling-v1",
         provider="local",
         out_path=out_jsonl,
+        # The stub copies grader files, so it needs the uncontained mode.
+        isolation="home",
+        allow_host_repo_access=True,
         root=REPO_ROOT,
     )
     assert summary["total_records"] == 2
@@ -606,6 +610,9 @@ def test_run_ab_suite_max_repairs_zero_records_first_attempt(tmp_path: Path) -> 
         provider="local",
         out_path=out_jsonl,
         max_repairs=0,
+        # The stub copies grader files, so it needs the uncontained mode.
+        isolation="home",
+        allow_host_repo_access=True,
         root=REPO_ROOT,
     )
     rec = json.loads(out_jsonl.read_text(encoding="utf-8").splitlines()[0])
@@ -649,3 +656,65 @@ def test_run_ab_suite_cli_parses_max_repairs() -> None:
                 "4",
             ]
         )
+
+
+def _provision_cli(workspace: Path, arm: str, *extra: str) -> str:
+    """Provision task 01 through the real CLI and return its ``GATES.md``."""
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "run-eval.py"),
+            "--task",
+            "01-python-ledger-cli",
+            "--arm",
+            arm,
+            "--workspace",
+            str(workspace),
+            *extra,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return (workspace / "GATES.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("arm", ["baseline", "baseline-retry"])
+def test_minimal_baseline_gates_keep_the_contract_only(
+    tmp_path: Path, arm: str
+) -> None:
+    gates = _provision_cli(tmp_path / "ws", arm, "--baseline-gates-mode", "minimal")
+
+    assert "- `src/ledger_cli.py`" in gates  # required file
+    assert "python3 -m py_compile src/ledger_cli.py" in gates  # build
+    assert "pytest -v -s tests" in gates  # the builder's own tests
+    assert "ruff" not in gates
+    assert "mypy" not in gates
+    assert "Banned" not in gates
+    assert "float" not in gates
+
+
+def test_minimal_mode_leaves_the_treatment_gates_whole(tmp_path: Path) -> None:
+    full = _provision_cli(tmp_path / "a", "treatment")
+    minimal = _provision_cli(
+        tmp_path / "b", "treatment", "--baseline-gates-mode", "minimal"
+    )
+
+    assert minimal == full
+    assert "Banned Unsafe Patterns" in full
+
+
+def test_bundle_links_are_resolved_without_reading_the_host(tmp_path: Path) -> None:
+    # A bundle folder whose path happens to be a symlink on this host.
+    (tmp_path / "real").mkdir()
+    (tmp_path / "alias").symlink_to(tmp_path / "real")
+    folder = Path(*(tmp_path / "alias").parts[1:])
+
+    text = runner._sanitize_bundle_markdown(
+        "[a](other.md#part) [b](./sub/../other.md) [c](../gone.md)\n",
+        rel_path=folder / "page.md",
+        bundled_paths=frozenset({folder / "other.md"}),
+    )
+
+    assert text == "[a](other.md#part) [b](./sub/../other.md) `c`\n"

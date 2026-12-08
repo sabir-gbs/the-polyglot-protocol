@@ -1,10 +1,52 @@
-.git
-.venv
-__pycache__
-.pytest_cache
-.mypy_cache
-.ruff_cache
-*.pyc
+# The eval image copies the build context into /workspace, so anything not
+# excluded here is baked into its layers. Keep secrets, agent and IDE state,
+# worktrees, caches, and benchmark results out of it. Rules starting with
+# **/ apply at any depth.
+
+# Version control and Python environments and caches
+**/.git
+**/.venv
+**/__pycache__
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/*.pyc
+
+# Secrets
+**/.env*
+**/*.env
+!**/.env.example
+**/*.pem
+**/*.key
+**/.netrc
+**/.npmrc
+**/.aws
+
+# Local agent state, scratch work, and agent worktrees
+**/.claude
+**/.codex
+**/.cursor
+**/.opencode
+**/.superpowers
+
+# Editor and OS files
+**/.idea
+**/.vscode
+**/.DS_Store
+**/Thumbs.db
+
+# Benchmark results, logs, and process files
+evals/results
 results.jsonl
+**/*.log
+**/*.out
+**/*.pid
+**/*.tmp
+**/*.bak
+
+# Build output and installed dependencies
+dist
+build
+coverage
 **/node_modules
 **/target

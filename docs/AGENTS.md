@@ -35,12 +35,23 @@ Key directories and guides:
   dual-auditor audit gate for multi-artifact work.
 - `docs/workflow/role-resolution.md`: Harness classes, capability contract, and
   observed harnesses.
-- `profiles/`: Model profiles (`default`, `opencode-open-weights`, `template`)
-  used by the audit gate. Model names live only here.
-- `adapters/`: Lightweight entrypoints and READMEs for Codex, Claude Code, and
-  OpenCode.
-- `scripts/`: Zero-dependency Python validation, installation, and gate-scoring
-  CLIs.
+- `profiles/`: Model profiles used by the audit gate (`default`,
+  `opencode-open-weights`, `template`) and by the protocol uplift benchmark
+  (`uplift-benchmark`). Model names live only here.
+- `adapters/`: Lightweight entrypoints and READMEs for Codex, Claude Code,
+  OpenCode, Gemini CLI, Cursor, and GitHub Copilot.
+- `scripts/`: Zero-dependency Python CLIs.
+  - Repository checks and install: `validate-workspace.py`,
+    `validate-language-guidance.py`, `install-skill.py`,
+    `score-audit-gate.py`.
+  - Eval grading and trials: `grade-eval.py`, `run-eval.py`, `run-trial.py`,
+    `run-ab-suite.py`, `analyze-results.py`, `claude-trial-agent.py`,
+    `jail.py`.
+  - Protocol uplift benchmark: `measure-submission.py`, `blind-pair.py`,
+    `review-pairs.py`, `build-uplift-report.py`, `uplift-spend.py`,
+    `uplift-paths.py`.
+- `evals/`: Benchmark tasks, the eval container, and published results. See
+  `docs/evals/small-model-benchmarks.md`.
 - `tests/`: Automated `pytest` test suite for repository scripts.
 - `assets/`: Repository documentation visuals.
 

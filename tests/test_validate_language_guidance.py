@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 
@@ -76,6 +77,17 @@ def test_missing_index_link_is_reported(tmp_path: Path) -> None:
     assert any("index.md: missing link to zig.md" in err for err in errors)
 
 
+@pytest.mark.parametrize("deep", ["python/python.md", "typescript/typescript.md"])
+def test_missing_deep_guide_link_is_reported(tmp_path: Path, deep: str) -> None:
+    shutil.copytree(REPO_ROOT / "docs", tmp_path / "docs")
+    idx_path = tmp_path / "docs" / "languages" / "index.md"
+    idx_text = idx_path.read_text(encoding="utf-8").replace(f"({deep})", "(x.md)")
+    idx_path.write_text(idx_text, encoding="utf-8")
+
+    errors: list[str] = vlg.validate_language_guidance(tmp_path)
+    assert f"index.md: missing link to {deep}" in errors
+
+
 def test_tier_1_rejects_comment_only_and_ellipsis_gates(tmp_path: Path) -> None:
     shutil.copytree(REPO_ROOT / "docs", tmp_path / "docs")
     sql_path = tmp_path / "docs" / "languages" / "sql.md"
@@ -106,7 +118,7 @@ def test_tier_1_line_budget_is_enforced(tmp_path: Path) -> None:
     py_path.write_text(bloated, encoding="utf-8")
 
     errors: list[str] = vlg.validate_language_guidance(tmp_path)
-    assert any("exceeds Tier-1 compact line limit" in err for err in errors)
+    assert any("exceeds the compact line limit" in err for err in errors)
 
 
 def test_tier_1_missing_small_model_sections_are_reported(tmp_path: Path) -> None:
@@ -193,3 +205,207 @@ def test_edge_case_protocol_doc_is_required(tmp_path: Path) -> None:
 
     errors: list[str] = vlg.validate_language_guidance(tmp_path)
     assert any("edge-case-protocol.md" in err for err in errors)
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        ({"glob": ["*.go"]}, "unknown banned_pattern key"),
+        ({"globs": "*.go"}, "globs must be a non-empty list"),
+        ({"globs": []}, "globs must be a non-empty list"),
+        ({"code_only": "yes"}, "code_only must be a boolean"),
+    ],
+)
+def test_misspelled_banned_pattern_scope_is_rejected(
+    extra: dict[str, object], message: str
+) -> None:
+    rule: dict[str, object] = {"pattern": "x", "reason": "no x", **extra}
+
+    errors: list[str] = vlg._validate_banned_patterns("08-go-worker-pool", [rule])
+
+    assert any(message in err for err in errors), errors
+
+
+def test_default_eval_tasks_match_the_task_inventory() -> None:
+    inventory = json.loads(
+        (REPO_ROOT / "evals" / "task-inventory.json").read_text(encoding="utf-8")
+    )
+    assert sorted(vlg.DEFAULT_EVAL_TASKS) == sorted(inventory["tasks"])
+
+
+def test_measure_task_without_bench_files_is_reported(tmp_path: Path) -> None:
+    name = "14-python-log-query"
+    task = tmp_path / name
+    shutil.copytree(REPO_ROOT / "evals" / "tasks" / name, task)
+    expected = [f"eval task {name}: measure needs a non-empty bench/"]
+
+    shutil.rmtree(task / "bench")
+    assert vlg._validate_eval_task_package(REPO_ROOT, name, task)[0] == expected
+    (task / "bench" / "empty").mkdir(parents=True)
+    assert vlg._validate_eval_task_package(REPO_ROOT, name, task)[0] == expected
+
+
+TIER_2 = sorted(vlg.TIER_2_FILES)
+
+
+def _card_errors(tmp_path: Path, name: str, old: str, new: str) -> list[str]:
+    shutil.copytree(REPO_ROOT / "docs", tmp_path / "docs")
+    card = tmp_path / "docs" / "languages" / name
+    text = card.read_text(encoding="utf-8")
+    assert old in text, (name, old)
+    card.write_text(text.replace(old, new, 1), encoding="utf-8")
+    errors: list[str] = vlg.validate_language_guidance(tmp_path)
+    return [error for error in errors if error.startswith(f"{name}:")]
+
+
+@pytest.mark.parametrize("name", TIER_2)
+def test_every_tier_2_card_has_the_small_model_sections(name: str) -> None:
+    text = (REPO_ROOT / "docs" / "languages" / name).read_text(encoding="utf-8")
+    sections = vlg.parse_h2_sections(text)
+    for section in vlg.REQUIRED_CARD_SECTIONS:
+        assert len(sections.get(section, [])) == 1, section
+    assert vlg.check_card_sections(name, text, sections) == []
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "message"),
+    [
+        ("## Edge-Case Checklist", "## Edge Notes", "expected one"),
+        ("git ls-files -z '*.rb'", "ruby -c path/to/file.rb", "placeholder"),
+        ("git ls-files -z '*.rb'", "ruby -c <file>", "placeholder"),
+    ],
+)
+def test_tier_2_cards_are_held_to_the_card_contract(
+    tmp_path: Path, old: str, new: str, message: str
+) -> None:
+    errors = _card_errors(tmp_path, "ruby.md", old, new)
+    assert any(message in error for error in errors), errors
+
+
+def test_card_line_limit_covers_tier_2(tmp_path: Path) -> None:
+    padding = "\n" * 261 + "## Tooling"
+    errors = _card_errors(tmp_path, "zig.md", "## Tooling", padding)
+    assert any("compact line limit" in error for error in errors), errors
+
+
+def test_trap_table_needs_four_rows(tmp_path: Path) -> None:
+    shutil.copytree(REPO_ROOT / "docs", tmp_path / "docs")
+    card = tmp_path / "docs" / "languages" / "go.md"
+    head, rest = card.read_text(encoding="utf-8").split("|---|---|---|\n", 1)
+    rows, tail = rest.split("\n\n", 1)
+    kept = "\n".join(rows.splitlines()[:3])
+    card.write_text(f"{head}|---|---|---|\n{kept}\n\n{tail}", encoding="utf-8")
+    errors = vlg.validate_language_guidance(tmp_path)
+    assert any("go.md" in error and "4 rows" in error for error in errors), errors
+
+
+def test_edge_case_checklists_are_not_copied_between_cards() -> None:
+    seen: dict[str, str] = {}
+    for name in sorted(vlg.LANGUAGE_FILES):
+        text = (REPO_ROOT / "docs" / "languages" / name).read_text(encoding="utf-8")
+        body = vlg.parse_h2_sections(text)["## Edge-Case Checklist"][0]
+        for line in body.splitlines():
+            if line.startswith("- "):
+                assert line not in seen, (line, seen[line], name)
+                seen[line] = name
+
+
+def _suite_copy(tmp_path: Path) -> Path:
+    skip = shutil.ignore_patterns("node_modules", "results", "__pycache__")
+    shutil.copytree(REPO_ROOT / "docs", tmp_path / "docs")
+    shutil.copytree(REPO_ROOT / "evals", tmp_path / "evals", ignore=skip)
+    return tmp_path
+
+
+def _rewrite_json(path: Path, key: str, value: object) -> None:
+    """Set ``key`` to ``value`` in the JSON object at ``path``; None removes it."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if value is None:
+        data.pop(key, None)
+    else:
+        data[key] = value
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def _split_errors(root: Path) -> list[str]:
+    errors: list[str] = vlg.check_eval_suite(root)
+    return [error for error in errors if "split" in error]
+
+
+@pytest.mark.parametrize("task_id", ["01-python-ledger-cli", "14-python-log-query"])
+def test_missing_split_is_reported(tmp_path: Path, task_id: str) -> None:
+    root = _suite_copy(tmp_path)
+    _rewrite_json(root / "evals" / "tasks" / task_id / "task.json", "split", None)
+    errors = _split_errors(root)
+    assert len(errors) == 1, errors
+    assert task_id in errors[0]
+
+
+@pytest.mark.parametrize(
+    ("task_id", "split"),
+    [
+        ("01-python-ledger-cli", "held-out"),
+        ("14-python-log-query", "core"),
+        ("19-python-word-rank", "held-out"),
+        ("11-python-cron-window", "heldout"),
+    ],
+)
+def test_mismatched_split_is_reported(tmp_path: Path, task_id: str, split: str) -> None:
+    root = _suite_copy(tmp_path)
+    _rewrite_json(root / "evals" / "tasks" / task_id / "task.json", "split", split)
+    errors = _split_errors(root)
+    assert len(errors) == 1, errors
+    assert task_id in errors[0]
+    assert repr(split) in errors[0]
+
+
+def test_split_list_naming_an_unknown_task_is_reported(tmp_path: Path) -> None:
+    root = _suite_copy(tmp_path)
+    inventory = root / "evals" / "task-inventory.json"
+    listed = json.loads(inventory.read_text(encoding="utf-8"))["edge_case_tasks"]
+    _rewrite_json(inventory, "edge_case_tasks", [*listed, "99-gone"])
+    errors = _split_errors(root)
+    assert len(errors) == 1, errors
+    assert "99-gone" in errors[0]
+
+
+def test_task_in_two_split_lists_is_reported(tmp_path: Path) -> None:
+    root = _suite_copy(tmp_path)
+    inventory = root / "evals" / "task-inventory.json"
+    listed = json.loads(inventory.read_text(encoding="utf-8"))["held_out_tasks"]
+    _rewrite_json(inventory, "held_out_tasks", [*listed, "19-python-word-rank"])
+    errors = _split_errors(root)
+    assert len(errors) == 1, errors
+    assert "19-python-word-rank" in errors[0]
+    assert "more than one split list" in errors[0]
+
+
+@pytest.mark.parametrize("content", [None, "{not json", "[]"])
+def test_unreadable_inventory_is_reported(tmp_path: Path, content: str | None) -> None:
+    root = _suite_copy(tmp_path)
+    inventory = root / "evals" / "task-inventory.json"
+    if content is None:
+        inventory.unlink()
+    else:
+        inventory.write_text(content, encoding="utf-8")
+    errors: list[str] = vlg.check_eval_suite(root)
+    assert any("cannot read evals/task-inventory.json" in e for e in errors), errors
+
+
+def test_every_manifest_declares_its_inventory_split() -> None:
+    inventory = json.loads(
+        (REPO_ROOT / "evals" / "task-inventory.json").read_text(encoding="utf-8")
+    )
+    expected = dict.fromkeys(inventory["tasks"], "core")
+    expected.update(dict.fromkeys(inventory["held_out_tasks"], "held-out"))
+    expected.update(dict.fromkeys(inventory["edge_case_tasks"], "edge-case"))
+    declared = {
+        task_id: json.loads(
+            (REPO_ROOT / "evals" / "tasks" / task_id / "task.json").read_text(
+                encoding="utf-8"
+            )
+        ).get("split")
+        for task_id in inventory["tasks"]
+    }
+    assert declared == expected
+    assert sum(split == "core" for split in declared.values()) == 12

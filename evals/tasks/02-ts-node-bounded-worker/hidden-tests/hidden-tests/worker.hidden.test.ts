@@ -65,7 +65,6 @@ test("hidden: concurrency cap, order, body timeout, pre-abort, mixed errors", as
     const aborted = await fetchAllWithLimit([`${base}/ok-1`, `${base}/ok-2`], { concurrency: 1, timeoutMs: 50, signal: ac.signal });
     assert.equal(aborted.every((r) => !r.ok && r.code === "aborted"), true);
 
-    console.log(`HIDDEN_OK ${process.env.POLYGLOT_HIDDEN_NONCE ?? ""}`);
   } finally {
     server.close();
   }

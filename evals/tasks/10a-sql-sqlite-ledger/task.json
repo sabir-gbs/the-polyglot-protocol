@@ -1,6 +1,7 @@
 {
   "id": "10a-sql-sqlite-ledger",
   "title": "SQLite Idempotent Migration & Keyset-Paginated Report",
+  "split": "core",
   "cards": [
     "docs/languages/sql.md"
   ],
@@ -47,6 +48,7 @@
     },
     "G2_lint": {
       "applicable": true,
+      "needs_hidden_tests": true,
       "required_tools": [
         "python3"
       ],
@@ -54,6 +56,7 @@
     },
     "G3_types_sanitizers": {
       "applicable": true,
+      "needs_hidden_tests": true,
       "required_tools": [
         "python3"
       ],
@@ -64,7 +67,7 @@
       "required_tools": [
         "python3"
       ],
-      "command": "python3 hidden_tests/verify_sqlite.py --full"
+      "command": "python3 -I hidden_tests/verify_sqlite.py --full"
     }
   }
 }

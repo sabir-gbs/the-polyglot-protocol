@@ -141,14 +141,15 @@ If you have to ask for these things manually, you need a protocol.
   red-first tests, real entrypoint runs, and a three-mutant probe so code that
   compiles also gives the right output
 - `docs/languages/`: individualized guidance for **24 languages, runtimes, and
-  frameworks** — **14 Tier-1 2026 priority cards** (with small-model failure
-  traps, idiomatic Bad-vs-Good code patterns, runnable verification gates, and
-  a strict `<= 260`-line compact limit) + 10 Tier-2 guides
+  frameworks** — **14 Tier-1 2026 priority cards** and 10 Tier-2 cards, each
+  with small-model failure traps, idiomatic Bad-vs-Good code patterns, an
+  edge-case checklist, a runnable verification gate, and a strict
+  `<= 260`-line compact limit
 - `docs/languages/universal-guardrails.md`: shared test-first, refactoring,
   senior decision, final guardrail, and LLM coding guardrail standards
 - `docs/languages/<language>/readme.md`: human-readable quality,
   completeness, and accuracy decisions for each language and runtime
-- `evals/` + `docs/evals/small-model-benchmarks.md`: **23 executable A/B eval
+- `evals/` + `docs/evals/small-model-benchmarks.md`: **31 executable A/B eval
   task packages** (pinned scaffolds, grader-owned hidden tests, reference &
   faulty fixtures, JSON schema, Dockerfile) plus `scripts/run-eval.py` and
   `scripts/grade-eval.py`
@@ -168,7 +169,7 @@ If you have to ask for these things manually, you need a protocol.
   staged replacement, and path/unrelated-directory safety guards
 - `tests/`: automated `pytest` suite for repository scripts
 - `adapters/`: lightweight guidance and human-readable README files for Codex,
-  Claude Code, and OpenCode
+  Claude Code, OpenCode, Gemini CLI, Cursor, and GitHub Copilot
 
 ## Quick Start
 
@@ -199,6 +200,24 @@ OpenCode (macOS/Linux — installs to `~/.config/opencode/skills/the-polyglot-pr
 tmp="$(mktemp -d)" && git clone --depth 1 https://github.com/sabir-gbs/the-polyglot-protocol.git "$tmp/repo" && python3 "$tmp/repo/scripts/install-skill.py" --agent opencode && rm -rf "$tmp"
 ```
 
+Gemini CLI (macOS/Linux — installs to `~/.gemini/skills/the-polyglot-protocol`):
+
+```sh
+tmp="$(mktemp -d)" && git clone --depth 1 https://github.com/sabir-gbs/the-polyglot-protocol.git "$tmp/repo" && python3 "$tmp/repo/scripts/install-skill.py" --agent gemini-cli && rm -rf "$tmp"
+```
+
+Cursor (macOS/Linux — installs to `~/.cursor/skills/the-polyglot-protocol`):
+
+```sh
+tmp="$(mktemp -d)" && git clone --depth 1 https://github.com/sabir-gbs/the-polyglot-protocol.git "$tmp/repo" && python3 "$tmp/repo/scripts/install-skill.py" --agent cursor && rm -rf "$tmp"
+```
+
+GitHub Copilot (macOS/Linux — installs to `~/.copilot/skills/the-polyglot-protocol`):
+
+```sh
+tmp="$(mktemp -d)" && git clone --depth 1 https://github.com/sabir-gbs/the-polyglot-protocol.git "$tmp/repo" && python3 "$tmp/repo/scripts/install-skill.py" --agent copilot && rm -rf "$tmp"
+```
+
 Custom location (add `--dry-run` to preview without modifying files):
 
 ```sh
@@ -223,7 +242,7 @@ language guidance validation: PASS
 language files: 24 (tier-1: 14, tier-2: 10)
 language readmes: 24
 operational files: 13
-eval tasks: 23
+eval tasks: 31
 workspace validation: PASS
 ```
 
@@ -263,18 +282,24 @@ Each coding environment adapter also has a README:
 - `adapters/codex/readme.md`
 - `adapters/claude-code/readme.md`
 - `adapters/opencode/readme.md`
+- `adapters/gemini-cli/readme.md`
+- `adapters/cursor/readme.md`
+- `adapters/copilot/readme.md`
 
 ## Project Status
 
+Version `1.0.0-rc.1`, a release candidate. `changelog.md` in the repository lists
+what changed and the known limits.
+
 - Structural & contract validation: `PASS` (`python3 scripts/validate-workspace.py`)
-- Executable eval grader self-check: `PASS` for 18 tasks in the Docker CI
-  job (`python3 scripts/grade-eval.py --verify-self --strict`); the 5 protocol
-  uplift benchmark tasks (`14`-`18`) pass locally and have not yet run in CI;
-  hosts without Go, JDK, .NET, or PostgreSQL report those tasks as `BLOCKED`
-- Live LLM A/B trial results: one exploratory pilot is published (18 trials:
-  1 seed x 6 tasks x 3 arms, every arm at 100%). It is below the `>= 5` paired
-  trials per task required for uplift claims, so no model-uplift result is
-  published yet (see [docs/languages/score-report.md](docs/languages/score-report.md) and [docs/evals/small-model-benchmarks.md](docs/evals/small-model-benchmarks.md))
+- Executable eval grader self-check: `PASS` for all 31 tasks, none `BLOCKED`, in
+  the eval container (`python3 scripts/grade-eval.py --verify-self --strict`,
+  2026-12-08); a host without a task's toolchain reports it as `BLOCKED`
+- Live LLM A/B trial results: two exploratory pilots are published, and every
+  arm passed every build in both. They are too small and too easy to support an
+  uplift claim, so no model-uplift result is published (see
+  [docs/languages/score-report.md](docs/languages/score-report.md) and
+  [docs/evals/small-model-benchmarks.md](docs/evals/small-model-benchmarks.md))
 
 ## License
 

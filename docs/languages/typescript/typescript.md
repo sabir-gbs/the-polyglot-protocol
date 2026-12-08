@@ -16,7 +16,7 @@ automation.
 
 - **Language target**: Write TypeScript, not plain JavaScript, for new code unless
   the user explicitly requests JavaScript or the project is already JavaScript-only.
-- **Node.js target**: Target Node.js Active LTS `24.21.0` or the current active
+- **Node.js target**: Target Node.js Active LTS `26.14.0` or the current active
   LTS patch for server-side, CLI, test, build, and tooling code. Do not target
   unsupported Node versions.
 - **Current vs LTS**: Do not target a newly released Current Node major for
@@ -41,7 +41,7 @@ automation.
 - **Version pinning**: New projects should include an `engines.node` range in
   `package.json` and, when using pnpm or Yarn, a `packageManager` field. Keep
   local, CI, and production Node versions aligned.
-- **npm baseline**: Use npm `11.19.0` with Node.js `24.21.0` unless the project
+- **npm baseline**: Use npm `11.21.3` with Node.js `26.14.0` unless the project
   lockfile or deployment platform requires another package manager.
 - **Corepack**: If the project uses pnpm or Yarn through Corepack, use the
   repository's configured `packageManager` value. Do not silently upgrade the
@@ -119,9 +119,9 @@ folder structure unless the user approves a migration.
   `vitest`, and `@types/node` when Node APIs are used. Pin exact versions through
   the lockfile.
 - **Baseline versions**: For new npm projects, start with `typescript@6.0.3`,
-  `tsx@4.22.3`, `eslint@10.4.0`, `@eslint/js@10.0.1`,
-  `typescript-eslint@8.59.4`, `prettier@3.8.3`, `vitest@4.1.7`, and
-  `@types/node@24.12.4` when targeting Node.js `24.x`. ESLint 10 no longer
+  `tsx@4.23.15`, `eslint@10.16.0`, `@eslint/js@10.0.1`,
+  `typescript-eslint@8.75.0`, `prettier@3.10.2`, `vitest@5.1.2`, and
+  `@types/node@26.6.11` when targeting Node.js `26.x`. ESLint 10 no longer
   installs `@eslint/js`, so list it. Re-check the registry before starting a new
   project.
 - **Node type versions**: Match `@types/node` to the target Node major. Do not use
@@ -920,7 +920,7 @@ project-name/
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=24"
+    "node": ">=26"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
@@ -932,13 +932,13 @@ project-name/
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
-    "@types/node": "24.12.4",
-    "eslint": "10.4.0",
-    "prettier": "3.8.3",
-    "tsx": "4.22.3",
+    "@types/node": "26.6.11",
+    "eslint": "10.16.0",
+    "prettier": "3.10.2",
+    "tsx": "4.23.15",
     "typescript": "6.0.3",
-    "typescript-eslint": "8.59.4",
-    "vitest": "4.1.7"
+    "typescript-eslint": "8.75.0",
+    "vitest": "5.1.2"
   }
 }
 ```

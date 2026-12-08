@@ -1,6 +1,7 @@
 {
   "id": "10b-sql-postgres-ledger",
   "title": "PostgreSQL Idempotent Migration & Keyset-Paginated Report",
+  "split": "core",
   "cards": [
     "docs/languages/sql.md"
   ],
@@ -31,11 +32,16 @@
     {
       "pattern": "(?i)\\b(?:FLOAT|DOUBLE\\s+PRECISION|REAL)\\b",
       "reason": "floating-point money prohibited"
+    },
+    {
+      "pattern": "(?i)=\\s*NULL\\b",
+      "reason": "= NULL bug; use IS NULL"
     }
   ],
   "gates": {
     "G1_build": {
       "applicable": true,
+      "needs_hidden_tests": true,
       "required_tools": [
         "psql",
         "python3",
@@ -45,6 +51,7 @@
     },
     "G2_lint": {
       "applicable": true,
+      "needs_hidden_tests": true,
       "required_tools": [
         "python3"
       ],
@@ -52,6 +59,7 @@
     },
     "G3_types_sanitizers": {
       "applicable": true,
+      "needs_hidden_tests": true,
       "required_tools": [
         "psql",
         "python3",
@@ -66,7 +74,7 @@
         "python3",
         "env:TEST_DATABASE_URL"
       ],
-      "command": "python3 hidden_tests/verify_postgres.py --full"
+      "command": "python3 -I hidden_tests/verify_postgres.py --full"
     }
   }
 }

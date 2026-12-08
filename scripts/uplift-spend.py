@@ -20,11 +20,19 @@ directory may not exist yet. Earlier run dirs named with ``--budget-run-dirs``
 must exist, so callers check them with ``require_run_dirs`` first: a typo
 there would otherwise drop that run's spend from the cap.
 
-This module is imported by the scripts above; it has no command line.
+The scripts above import these functions. Run as a command it prints one
+JSON object, the same numbers they use::
+
+    python scripts/uplift-spend.py --run-dir RUN [--budget-run-dirs DIR ...]
+
+``run`` is the breakdown of ``--run-dir`` and ``campaign_total_usd`` adds the
+earlier run dirs. Exit 2 means bad input; the reason is on standard error.
 """
 
+import argparse
 import json
 import math
+import sys
 from pathlib import Path
 from typing import TypedDict
 
@@ -76,7 +84,8 @@ def _number(value: object) -> float | None:
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if not math.isfinite(value) or value < 0:
+    # A comparison, not ``isfinite``: a huge int overflows it.
+    if not 0 <= value <= sys.float_info.max:
         return None
     return float(value)
 
@@ -84,11 +93,15 @@ def _number(value: object) -> float | None:
 def trial_costs(rows: list[dict[str, object]]) -> tuple[float, int]:
     """Return ``(known cost, unknown count)`` over trial rows' ``usage``.
 
+    A trial with an unknown total still adds its ``known_cost_usd``, and
+    counts one unknown per call in ``unknown_cost_calls``. A row without
+    those keys counts as one unknown.
+
     Args:
         rows: Trial records or crashed-trial entries.
 
     Returns:
-        The summed known ``usage.cost_usd`` and how many rows had none.
+        The summed known costs and how many unknown ones to charge.
 
     Raises:
         None.
@@ -102,12 +115,15 @@ def trial_costs(rows: list[dict[str, object]]) -> tuple[float, int]:
     known = 0.0
     unknown = 0
     for row in rows:
-        usage = row.get("usage")
-        cost = _number(usage.get("cost_usd")) if isinstance(usage, dict) else None
-        if cost is None:
-            unknown += 1
-        else:
+        raw = row.get("usage")
+        usage: dict[str, object] = raw if isinstance(raw, dict) else {}
+        cost = _number(usage.get("cost_usd"))
+        if cost is not None:
             known += cost
+            continue
+        known += _number(usage.get("known_cost_usd")) or 0.0
+        calls = usage.get("unknown_cost_calls")
+        unknown += calls if isinstance(calls, int) and calls > 0 else 1
     return known, unknown
 
 
@@ -248,3 +264,66 @@ def campaign_total(run_dirs: list[Path], unknown_trial_usd: float) -> float:
         seen.add(key)
         total += run_spend(run_dir, unknown_trial_usd)["total_usd"]
     return total
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Print the spend of a run dir and of its campaign as JSON.
+
+    Args:
+        argv: Optional argument list (defaults to ``sys.argv[1:]``).
+
+    Returns:
+        ``0`` on success, ``2`` for a missing directory, a bad amount or an
+        unreadable spend file.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(D * (N + C + L)) for D directories.
+
+    Space complexity:
+        O(D + N + C + L).
+    """
+    parser = argparse.ArgumentParser(
+        description="Print the spend of a run dir and of its campaign."
+    )
+    parser.add_argument("--run-dir", type=Path, required=True)
+    parser.add_argument(
+        "--budget-run-dirs",
+        nargs="+",
+        type=Path,
+        default=[],
+        metavar="DIR",
+        help="earlier run dirs of the campaign (each must exist)",
+    )
+    parser.add_argument(
+        "--unknown-trial-usd",
+        type=float,
+        default=DEFAULT_UNKNOWN_TRIAL_USD,
+        help="spend charged for a trial whose cost is unknown",
+    )
+    args = parser.parse_args(argv)
+    run_dir: Path = args.run_dir
+    unknown_trial_usd: float = args.unknown_trial_usd
+    try:
+        # A mistyped path would otherwise print a total of zero.
+        if not run_dir.is_dir():
+            msg = f"--run-dir: not a directory: {run_dir}"
+            raise ValueError(msg)
+        require_run_dirs(args.budget_run_dirs)
+        require_finite_non_negative("--unknown-trial-usd", unknown_trial_usd)
+        total = campaign_total([run_dir, *args.budget_run_dirs], unknown_trial_usd)
+        result = {
+            "run": run_spend(run_dir, unknown_trial_usd),
+            "campaign_total_usd": total,
+        }
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

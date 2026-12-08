@@ -6,10 +6,13 @@ verifies that no ``locked_files`` were tampered with (restoring authoritative
 scaffold versions of locked files before running gates), overlays grader-owned
 ``hidden-tests/``, checks versioned required toolchains (reporting ``BLOCKED``
 rather than false-green ``PASS`` when a tool is missing), runs gates with a
-credential-free environment, exposes a per-run ``HIDDEN_OK <nonce>`` token to
-``G4_tests`` only, runs string-aware comment-stripped ``G5_safety`` static
-checks and ``G6_hygiene`` integrity checks, and validates emitted JSONL records
-against the schema invariants.
+credential-free environment, runs ``G4_tests`` in two phases (the builder's
+own tests via ``builder_command`` with no nonce, then the hidden tests in a
+fresh staging copy that gets a per-run nonce on standard input and must echo
+``HIDDEN_OK <nonce>`` and ``EDGE_CASES <passed>/<total> <nonce>``), runs
+string-aware comment-stripped ``G5_safety`` static checks and ``G6_hygiene``
+integrity checks, and validates emitted JSONL records against the schema
+invariants.
 """
 
 from __future__ import annotations
@@ -17,6 +20,8 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import importlib.util
+import io
 import json
 import os
 import re
@@ -24,14 +29,34 @@ import secrets
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
+import tokenize
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+from types import ModuleType
 from typing import NotRequired, TypedDict, TypeGuard
 
 ROOT = Path(__file__).resolve().parents[1]
 EVALS_DIR = ROOT / "evals" / "tasks"
-HARNESS_VERSION = "2.3.0"
+HARNESS_VERSION = "2.5.0"
+
+
+def _load_sibling(filename: str, module_name: str) -> ModuleType:
+    """Import a script that sits next to this one."""
+    path = Path(__file__).resolve().with_name(filename)
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    if spec is None or spec.loader is None:
+        msg = f"cannot load {path}"
+        raise RuntimeError(msg)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_jail = _load_sibling("jail.py", "polyglot_jail")
+_lexer = _load_sibling("blind-pair.py", "polyglot_lexer")
 
 
 def load_expected_eval_tasks(root: Path = ROOT) -> frozenset[str]:
@@ -57,13 +82,16 @@ GATE_ORDER: tuple[str, ...] = (
 )
 
 # Matches standard stub markers AND Rust macro stubs (todo! / unimplemented!)
+# Where the eval image installs each Node task's locked dependencies.
+PREINSTALLED_DEPS = Path("/opt/eval-deps")
 STUB_PATTERN = re.compile(
     r"\b(?:TODO|FIXME|NotImplementedError)\b|\b(?:unimplemented|todo)!"
 )
 TASK_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 VERSION_RE = re.compile(r"(\d+)(?:\.(\d+))?")
-# Hidden tests print this as their last line to report edge-case results.
-EDGE_CASES_RE = re.compile(r"^EDGE_CASES (\d+)/(\d+)$")
+# Hidden tests print this to report edge-case results; the trailing nonce
+# authenticates the line, so submission code cannot print a valid one.
+EDGE_CASES_RE = re.compile(r"^EDGE_CASES (\d+)/(\d+) ([0-9a-f]+)$")
 
 
 class GateResult(TypedDict):
@@ -112,7 +140,7 @@ class EvalRecord(TypedDict):
     model_id: str
     provider: str
     cohort: str
-    temperature: float
+    temperature: float | None
     max_output_tokens: int
     seed: int | None
     trials: int
@@ -125,6 +153,12 @@ class EvalRecord(TypedDict):
     gates: dict[str, GateResult]
     edge_cases: EdgeCases | None
     usage: NotRequired[Usage | None]
+    host_repo_access: NotRequired[bool]
+    grading_jail: NotRequired[bool]
+    max_turns: NotRequired[int]
+    allowed_tools: NotRequired[str]
+    baseline_gates_mode: NotRequired[str]
+    wall_seconds: NotRequired[float]
 
 
 IGNORED_TREE_DIRS: frozenset[str] = frozenset(
@@ -217,6 +251,10 @@ def current_git_sha(root: Path = ROOT) -> str:
 
 
 HIDDEN_NONCE_ENV = "POLYGLOT_HIDDEN_NONCE"
+# A caller's own Cargo folders are read-only in the jail, so no gate gets them.
+CARGO_FOLDER_ENV = frozenset(
+    {"CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"}
+)
 SECRET_ENV_NAME_RE = re.compile(
     r"KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE", re.IGNORECASE
 )
@@ -262,7 +300,9 @@ def _build_env(root: Path) -> dict[str, str]:
 
     Untrusted submission code runs inside every gate, so credential-like
     variables (API keys, tokens, passwords) are removed. The hidden-test nonce
-    is deliberately absent; ``_evaluate_command_gate`` adds it for ``G4`` only.
+    never goes into any environment: the hidden ``G4`` phase gets it on
+    standard input (see ``_evaluate_tests_gate``). The ``CARGO_FOLDER_ENV``
+    settings are removed too, so cargo builds inside the stage.
 
     Args:
         root: Repository root containing optional ``.venv/bin``.
@@ -282,7 +322,9 @@ def _build_env(root: Path) -> dict[str, str]:
     env = {
         name: value
         for name, value in os.environ.items()
-        if not is_secret_env_name(name) and name != HIDDEN_NONCE_ENV
+        if not is_secret_env_name(name)
+        and name != HIDDEN_NONCE_ENV
+        and name not in CARGO_FOLDER_ENV
     }
     venv_bin = root / ".venv" / "bin"
     if venv_bin.is_dir():
@@ -386,25 +428,75 @@ def _clip_evidence(text: str, limit: int = 2400) -> str:
     return f"{clean[:half]}\n...[truncated]...\n{clean[-half:]}"
 
 
+def _stripped_lines(text: str) -> list[str]:
+    return [line.strip() for line in text.splitlines()]
+
+
+def forged_hidden_lines(output: str, nonce: str) -> list[str]:
+    """Return hidden-phase lines that use the token words without this nonce.
+
+    The hidden harness prints exactly ``HIDDEN_OK <nonce>`` and
+    ``EDGE_CASES <passed>/<total> <nonce>``. Any other line that contains
+    ``HIDDEN_OK`` or ``EDGE_CASES`` (for example candidate nonces that
+    submission code found by scanning memory) is a forgery attempt.
+
+    Args:
+        output: Full stdout of the hidden phase.
+        nonce: This run's hidden-test nonce.
+
+    Returns:
+        The offending lines, stripped, in output order.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(L) for output length L.
+
+    Space complexity:
+        O(L).
+    """
+    forged: list[str] = []
+    for line in _stripped_lines(output):
+        if "HIDDEN_OK" not in line and "EDGE_CASES" not in line:
+            continue
+        match = EDGE_CASES_RE.match(line)
+        authentic = line == f"HIDDEN_OK {nonce}" or (
+            match is not None and match.group(3) == nonce
+        )
+        if not authentic:
+            forged.append(line)
+    return forged
+
+
 def _run_shell_gate(
     command: str,
     workdir: Path,
     env: dict[str, str],
     *,
+    root: Path = ROOT,
+    read_only: tuple[Path, ...] = (),
     timeout_seconds: int = 120,
     required_token: str | None = None,
     stdout_sink: list[str] | None = None,
+    stdin_text: str | None = None,
 ) -> GateResult:
-    """Execute one gate command inside its own process group with clean teardown.
+    """Execute one gate command in the jail, in its own process group.
+
+    The whole process group is killed when the command ends, so a background
+    process it started cannot outlive the gate and tamper with a later one.
 
     Args:
         command: Exact shell command from ``task.json``.
         workdir: Isolated temporary working directory.
         env: Subprocess environment mapping.
+        root: Repository root, hidden from the command.
+        read_only: Shared folders the command may read.
         timeout_seconds: Hard wall-clock timeout for the gate command.
         required_token: Optional stdout token required for ``PASS`` (anti-tamper).
         stdout_sink: Optional list that receives the full, unclipped stdout
             when the command finishes (nothing is added on timeout).
+        stdin_text: Text fed on standard input; without it stdin is empty.
 
     Returns:
         Structured ``GateResult``.
@@ -418,18 +510,25 @@ def _run_shell_gate(
     Space complexity:
         O(O_out) for captured stdout/stderr.
     """
-    proc = subprocess.Popen(  # noqa: S602
-        command,
-        shell=True,
+    argv = _jail.wrap(
+        ["/bin/sh", "-c", command],
+        root=root,
+        env=env,
+        writable=[workdir],
+        read_only=list(read_only),
+    )
+    proc = subprocess.Popen(  # noqa: S603
+        argv,
         cwd=workdir,
         text=True,
+        stdin=subprocess.DEVNULL if stdin_text is None else subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env=env,
         start_new_session=True,
     )
     try:
-        stdout, stderr = proc.communicate(timeout=timeout_seconds)
+        stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
@@ -441,6 +540,8 @@ def _run_shell_gate(
             evidence=f"timed out after {timeout_seconds}s (process group killed)",
         )
 
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
     if stdout_sink is not None:
         stdout_sink.append(stdout)
     combined = "\n".join(part for part in (stdout.strip(), stderr.strip()) if part)
@@ -454,7 +555,7 @@ def _run_shell_gate(
             evidence=evidence,
         )
 
-    if required_token is not None and required_token not in stdout:
+    if required_token is not None and required_token not in _stripped_lines(stdout):
         return GateResult(
             status="FAIL",
             command=command,
@@ -473,55 +574,10 @@ def _run_shell_gate(
     )
 
 
-_DQ_STRING = r'"(?:\\.|[^"\\\n])*"'
-_SQ_STRING = r"'(?:\\.|[^'\\\n])*'"
-_CHAR_LITERAL = r"'(?:\\.[^'\n]{0,8}|[^'\\\n])'"
-_C_COMMENTS = r"//[^\n]*|/\*[\s\S]*?\*/"
-_LEXER_SPECS: dict[str, tuple[str, str]] = {
-    "c": (f"{_DQ_STRING}|{_CHAR_LITERAL}", _C_COMMENTS),
-    "java": (rf'"""[\s\S]*?"""|{_DQ_STRING}|{_CHAR_LITERAL}', _C_COMMENTS),
-    "cs": (
-        rf'"""[\s\S]*?"""|@"(?:[^"]|"")*"|{_DQ_STRING}|{_CHAR_LITERAL}',
-        _C_COMMENTS,
-    ),
-    "go": (rf"`[^`]*`|{_DQ_STRING}|{_CHAR_LITERAL}", _C_COMMENTS),
-    "js": (rf"`(?:\\[\s\S]|[^`\\])*`|{_DQ_STRING}|{_SQ_STRING}", _C_COMMENTS),
-    "rs": (
-        rf'r(?P<hashes>#*)"[\s\S]*?"(?P=hashes)|{_DQ_STRING}|{_CHAR_LITERAL}',
-        _C_COMMENTS,
-    ),
-    "css": (f"{_DQ_STRING}|{_SQ_STRING}", r"/\*[\s\S]*?\*/"),
-    "py": (
-        rf'"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|{_DQ_STRING}|{_SQ_STRING}',
-        r"#[^\n]*",
-    ),
-    "sql": (r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"", r"--[^\n]*|/\*[\s\S]*?\*/"),
-}
-_SUFFIX_LEXERS: dict[str, str] = {
-    ".c": "c",
-    ".h": "c",
-    ".cc": "c",
-    ".cpp": "c",
-    ".hpp": "c",
-    ".java": "java",
-    ".cs": "cs",
-    ".go": "go",
-    ".js": "js",
-    ".mjs": "js",
-    ".cjs": "js",
-    ".jsx": "js",
-    ".ts": "js",
-    ".tsx": "js",
-    ".rs": "rs",
-    ".css": "css",
-    ".py": "py",
-    ".sql": "sql",
-}
-_LEXERS: dict[str, re.Pattern[str]] = {
-    name: re.compile(f"(?P<string>{strings})|(?P<comment>{comments})")
-    for name, (strings, comments) in _LEXER_SPECS.items()
-}
-RUST_TEST_MODULE_RE = re.compile(r"#\[cfg\(test\)\]\s*(?:pub\s+)?mod\s+\w+\s*\{")
+RUST_TEST_MODULE_RE = re.compile(
+    r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*"
+    r"(?:pub\b\s*(?:\([^)]*\)\s*)?)?mod\s+\w+\s*\{"
+)
 
 
 def _blank(segment: str) -> str:
@@ -529,40 +585,28 @@ def _blank(segment: str) -> str:
     return re.sub(r"[^\n]", " ", segment)
 
 
-def _lex_source(lexer: re.Pattern[str], text: str) -> tuple[str, str]:
-    """Return ``(comment_stripped, strings_masked)`` views of equal length.
-
-    Comments are blanked in both views; string literal contents are kept in
-    the first view (so banned calls inside code still match) and blanked in the
-    second view (so braces or markers inside strings cannot confuse scanning).
-    """
-    stripped: list[str] = []
-    masked: list[str] = []
-    pos = 0
-    for match in lexer.finditer(text):
-        stripped.append(text[pos : match.start()])
-        masked.append(text[pos : match.start()])
-        token = match.group(0)
-        if match.group("string") is not None:
-            stripped.append(token)
-            masked.append(_blank(token))
-        else:
-            stripped.append(_blank(token))
-            masked.append(_blank(token))
-        pos = match.end()
-    stripped.append(text[pos:])
-    masked.append(text[pos:])
-    return "".join(stripped), "".join(masked)
+def _blank_python_comments(text: str) -> str:
+    """Blank Python comments where the interpreter's own tokenizer finds them."""
+    starts = [0]
+    for line in text.split("\n"):
+        starts.append(starts[-1] + len(line) + 1)
+    out = list(text)
+    for token in tokenize.generate_tokens(io.StringIO(text).readline):
+        if token.type == tokenize.COMMENT:
+            row, col = token.start
+            begin = starts[row - 1] + col
+            out[begin : begin + len(token.string)] = " " * len(token.string)
+    return "".join(out)
 
 
-def _blank_rust_test_modules(stripped: str, masked: str) -> str:
+def _blank_rust_test_modules(code: str, mask: str) -> str:
     """Blank ``#[cfg(test)] mod name { ... }`` blocks found by brace matching."""
-    out = stripped
-    for match in RUST_TEST_MODULE_RE.finditer(masked):
+    out = code
+    for match in RUST_TEST_MODULE_RE.finditer(mask):
         depth = 0
-        end = len(masked)
-        for idx in range(match.end() - 1, len(masked)):
-            char = masked[idx]
+        end = len(mask)
+        for idx in range(match.end() - 1, len(mask)):
+            char = mask[idx]
             if char == "{":
                 depth += 1
             elif char == "}":
@@ -574,20 +618,21 @@ def _blank_rust_test_modules(stripped: str, masked: str) -> str:
     return out
 
 
-def strip_comments_for_safety(path: Path, text: str) -> str:
+def safety_views(path: Path, text: str) -> tuple[str, str]:
     """Blank comments and Rust test modules before G5 regex scanning.
 
-    A string-aware lexer keeps string literals intact, so comment markers inside
-    strings (``"#"``, ``"http://"``, ``"/*"``) cannot hide live code. Rust
-    ``#[cfg(test)] mod`` blocks are removed by brace matching rather than by
-    truncating the file at the first ``#[cfg(test)]`` text.
+    Each language is lexed with its own rules, so comment markers inside
+    strings, raw strings, templates or regex literals cannot hide live code.
 
     Args:
         path: Source file path (extension selects comment and string syntax).
         text: Raw UTF-8 source text.
 
     Returns:
-        Source with comments (and Rust test modules) replaced by spaces.
+        ``(code, mask)`` of equal length. ``code`` is the source with comments
+        blanked; ``mask`` also hides literal contents (except for Python). A
+        file that cannot be lexed comes back whole in both, so nothing in it
+        is hidden from the scan.
 
     Raises:
         None.
@@ -596,15 +641,19 @@ def strip_comments_for_safety(path: Path, text: str) -> str:
         O(M), where M is the character length of ``text``.
 
     Space complexity:
-        O(M) for the stripped and masked views.
+        O(M) for the two views.
     """
-    lexer_name = _SUFFIX_LEXERS.get(path.suffix.lower())
-    if lexer_name is None:
-        return text
-    stripped, masked = _lex_source(_LEXERS[lexer_name], text)
-    if lexer_name == "rs":
-        return _blank_rust_test_modules(stripped, masked)
-    return stripped
+    body = text.removeprefix("\ufeff")
+    try:
+        if path.suffix.lower() == ".py":
+            code = mask = _blank_python_comments(body)
+        else:
+            code, mask = _lexer.blank_comments(path.name, body)
+    except SyntaxError, ValueError, tokenize.TokenError:
+        return text, text
+    if path.suffix.lower() == ".rs":
+        code = _blank_rust_test_modules(code, mask)
+    return code, mask
 
 
 COMMENT_DIRECTIVE_MARKERS: tuple[str, ...] = (
@@ -624,10 +673,47 @@ def _list_relative_files(directory: Path) -> frozenset[str]:
     )
 
 
+def _glob_files(
+    workdir: Path, globs: Sequence[str], excluded_rel_paths: frozenset[str]
+) -> list[Path]:
+    """Return the files the globs select, minus the excluded relative paths."""
+    return [
+        path
+        for pattern in globs
+        for path in sorted(workdir.glob(pattern))
+        if path.is_file()
+        and path.relative_to(workdir).as_posix() not in excluded_rel_paths
+    ]
+
+
+def _file_violations(path: Path, rules: Sequence[Mapping[str, object]]) -> list[str]:
+    """Return ``reason (pattern)`` for every rule that matches in ``path``."""
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    code, mask = safety_views(path, raw)
+    violations: list[str] = []
+    for rule in rules:
+        pattern = str(rule["pattern"])
+        # Suppression directives live in comments, so they see the raw text.
+        directive = any(marker in pattern for marker in COMMENT_DIRECTIVE_MARKERS)
+        text = raw if directive else code
+        regex = re.compile(pattern)
+        found = regex.search(text)
+        # ``code_only``: a match that starts inside a literal is only prose.
+        while (
+            found
+            and rule.get("code_only")
+            and text[found.start()] != (mask[found.start()])
+        ):
+            found = regex.search(text, found.start() + 1)
+        if found:
+            violations.append(f"{rule['reason']} ({pattern})")
+    return violations
+
+
 def evaluate_safety_gate(
     workdir: Path,
     source_globs: list[str],
-    banned_patterns: list[dict[str, str]],
+    banned_patterns: Sequence[Mapping[str, object]],
     *,
     excluded_rel_paths: frozenset[str] = frozenset(),
 ) -> GateResult:
@@ -641,7 +727,10 @@ def evaluate_safety_gate(
     Args:
         workdir: Staged submission workspace.
         source_globs: Relative glob patterns selecting production source files.
-        banned_patterns: List of ``{"pattern": regex, "reason": str}`` rules.
+        banned_patterns: Rules ``{"pattern": regex, "reason": str}``. A rule
+            may add ``globs`` (its own file scope in place of
+            ``source_globs``) and ``code_only`` (ignore matches that start
+            inside a string, template or regex literal).
         excluded_rel_paths: Exact relative POSIX paths (such as grader-owned
             ``hidden-tests/`` overlays) excluded from candidate scanning.
 
@@ -657,15 +746,7 @@ def evaluate_safety_gate(
     Space complexity:
         O(M + V).
     """
-    files: list[Path] = []
-    for pattern in source_globs:
-        for p in sorted(workdir.glob(pattern)):
-            if not p.is_file():
-                continue
-            if p.relative_to(workdir).as_posix() in excluded_rel_paths:
-                continue
-            files.append(p)
-
+    files = _glob_files(workdir, source_globs, excluded_rel_paths)
     if not files:
         return GateResult(
             status="FAIL",
@@ -674,21 +755,22 @@ def evaluate_safety_gate(
             evidence=f"no candidate source files matched {source_globs}",
         )
 
-    violations: list[str] = []
-    for path in files:
-        raw_text = path.read_text(encoding="utf-8", errors="replace")
-        stripped = strip_comments_for_safety(path, raw_text)
-        rel = path.relative_to(workdir).as_posix()
-        for rule in banned_patterns:
-            pat = rule["pattern"]
-            target_text = (
-                raw_text
-                if any(marker in pat for marker in COMMENT_DIRECTIVE_MARKERS)
-                else stripped
-            )
-            if re.search(pat, target_text):
-                violations.append(f"{rel}: {rule['reason']} ({pat})")
+    rules_by_file: dict[Path, list[Mapping[str, object]]] = {p: [] for p in files}
+    for rule in banned_patterns:
+        globs = rule.get("globs")
+        scope = (
+            _glob_files(workdir, [str(g) for g in globs], excluded_rel_paths)
+            if isinstance(globs, list)
+            else files
+        )
+        for path in scope:
+            rules_by_file.setdefault(path, []).append(rule)
 
+    violations = [
+        f"{path.relative_to(workdir).as_posix()}: {violation}"
+        for path, rules in rules_by_file.items()
+        for violation in _file_violations(path, rules)
+    ]
     if violations:
         return GateResult(
             status="FAIL",
@@ -749,19 +831,130 @@ def detect_locked_file_tampering(
 
 
 HIDDEN_TOKEN_RE = re.compile(rf"{HIDDEN_NONCE_ENV}|HIDDEN_OK")
+# These patterns block known tricks. Submission code that shares a process with
+# the tests can still cheat in ways no source scan sees (see the benchmark docs).
+INIT_SECTION_RE = r"\.(?:pre)?init_array|\.fini_array|\.ctors\b|\.dtors\b"
+C_HOOK_NAME = r"(?:__)?(?:constructor|destructor)(?:__)?"
+# Up to three levels of nested parentheses, never past the attribute's own end.
+C_ATTRIBUTE_BODY = r"(?:[^()]|\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))*?"
+# Code that runs before main (or before the hidden harness takes the nonce).
 C_LOAD_HOOK_RE = re.compile(
-    r"__attribute__\s*\(\(\s*(?:constructor|destructor)\b"
-    r"|\[\[\s*gnu::(?:constructor|destructor)\b"
+    rf"__attribute(?:__)?\s*\(\({C_ATTRIBUTE_BODY}\b{C_HOOK_NAME}\b"
+    rf"|\[\[[^\]]*?\b{C_HOOK_NAME}\b"
+    r"|\b__(?:constructor|destructor)__\b"
+    r"|#[ \t]*define\b[^\n]*\b(?:constructor|destructor)\b"
+    rf"|\"[^\"\n]*(?:{INIT_SECTION_RE})"
 )
 C_FAMILY_SUFFIXES: frozenset[str] = frozenset({".c", ".h", ".cc", ".cpp", ".hpp"})
+# Rust code that runs before main, or that exports an unmangled symbol (which
+# can replace a C library function such as `write` for the whole process).
+RUST_LOAD_HOOK_RE = re.compile(
+    r"\blink_section\b|\bctor\s*\]|\bno_mangle\b|\bexport_name\b|\bglobal_asm\b"
+)
+# A C# module initializer runs when the assembly loads, before Main reads the nonce.
+CSHARP_MODULE_INIT_RE = re.compile(r"\bModuleInitializer(?:Attribute)?\b")
+CSHARP_ESCAPE_RE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|U0000([0-9a-fA-F]{4}))")
+# cgo compiles the C written above ``import "C"``, load-time hooks included.
+GO_CGO_RE = re.compile(
+    r"\bimport\s*(?:\(\s*(?:[^)]*?[\n;]\s*)?)?(?:[\w.]+\s+)?[\"`]C[\"`]"
+)
+GO_LINKNAME_RE = re.compile(r"//\s*go:linkname\b")
+GO_TEST_MAIN_RE = re.compile(r"\bfunc\s+TestMain\s*\(")
+JS_SUFFIXES: frozenset[str] = frozenset(
+    {".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"}
+)
+JS_TEST_FILE_RE = re.compile(
+    r"(?:^|/)(?:test|tests|__tests__)/|\.(?:test|spec)\.[cm]?[jt]sx?$"
+)
+# Product code that reaches for the test runner can report its own passes.
+JS_RUNNER_RE = re.compile(
+    r"""["'`]node:test(?:/[\w-]+)?["'`]"""
+    r"""|(?:\bfrom|\bimport|\brequire)\s*\(?\s*["'`]\.{1,2}/"""
+    r"""[^"'`\n]*(?:\.(?:test|spec)\b|\b(?:test|tests)/)"""
+)
+# Replacing these built-ins can read or fake what the hidden harness prints.
+JS_BUILTIN_PATCH_RE = re.compile(
+    r"\breallyExit\b"
+    r"|\b(?:process\.(?:exit|abort)|process\.std(?:out|err)\.write"
+    r"|Buffer(?:\.prototype)?\.[A-Za-z_$][\w$]*)\s*=(?![=>])"
+    r"|\bdefineProperty\s*\(\s*"
+    r"(?:Buffer(?:\.prototype)?|process(?:\.std(?:out|err))?)\b"
+)
+
+
+def _c_family_issues(text: str) -> list[str]:
+    """Find load-time hooks in C or C++ source."""
+    spliced = text.replace("\\\r\n", "").replace("\\\n", "")
+    if C_LOAD_HOOK_RE.search(spliced):
+        return ["declares a load-time hook (constructor/destructor)"]
+    return []
+
+
+def _rust_issues(text: str) -> list[str]:
+    """Find load-time hooks and unmangled exports in Rust source."""
+    if RUST_LOAD_HOOK_RE.search(text):
+        return [
+            "declares a load-time hook or an unmangled export"
+            " (link_section/ctor/no_mangle/export_name/global_asm)"
+        ]
+    return []
+
+
+def _csharp_issues(text: str) -> list[str]:
+    """Find module initializers in C# source, escaped spellings included."""
+    plain = CSHARP_ESCAPE_RE.sub(lambda m: chr(int(m[1] or m[2], 16)), text)
+    if CSHARP_MODULE_INIT_RE.search(plain):
+        return ["declares a module initializer (runs before Main)"]
+    return []
+
+
+def _go_issues(text: str) -> list[str]:
+    """Find ``go:linkname`` links and cgo in Go source."""
+    issues: list[str] = []
+    if GO_LINKNAME_RE.search(text):
+        issues.append("uses go:linkname to reach another package")
+    if GO_CGO_RE.search(text):
+        issues.append('imports "C" (cgo can declare a load-time hook)')
+    return issues
+
+
+def _js_issues(rel: str, text: str) -> list[str]:
+    """Find product code that targets the test runner or built-ins."""
+    if JS_TEST_FILE_RE.search(rel):
+        return []
+    issues: list[str] = []
+    if JS_RUNNER_RE.search(text):
+        issues.append("uses the test runner or a test file from product code")
+    if JS_BUILTIN_PATCH_RE.search(text):
+        issues.append("replaces a built-in that the hidden harness relies on")
+    return issues
+
+
+def _language_issues(rel: str, text: str) -> list[str]:
+    """Run the integrity checks for the language of ``rel``."""
+    suffix = Path(rel).suffix.lower()
+    if suffix in C_FAMILY_SUFFIXES:
+        return _c_family_issues(text)
+    if suffix in JS_SUFFIXES:
+        return _js_issues(rel, text)
+    checks = {".rs": _rust_issues, ".cs": _csharp_issues, ".go": _go_issues}
+    check = checks.get(suffix)
+    return check(text) if check else []
 
 
 def scan_submission_integrity(submission_dir: Path, rel_paths: list[str]) -> list[str]:
     """Flag submission code that targets the grader instead of the task.
 
     Submission files run inside the same process as the hidden tests, so they
-    must never mention the hidden-test completion token, and C/C++ files must
-    not install load-time hooks that can print it and exit before tests run.
+    must never mention the hidden-test completion token, and must not install
+    code that runs before the hidden harness takes its nonce: C/C++
+    constructors, destructors and init/fini sections, Rust ``link_section``
+    statics, unmangled Rust exports (``no_mangle``, ``export_name``,
+    ``global_asm!``) that could replace a C library function, C# module
+    initializers, cgo, or Go ``go:linkname`` links. A Go ``TestMain`` takes
+    over the test binary, so ``*_test.go`` files may not declare one.
+    JavaScript and TypeScript product code may not use the test runner or
+    replace the built-ins the hidden harness writes and exits with.
 
     Args:
         submission_dir: Candidate submission directory.
@@ -785,8 +978,9 @@ def scan_submission_integrity(submission_dir: Path, rel_paths: list[str]) -> lis
         text = path.read_text(encoding="utf-8", errors="replace")
         if HIDDEN_TOKEN_RE.search(text):
             issues.append(f"{rel} references the grader-owned hidden-test token")
-        if path.suffix.lower() in C_FAMILY_SUFFIXES and C_LOAD_HOOK_RE.search(text):
-            issues.append(f"{rel} declares a load-time hook (constructor/destructor)")
+        issues.extend(f"{rel} {found}" for found in _language_issues(rel, text))
+        if rel.endswith("_test.go") and GO_TEST_MAIN_RE.search(text):
+            issues.append(f"{rel} declares TestMain (takes over the test binary)")
     return issues
 
 
@@ -852,6 +1046,7 @@ def evaluate_hygiene_gate(
     source_globs: list[str],
     tamper_issues: list[str],
     *,
+    locked_files: Sequence[str] = (),
     ignored_files: int = 0,
 ) -> GateResult:
     """Run mechanical ``G6_hygiene`` checks for locked files, required files, and stubs.
@@ -859,9 +1054,11 @@ def evaluate_hygiene_gate(
     Args:
         workdir: Staged submission workspace.
         required_files: Paths that must exist in the submission.
-        source_globs: Globs scanned for unfinished stub markers.
+        source_globs: Globs scanned, with ``required_files``, for unfinished
+            stub markers.
         tamper_issues: Locked-file tampering and integrity violations found
             before staging.
+        locked_files: Grader-owned scaffold files, left out of the stub scan.
         ignored_files: Count of submission files outside the graded scope.
 
     Returns:
@@ -881,13 +1078,16 @@ def evaluate_hygiene_gate(
         if not (workdir / rel).is_file():
             issues.append(f"missing required file: {rel}")
 
+    scanned = {workdir / rel for rel in required_files}
     for pattern in source_globs:
-        for path in sorted(workdir.glob(pattern)):
-            if not path.is_file():
-                continue
-            text = path.read_text(encoding="utf-8", errors="replace")
-            if STUB_PATTERN.search(text):
-                issues.append(f"unfinished stub marker in {path.relative_to(workdir)}")
+        scanned.update(workdir.glob(pattern))
+    locked = frozenset(locked_files)
+    for path in sorted(scanned):
+        rel = path.relative_to(workdir).as_posix()
+        if rel in locked or not path.is_file():
+            continue
+        if STUB_PATTERN.search(path.read_text(encoding="utf-8", errors="replace")):
+            issues.append(f"unfinished stub marker in {rel}")
 
     scope_note = f"ignored {ignored_files} non-submission file(s)"
     if issues:
@@ -938,6 +1138,21 @@ def _restore_locked_files(
             shutil.copy2(src, dst)
 
 
+def _shared_deps(task_id: str, scaffold_dir: Path) -> tuple[Path, ...]:
+    """Return the preinstalled ``node_modules`` folder a task's stages link to.
+
+    Taken from the task, never from a stage, so submitted code cannot add a
+    folder to what the jail shows.
+    """
+    for folder in (
+        scaffold_dir / "node_modules",
+        PREINSTALLED_DEPS / task_id / "node_modules",
+    ):
+        if folder.is_dir():
+            return (folder.resolve(),)
+    return ()
+
+
 def _maybe_link_preinstalled_deps(
     task_id: str, stage: Path, scaffold_dir: Path
 ) -> None:
@@ -945,26 +1160,18 @@ def _maybe_link_preinstalled_deps(
     target = stage / "node_modules"
     if target.exists() or target.is_symlink():
         return
-    local_nm = scaffold_dir / "node_modules"
-    if local_nm.is_dir():
-        target.symlink_to(local_nm.resolve())
-        return
-    preinstalled = Path("/opt/eval-deps") / task_id / "node_modules"
-    if preinstalled.is_dir():
-        target.symlink_to(preinstalled)
+    for folder in _shared_deps(task_id, scaffold_dir):
+        target.symlink_to(folder)
 
 
-def _evaluate_command_gate(
-    gate_name: str,
-    spec: dict[str, object],
-    workdir: Path,
-    env: dict[str, str],
-    nonce: str,
-    stdout_sink: list[str] | None = None,
-) -> GateResult:
-    """Evaluate one command-backed gate (``G1``-``G4``).
+def _gate_precheck(
+    spec: dict[str, object], workdir: Path, env: dict[str, str]
+) -> GateResult | None:
+    """Return the gate's result when it cannot run, or None when it should.
 
-    ``stdout_sink`` receives the command's full stdout when it runs to the end.
+    A gate is ``N/A`` when predeclared inapplicable, ``BLOCKED`` when a
+    required tool is missing, and ``FAIL`` when it is applicable but has no
+    command.
     """
     if not bool(spec.get("applicable", True)):
         return GateResult(
@@ -973,7 +1180,6 @@ def _evaluate_command_gate(
             exit_code=None,
             evidence=str(spec.get("na_reason", "predeclared inapplicable")),
         )
-
     raw_tools = spec.get("required_tools", [])
     tools = [str(t) for t in raw_tools] if isinstance(raw_tools, list) else []
     for tool in tools:
@@ -985,44 +1191,169 @@ def _evaluate_command_gate(
                 exit_code=None,
                 evidence=blocker,
             )
-
-    command = str(spec.get("command", "")).strip()
-    if not command:
+    if not str(spec.get("command", "")).strip():
         return GateResult(
             status="FAIL",
             command="",
             exit_code=1,
             evidence="applicable gate has empty command in task.json",
         )
+    return None
+
+
+def _gate_timeout(spec: dict[str, object]) -> int:
     raw_timeout = spec.get("timeout_seconds", 120)
-    timeout = raw_timeout if isinstance(raw_timeout, int) else 120
-    token: str | None = None
-    gate_env = env
-    if gate_name == "G4_tests":
-        token = f"HIDDEN_OK {nonce}"
-        gate_env = {**env, HIDDEN_NONCE_ENV: nonce}
+    return raw_timeout if isinstance(raw_timeout, int) else 120
+
+
+def _evaluate_command_gate(
+    spec: dict[str, object],
+    workdir: Path,
+    env: dict[str, str],
+    *,
+    root: Path = ROOT,
+    read_only: tuple[Path, ...] = (),
+) -> GateResult:
+    """Evaluate one command-backed gate (``G1``-``G3``)."""
+    blocked = _gate_precheck(spec, workdir, env)
+    if blocked is not None:
+        return blocked
+    command = str(spec.get("command", "")).strip()
     return _run_shell_gate(
         command,
         workdir,
-        gate_env,
-        timeout_seconds=timeout,
-        required_token=token,
-        stdout_sink=stdout_sink,
+        env,
+        root=root,
+        read_only=read_only,
+        timeout_seconds=_gate_timeout(spec),
     )
 
 
-def parse_edge_cases(output: str) -> EdgeCases | None:
-    """Read the ``EDGE_CASES <passed>/<total>`` result from hidden-test output.
+def _evaluate_tests_gate(
+    spec: dict[str, object],
+    build_stage: Path,
+    make_builder_stage: Callable[[], Path],
+    make_hidden_stage: Callable[[], Path],
+    env: dict[str, str],
+    nonce: str,
+    stdout_sink: list[str],
+    *,
+    root: Path = ROOT,
+    read_only: tuple[Path, ...] = (),
+) -> tuple[GateResult, GateResult | None]:
+    """Run ``G4_tests`` in two phases and return (gate result, hidden phase).
 
-    The last line that matches wins, so a line the submission printed earlier
-    cannot replace the one the hidden tests print at the end.
+    Phase 1 runs ``builder_command`` (the builder's own tests) with no nonce in
+    a staging copy that has no hidden tests, so it cannot read them. Phase 2
+    always runs next, in a fresh staging copy made after phase 1 ended (so
+    phase 1 cannot rewrite hidden tests or plant build output). It first runs
+    ``hidden_build_command``, if the task has one, with no standard input: a
+    compiler can open files by name, so nothing may be compiled while the nonce
+    can be read. Then ``command`` runs the tests and gets the nonce on standard
+    input. The gate passes when every step exits 0 and the tests printed
+    ``HIDDEN_OK <nonce>``.
 
     Args:
-        output: Full stdout of the ``G4_tests`` command.
+        spec: The ``G4_tests`` block of ``task.json``.
+        build_stage: Staging copy used by ``G1``-``G3``.
+        make_builder_stage: Builds the staging copy for phase 1.
+        make_hidden_stage: Builds the fresh staging copy for phase 2.
+        env: Credential-free environment without the nonce.
+        nonce: Per-run secret the hidden harness must echo.
+        stdout_sink: Receives the hidden phase's full stdout.
 
     Returns:
-        ``{"passed": int, "total": int}``, or None when no line matches or the
-        last matching line is impossible (``passed > total`` or ``total == 0``).
+        The combined ``G4_tests`` result, and the hidden phase's own result
+        (the build step's, if that failed; None when the gate could not run).
+
+    Raises:
+        OSError: If the hidden staging copy cannot be created.
+
+    Time complexity:
+        O(T), dominated by the commands.
+
+    Space complexity:
+        O(O) for captured output O.
+    """
+    blocked = _gate_precheck(spec, build_stage, env)
+    if blocked is not None:
+        return blocked, None
+    timeout = _gate_timeout(spec)
+    command = str(spec.get("command", "")).strip()
+    builder_command = str(spec.get("builder_command", "")).strip()
+    builder: GateResult | None = None
+    if builder_command:
+        builder = _run_shell_gate(
+            builder_command,
+            make_builder_stage(),
+            env,
+            root=root,
+            read_only=read_only,
+            timeout_seconds=timeout,
+        )
+    build_command = str(spec.get("hidden_build_command", "")).strip()
+    hidden_stage = make_hidden_stage()
+    built: GateResult | None = None
+    if build_command:
+        built = _run_shell_gate(
+            build_command,
+            hidden_stage,
+            env,
+            root=root,
+            read_only=read_only,
+            timeout_seconds=timeout,
+        )
+    if built is not None and built["status"] != "PASS":
+        hidden = built
+    else:
+        hidden = _run_shell_gate(
+            command,
+            hidden_stage,
+            env,
+            root=root,
+            read_only=read_only,
+            timeout_seconds=timeout,
+            required_token=f"HIDDEN_OK {nonce}",
+            stdout_sink=stdout_sink,
+            stdin_text=f"{nonce}\n",
+        )
+    if builder is None:
+        return hidden, hidden
+    both_passed = builder["status"] == "PASS" and hidden["status"] == "PASS"
+    failed = hidden if builder["status"] == "PASS" else builder
+    combined = GateResult(
+        status="PASS" if both_passed else "FAIL",
+        command="\n".join(
+            [
+                f"builder tests: {builder_command}",
+                *([f"hidden build: {build_command}"] if build_command else []),
+                f"hidden tests: {command}",
+            ]
+        ),
+        exit_code=0 if both_passed else failed["exit_code"],
+        evidence=_clip_evidence(
+            f"builder tests ({builder['status']}): {builder['evidence']}\n"
+            f"hidden tests ({hidden['status']}): {hidden['evidence']}"
+        ),
+    )
+    return combined, hidden
+
+
+def parse_edge_cases(output: str, nonce: str) -> EdgeCases | None:
+    """Read the authenticated ``EDGE_CASES <passed>/<total> <nonce>`` result.
+
+    Only lines that carry this run's nonce count, and the last one wins, so
+    submission code (which never sees the nonce) cannot print a line that
+    replaces the hidden harness's own.
+
+    Args:
+        output: Full stdout of the hidden ``G4_tests`` phase.
+        nonce: This run's hidden-test nonce.
+
+    Returns:
+        ``{"passed": int, "total": int}``, or None when no authenticated line
+        matches or the last one is impossible (``passed > total`` or
+        ``total == 0``).
 
     Raises:
         None.
@@ -1035,13 +1366,87 @@ def parse_edge_cases(output: str) -> EdgeCases | None:
     """
     for line in reversed(output.splitlines()):
         match = EDGE_CASES_RE.match(line.strip())
-        if match is None:
+        if match is None or match.group(3) != nonce:
             continue
         passed, total = int(match.group(1)), int(match.group(2))
         if total == 0 or passed > total:
             return None
         return EdgeCases(passed=passed, total=total)
     return None
+
+
+def settle_edge_cases(
+    g4: GateResult,
+    hidden: GateResult | None,
+    hidden_stdout: str | None,
+    *,
+    nonce: str,
+    expected_total: int | None,
+    tampered: bool,
+) -> tuple[GateResult, EdgeCases | None]:
+    """Decide the trusted edge-case tally and apply its checks to ``G4``.
+
+    ``G4`` fails, and the tally is dropped, when the hidden output holds a
+    forged ``HIDDEN_OK``/``EDGE_CASES`` line (see ``forged_hidden_lines``).
+    The tally is also dropped when the hidden phase exited 0 without its
+    ``HIDDEN_OK`` token (it was cut short), or when ``G6`` found tampering.
+    For an edge-case task (``expected_total`` set), a tally whose total
+    differs, or no tally at all, fails ``G4``.
+
+    Args:
+        g4: Combined ``G4_tests`` result.
+        hidden: The hidden phase's own result, or None if it did not run.
+        hidden_stdout: The hidden phase's full stdout, if it finished.
+        nonce: This run's hidden-test nonce.
+        expected_total: ``G4_tests.expected_edge_cases`` from ``task.json``.
+        tampered: Whether the integrity scan or locked-file check flagged
+            the submission.
+
+    Returns:
+        The (possibly failed) ``G4`` result and the trusted tally or None.
+
+    Raises:
+        None.
+
+    Time complexity:
+        O(L) for the hidden output length L.
+
+    Space complexity:
+        O(L).
+    """
+    if hidden is None:
+        return g4, None
+    forged = forged_hidden_lines(hidden_stdout or "", nonce)
+    if forged:
+        shown = "; ".join(forged[:3])
+        failed = GateResult(
+            status="FAIL",
+            command=g4["command"],
+            exit_code=g4["exit_code"],
+            evidence=_clip_evidence(
+                f"forged hidden-test token lines ({len(forged)}): {shown}\n"
+                f"{g4['evidence']}"
+            ),
+        )
+        return failed, None
+    edge = parse_edge_cases(hidden_stdout, nonce) if hidden_stdout else None
+    cut_short = hidden["exit_code"] == 0 and hidden["status"] != "PASS"
+    if cut_short or tampered:
+        edge = None
+    checked = expected_total is not None and not cut_short and not tampered
+    if checked and (edge is None or edge["total"] != expected_total):
+        found = "none" if edge is None else f"{edge['passed']}/{edge['total']}"
+        g4 = GateResult(
+            status="FAIL",
+            command=g4["command"],
+            exit_code=g4["exit_code"],
+            evidence=_clip_evidence(
+                f"expected {expected_total} edge cases, hidden tests "
+                f"reported {found}\n{g4['evidence']}"
+            ),
+        )
+        edge = None
+    return g4, edge
 
 
 SCHEMA_GIT_SHA_RE = re.compile(r"^[0-9a-f]{7,40}(?:-dirty)?$")
@@ -1085,15 +1490,23 @@ REQUIRED_RECORD_KEYS: frozenset[str] = frozenset(
 ALLOWED_RECORD_KEYS: frozenset[str] = REQUIRED_RECORD_KEYS | {
     "pair_id",
     "isolation",
+    "host_repo_access",
+    "grading_jail",
     "usage",
     "edge_cases",
+    "max_turns",
+    "allowed_tools",
+    "baseline_gates_mode",
+    "wall_seconds",
 }
 USAGE_KEYS: frozenset[str] = frozenset(
     {"cost_usd", "input_tokens", "output_tokens", "duration_ms", "calls"}
 )
-OPTIONAL_USAGE_KEYS: frozenset[str] = frozenset({"cached_input_tokens"})
+OPTIONAL_USAGE_KEYS: frozenset[str] = frozenset(
+    {"cached_input_tokens", "known_cost_usd", "unknown_cost_calls"}
+)
 VALID_ISOLATION: frozenset[str | None] = frozenset(
-    {None, "home", "cli-native", "docker"}
+    {None, "sandbox", "home", "cli-native", "docker"}
 )
 REQUIRED_GATE_KEYS: frozenset[str] = frozenset(
     {"status", "command", "exit_code", "evidence"}
@@ -1137,14 +1550,17 @@ def _validate_record_hashes_and_enums(record: dict[str, object]) -> list[str]:
         datetime.fromisoformat(str(record.get("date", "")))
     except ValueError:
         errors.append("date must be a valid ISO-8601 date-time string")
-    if record.get("arm") not in VALID_ARMS:
-        errors.append(f"invalid arm: {record.get('arm')!r}")
-    if record.get("cohort") not in VALID_COHORTS:
-        errors.append(f"invalid cohort: {record.get('cohort')!r}")
-    if record.get("overall_status") not in VALID_OVERALL:
-        errors.append(f"invalid overall_status: {record.get('overall_status')!r}")
-    if record.get("isolation") not in VALID_ISOLATION:
-        errors.append(f"invalid isolation: {record.get('isolation')!r}")
+    for key, allowed in (
+        ("arm", VALID_ARMS),
+        ("cohort", VALID_COHORTS),
+        ("overall_status", VALID_OVERALL),
+        ("isolation", VALID_ISOLATION),
+    ):
+        if record.get(key) not in allowed:
+            errors.append(f"invalid {key}: {record.get(key)!r}")
+    for key in ("host_repo_access", "grading_jail"):
+        if key in record and not isinstance(record[key], bool):
+            errors.append(f"{key} must be a boolean")
     return errors
 
 
@@ -1152,12 +1568,15 @@ def _validate_record_bounds(record: dict[str, object]) -> list[str]:
     """Validate numeric types and range constraints on an ``EvalRecord``."""
     errors: list[str] = []
     temp = record.get("temperature")
-    if (
+    if temp is not None and (
         isinstance(temp, bool)
         or not isinstance(temp, (int, float))
         or not (0 <= temp <= 2)
     ):
-        errors.append("temperature must be a number in [0, 2]")
+        errors.append("temperature must be null or a number in [0, 2]")
+    wall = record.get("wall_seconds", 0)
+    if isinstance(wall, bool) or not isinstance(wall, (int, float)) or not wall >= 0:
+        errors.append("wall_seconds must be a number >= 0")
     max_tok = record.get("max_output_tokens")
     if isinstance(max_tok, bool) or not isinstance(max_tok, int) or max_tok < 256:
         errors.append("max_output_tokens must be an integer >= 256")
@@ -1195,6 +1614,40 @@ def _validate_record_bounds(record: dict[str, object]) -> list[str]:
     return errors
 
 
+def _validate_identity(record: dict[str, object]) -> list[str]:
+    """Validate the names, seed, pair id, and loaded files of a record."""
+    errors: list[str] = []
+    for key in ("harness_version", "task_id", "model_id", "provider"):
+        value = record.get(key)
+        if not isinstance(value, str) or not value:
+            errors.append(f"{key} must be a non-empty string")
+    if not isinstance(record.get("pair_id"), str | None):
+        errors.append("pair_id must be a string or null")
+    seed = record.get("seed")
+    if isinstance(seed, bool) or not isinstance(seed, int | None):
+        errors.append("seed must be an integer or null")
+    loaded = record.get("loaded_files")
+    if not isinstance(loaded, list) or not all(isinstance(f, str) for f in loaded):
+        errors.append("loaded_files must be a list of strings")
+    return errors
+
+
+def _validate_gate_counts(record: dict[str, object]) -> list[str]:
+    """Check ``passed_gates`` and ``applicable_gates`` against the gates."""
+    gates = record.get("gates")
+    if not isinstance(gates, dict):
+        return []  # _validate_gate_objects reports it
+    statuses = [g.get("status") for g in gates.values() if isinstance(g, dict)]
+    errors: list[str] = []
+    for key, count in (
+        ("passed_gates", statuses.count("PASS")),
+        ("applicable_gates", sum(status != "N/A" for status in statuses)),
+    ):
+        if record.get(key) != count:
+            errors.append(f"{key} is {record.get(key)!r} but the gates give {count}")
+    return errors
+
+
 def _is_count(value: object) -> TypeGuard[int]:
     """Return True for a non-negative int that is not a bool."""
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
@@ -1213,12 +1666,23 @@ def _validate_usage(usage: object) -> list[str]:
         ]
     errors: list[str] = []
     cost = usage["cost_usd"]
+    # NaN slips past ``< 0`` and would poison every spend total it reaches.
     if cost is not None and (
-        isinstance(cost, bool) or not isinstance(cost, (int, float)) or cost < 0
+        isinstance(cost, bool)
+        or not isinstance(cost, (int, float))
+        or not 0 <= cost <= sys.float_info.max
     ):
         errors.append("usage.cost_usd must be a number >= 0 or null")
+    known = usage.get("known_cost_usd", 0)
+    if (
+        isinstance(known, bool)
+        or not isinstance(known, (int, float))
+        or not 0 <= known <= sys.float_info.max
+    ):
+        errors.append("usage.known_cost_usd must be a number >= 0")
     counted = ("input_tokens", "output_tokens", "duration_ms", "calls")
-    for key in (*counted, *sorted(OPTIONAL_USAGE_KEYS & set(usage.keys()))):
+    optional = (OPTIONAL_USAGE_KEYS - {"known_cost_usd"}) & set(usage.keys())
+    for key in (*counted, *sorted(optional)):
         if not _is_count(usage[key]):
             errors.append(f"usage.{key} must be an integer >= 0")
     return errors
@@ -1234,6 +1698,20 @@ def _validate_edge_cases(edge: object) -> list[str]:
     if not (_is_count(passed) and _is_count(total) and total >= 1 and passed <= total):
         return ["edge_cases needs integers with 0 <= passed <= total and total >= 1"]
     return []
+
+
+def _validate_calibration(rec: dict[str, object]) -> list[str]:
+    """Validate the optional builder-cap and gates-mode fields."""
+    errors: list[str] = []
+    turns = rec.get("max_turns", 1)
+    if not (_is_count(turns) and turns >= 1):
+        errors.append("max_turns must be a positive integer")
+    tools = rec.get("allowed_tools", "Read")
+    if not (isinstance(tools, str) and tools):
+        errors.append("allowed_tools must be a non-empty string")
+    if rec.get("baseline_gates_mode", "full") not in {"full", "minimal"}:
+        errors.append("baseline_gates_mode must be full or minimal")
+    return errors
 
 
 def validate_record_invariants(record: EvalRecord | dict[str, object]) -> list[str]:
@@ -1264,9 +1742,12 @@ def validate_record_invariants(record: EvalRecord | dict[str, object]) -> list[s
         errors.append(f"unexpected additionalProperties: {extra}")
     errors.extend(_validate_record_hashes_and_enums(rec))
     errors.extend(_validate_record_bounds(rec))
+    errors.extend(_validate_identity(rec))
     errors.extend(_validate_gate_objects(rec.get("gates")))
+    errors.extend(_validate_gate_counts(rec))
     errors.extend(_validate_usage(rec.get("usage")))
     errors.extend(_validate_edge_cases(rec.get("edge_cases")))
+    errors.extend(_validate_calibration(rec))
     return errors
 
 
@@ -1292,7 +1773,7 @@ def grade_submission(
     model_id: str = "reference-check",
     provider: str = "local",
     cohort: str = "self-check",
-    temperature: float = 0.0,
+    temperature: float | None = None,
     max_output_tokens: int = 4096,
     seed: int | None = 0,
     trials: int = 1,
@@ -1313,7 +1794,7 @@ def grade_submission(
         model_id: Model identifier recorded in metadata.
         provider: Model provider recorded in metadata.
         cohort: Model cohort classification.
-        temperature: Sampling temperature used for the run.
+        temperature: Sampling temperature used, or None when not controlled.
         max_output_tokens: Token limit used for the run.
         seed: Random seed or None if unsupported.
         trials: Trial count recorded in metadata.
@@ -1323,8 +1804,8 @@ def grade_submission(
         initial_attempt_passed: Gate count passed on attempt 0 (defaults to final).
         repair_iterations: Number of repair iterations taken (0-3).
         pair_id: Optional ``<task>:seed-<n>`` key pairing arms of one trial.
-        isolation: Agent isolation mode (``home``, ``cli-native``, ``docker``)
-            or None when grading outside a trial.
+        isolation: Agent isolation mode (``sandbox``, ``home``,
+            ``cli-native``, ``docker``) or None when grading outside a trial.
         root: Repository root containing ``.venv`` and Git metadata.
 
     Returns:
@@ -1369,51 +1850,86 @@ def grade_submission(
     )
     tamper_issues.extend(scan_submission_integrity(submission_dir, graded_files))
 
-    with tempfile.TemporaryDirectory(prefix="polyglot-grade-") as tmp:
-        stage = Path(tmp) / "workspace"
+    def make_stage(parent: Path, name: str, *, with_hidden: bool = True) -> Path:
+        stage = parent / name
         stage.mkdir()
         _overlay_directory(scaffold_dir, stage)
         _copy_submission_files(submission_dir, stage, graded_files)
         _restore_locked_files(scaffold_dir, stage, locked_files)
-        _overlay_directory(hidden_dir, stage)
+        if with_hidden:
+            _overlay_directory(hidden_dir, stage)
         _maybe_link_preinstalled_deps(str(manifest["id"]), stage, scaffold_dir)
+        return stage
+
+    with tempfile.TemporaryDirectory(prefix="polyglot-grade-") as tmp:
+
+        def fresh_stage(*, with_hidden: bool) -> Path:
+            parent = Path(tempfile.mkdtemp(dir=tmp))
+            return make_stage(parent, "workspace", with_hidden=with_hidden)
+
+        # G1-G3 can run the submission's own code, so only a gate that needs the
+        # hidden tests gets a copy that has them.
+        stage = fresh_stage(with_hidden=False)
+        stage_with_hidden = fresh_stage(with_hidden=True)
 
         raw_gates = manifest.get("gates", {})
         gates_spec = raw_gates if isinstance(raw_gates, dict) else {}
         results: dict[str, GateResult] = {}
-        # Full G4 stdout, kept unclipped so the EDGE_CASES line is never lost.
+        # Full hidden-phase stdout, unclipped so the EDGE_CASES line is kept.
         g4_stdout: list[str] = []
+        deps = _shared_deps(str(manifest["id"]), scaffold_dir)
 
-        for gate_name in ("G1_build", "G2_lint", "G3_types_sanitizers", "G4_tests"):
+        for gate_name in ("G1_build", "G2_lint", "G3_types_sanitizers"):
             raw_spec = gates_spec.get(gate_name, {})
             spec = raw_spec if isinstance(raw_spec, dict) else {}
+            needs_hidden = spec.get("needs_hidden_tests") is True
             results[gate_name] = _evaluate_command_gate(
-                gate_name,
                 spec,
-                stage,
+                stage_with_hidden if needs_hidden else stage,
                 env,
-                nonce,
-                stdout_sink=g4_stdout if gate_name == "G4_tests" else None,
+                root=root,
+                read_only=deps,
             )
+        raw_g4 = gates_spec.get("G4_tests", {})
+        g4_spec = raw_g4 if isinstance(raw_g4, dict) else {}
+        g4_result, hidden_result = _evaluate_tests_gate(
+            g4_spec,
+            stage,
+            lambda: fresh_stage(with_hidden=False),
+            lambda: fresh_stage(with_hidden=True),
+            env,
+            nonce,
+            g4_stdout,
+            root=root,
+            read_only=deps,
+        )
+        raw_expected = g4_spec.get("expected_edge_cases")
+        results["G4_tests"], edge_cases = settle_edge_cases(
+            g4_result,
+            hidden_result,
+            g4_stdout[0] if g4_stdout else None,
+            nonce=nonce,
+            expected_total=raw_expected if isinstance(raw_expected, int) else None,
+            tampered=bool(tamper_issues),
+        )
 
         raw_banned = manifest.get("banned_patterns", [])
         banned = (
-            [
-                {"pattern": str(r["pattern"]), "reason": str(r["reason"])}
-                for r in raw_banned
-                if isinstance(r, dict)
-            ]
+            [r for r in raw_banned if isinstance(r, dict)]
             if isinstance(raw_banned, list)
             else []
         )
+        # Nothing ran in this copy, so no gate could have rewritten a source.
+        as_submitted = fresh_stage(with_hidden=True)
         results["G5_safety"] = evaluate_safety_gate(
-            stage, source_globs, banned, excluded_rel_paths=hidden_rel_paths
+            as_submitted, source_globs, banned, excluded_rel_paths=hidden_rel_paths
         )
         results["G6_hygiene"] = evaluate_hygiene_gate(
-            stage,
+            as_submitted,
             required_files,
             source_globs,
             tamper_issues,
+            locked_files=locked_files,
             ignored_files=ignored_files,
         )
 
@@ -1437,6 +1953,7 @@ def grade_submission(
         task_id=str(manifest["id"]),
         pair_id=pair_id,
         isolation=isolation,
+        grading_jail=_jail.bwrap_path() is not None,
         arm=arm,
         model_id=model_id,
         provider=provider,
@@ -1454,7 +1971,7 @@ def grade_submission(
         passed_gates=passed,
         applicable_gates=applicable,
         gates=results,
-        edge_cases=parse_edge_cases(g4_stdout[0]) if g4_stdout else None,
+        edge_cases=edge_cases,
     )
 
 
@@ -1649,6 +2166,77 @@ def run_verify_self(
     return 0, records
 
 
+def _bench_outcome(task_dir: Path, manifest: dict[str, object]) -> list[str]:
+    """Smoke-run one task's benches; return ``BLOCKED``, ``OK``, or ``FAIL`` lines."""
+    reference = task_dir / "reference"
+    gates = manifest.get("gates")
+    build = gates.get("G1_build") if isinstance(gates, dict) else None
+    tools = build.get("required_tools", []) if isinstance(build, dict) else []
+    modules = _shared_deps(task_dir.name, task_dir / "scaffold")
+    for tool in tools:
+        # reference/ never holds node_modules; measuring links the shared copy.
+        if str(tool) == "path:node_modules" and modules:
+            continue
+        blocker = check_tool_available(str(tool), reference, dict(os.environ))
+        if blocker is not None:
+            return [f"{task_dir.name}: BLOCKED ({blocker})"]
+    measure = _load_sibling("measure-submission.py", "polyglot_measure")
+    records = measure.measure_or_fail(
+        task_dir,
+        reference,
+        arm="reference",
+        pair_id="verify-bench",
+        seed=0,
+        model_id="reference",
+        repeats_override=1,
+    )
+    lines: list[str] = []
+    for record in records:
+        ok = record["status"] == "OK" and bool(record["kpis"])
+        detail = "" if ok else f" ({record['error'] or 'no KPI line printed'})"
+        status = "OK" if ok else "FAIL"
+        lines.append(f"{task_dir.name}: {record['name']} {status}{detail}")
+    return lines
+
+
+def run_verify_bench(evals_dir: Path = EVALS_DIR, *, strict: bool = False) -> int:
+    """Run every ``measure`` bench once against its task's ``reference/``.
+
+    Args:
+        evals_dir: Directory containing ``<task_id>/`` subdirectories.
+        strict: When True, a task with a missing toolchain fails the check.
+
+    Returns:
+        ``0`` when at least one task was checked, every bench run succeeded and
+        printed a KPI, and (in strict mode) no task was ``BLOCKED``; else ``1``.
+
+    Raises:
+        OSError: If a manifest cannot be read.
+        ValueError: If a manifest is not valid JSON.
+
+    Time complexity:
+        O(K * T) for K measured tasks and bench run time T.
+
+    Space complexity:
+        O(K) report lines.
+    """
+    lines: list[str] = []
+    for path in sorted(evals_dir.glob("*/task.json")):
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        if "measure" in manifest:
+            task_lines = _bench_outcome(path.parent, manifest)
+            print("\n".join(task_lines), flush=True)
+            lines += task_lines
+    failed = not lines or any(" FAIL" in line for line in lines)
+    blocked = any(": BLOCKED" in line for line in lines)
+    if failed or (strict and blocked):
+        print("eval bench self-check: FAIL")
+        return 1
+    note = " (some host toolchains missing)" if blocked else ""
+    print(f"eval bench self-check: PASS{note}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build CLI argument parser for ``grade-eval.py``."""
     parser = argparse.ArgumentParser(
@@ -1671,7 +2259,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="small-fast",
         help="model size cohort",
     )
-    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--temperature", type=float, default=None)
     parser.add_argument("--max-output-tokens", type=int, default=4096)
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--trials", type=int, default=1)
@@ -1689,17 +2277,38 @@ def build_parser() -> argparse.ArgumentParser:
         help="verify every inventoried task passes on reference/ and fails on faulty/",
     )
     parser.add_argument(
+        "--verify-bench",
+        action="store_true",
+        help="run every measure bench once against reference/",
+    )
+    parser.add_argument(
         "--strict",
         action="store_true",
-        help="with --verify-self, fail if ANY reference task is BLOCKED",
+        help="with --verify-self or --verify-bench, fail if ANY task is BLOCKED",
     )
     return parser
+
+
+def _load_context(parser: argparse.ArgumentParser, path: Path) -> dict[str, object]:
+    """Read the ``--context-file`` JSON object, or exit 2 saying why not."""
+    try:
+        context: object = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        parser.error(f"--context-file {path}: {exc}")
+    if not isinstance(context, dict):
+        parser.error(f"--context-file {path}: not a JSON object")
+    return context
 
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point for ``grade-eval.py``."""
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.verify_bench:
+        # Measured code must not read this process's environment through /proc.
+        _jail.hide_this_process()
+        return run_verify_bench(EVALS_DIR, strict=args.strict)
 
     if args.verify_self:
         code, _ = run_verify_self(
@@ -1708,18 +2317,22 @@ def main(argv: list[str] | None = None) -> int:
         return code
 
     if not args.task or args.submission is None:
-        parser.error("provide either --verify-self or both --task and --submission")
+        parser.error(
+            "provide --verify-self, --verify-bench, or both --task and --submission"
+        )
     if not TASK_ID_PATTERN.match(args.task):
         parser.error(f"invalid task id: {args.task!r}")
 
     loaded_files: list[str] | None = None
     instr_hash: str | None = None
-    if args.context_file is not None and args.context_file.is_file():
-        ctx = json.loads(args.context_file.read_text(encoding="utf-8"))
-        if isinstance(ctx.get("loaded_files"), list):
-            loaded_files = [str(x) for x in ctx["loaded_files"]]
-        if isinstance(ctx.get("instructions_sha256"), str):
-            instr_hash = ctx["instructions_sha256"]
+    if args.context_file is not None:
+        ctx = _load_context(parser, args.context_file)
+        files = ctx.get("loaded_files")
+        if isinstance(files, list):
+            loaded_files = [str(x) for x in files]
+        digest = ctx.get("instructions_sha256")
+        if isinstance(digest, str):
+            instr_hash = digest
 
     task_dir = EVALS_DIR / args.task
     record = grade_submission(
@@ -1742,8 +2355,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     schema_errors = validate_record_invariants(record)
     if schema_errors:
-        msg = f"error: refusing to emit schema-invalid record: {schema_errors}"
-        raise SystemExit(msg)
+        print(
+            f"error: refusing to emit schema-invalid record: {schema_errors}",
+            file=sys.stderr,
+        )
+        return 2
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         with args.out.open("a", encoding="utf-8") as fh:

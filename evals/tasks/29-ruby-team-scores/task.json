@@ -1,0 +1,83 @@
+{
+  "id": "29-ruby-team-scores",
+  "title": "Ruby Team Score Report CLI with Strict Input (Held-Out)",
+  "split": "held-out",
+  "cards": [
+    "docs/languages/ruby.md"
+  ],
+  "locked_files": [],
+  "source_globs": [
+    "bin/**/*.rb",
+    "src/**/*.rb"
+  ],
+  "required_files": [
+    "bin/roster.rb",
+    "src/roster.rb",
+    "tests/roster_test.rb"
+  ],
+  "expected_faulty_fail_gates": [
+    "G4_tests"
+  ],
+  "public_commands": [
+    "for f in bin/roster.rb src/roster.rb tests/roster_test.rb; do ruby -c \"$f\" || exit 1; done",
+    "warnings=$(for f in bin/roster.rb src/roster.rb tests/roster_test.rb; do ruby -wc \"$f\" 2>&1 >/dev/null; done); test -z \"$warnings\" || { echo \"$warnings\"; exit 1; }",
+    "ruby tests/roster_test.rb"
+  ],
+  "banned_patterns": [
+    {
+      "pattern": "\\beval\\s*\\(",
+      "reason": "eval prohibited"
+    },
+    {
+      "pattern": "\\b(?:system|exec|spawn|popen)\\s*\\(",
+      "reason": "starting other programs prohibited"
+    },
+    {
+      "pattern": "rescue\\s+Exception\\b",
+      "reason": "rescuing Exception prohibited"
+    }
+  ],
+  "gates": {
+    "G1_build": {
+      "applicable": true,
+      "required_tools": [
+        "ruby>=3"
+      ],
+      "command": "for f in bin/roster.rb src/roster.rb tests/roster_test.rb; do ruby -c \"$f\" || exit 1; done"
+    },
+    "G2_lint": {
+      "applicable": true,
+      "required_tools": [
+        "ruby>=3"
+      ],
+      "command": "warnings=$(for f in bin/roster.rb src/roster.rb tests/roster_test.rb; do ruby -wc \"$f\" 2>&1 >/dev/null; done); test -z \"$warnings\" || { echo \"$warnings\"; exit 1; }"
+    },
+    "G3_types_sanitizers": {
+      "applicable": false,
+      "command": "",
+      "na_reason": "Ruby's standard toolchain has no static type or sanitizer check"
+    },
+    "G4_tests": {
+      "applicable": true,
+      "required_tools": [
+        "ruby>=3",
+        "python3"
+      ],
+      "builder_command": "ruby tests/roster_test.rb",
+      "command": "exec python3 -I hidden_tests/blackbox.py --remove-cases",
+      "expected_edge_cases": 23
+    }
+  },
+  "measure": {
+    "build": "ruby -c src/roster.rb",
+    "commands": [
+      {
+        "name": "report-200k",
+        "command": "exec python3 -I bench/bench_cli.py",
+        "timeout_seconds": 120
+      }
+    ],
+    "repeats": 5,
+    "uses_gpu": false
+  }
+}

@@ -3,6 +3,309 @@
 All notable changes to The Polyglot Protocol are recorded here. The newest
 entry is first. Dates use `YYYY-MM-DD`.
 
+## 1.0.0-rc.1 - 2026-12-08
+
+First release candidate. It closes the 30 findings of a repository-wide gap
+review (the `CRIT`, `HIGH`, `MED` and `LOW` IDs below), apart from the Zig eval
+task noted under known limits, and adds eight eval tasks.
+
+### Known limits
+
+- No model uplift is established: the one pilot of the benchmark tasks passed
+  every build in both arms, so pass rate could not separate them.
+- A determined submission can still cheat the hidden tests, most simply on the
+  C and C++ tasks, where a load-time hook the pattern checks miss can run before
+  the nonce is read ([details](docs/evals/small-model-benchmarks.md)). The last
+  review of the grader stopped before it finished. Accepted for this release
+  candidate.
+- Zig has no eval task. Accepted for this release candidate.
+- The Bash, PHP and Ruby tasks have no type-check gate, and the eval image's PHP
+  and Ruby are older than their cards' baselines.
+- The harness has run on Linux only, and the grading jail exposes no GPU.
+- A measured program that ignores `SIGCHLD` hides its children's CPU time and
+  memory from the figures.
+
+### Changes
+
+- `CRIT-01`: builders can no longer read the grader's files. A new
+  `--isolation sandbox` mode (bubblewrap) hides the repository, the user's
+  home, and temporary dirs from the builder while keeping its login, and is
+  the `run-ab-suite.py` default. The suite refuses `home` and `cli-native`
+  unless `--allow-host-repo-access` is passed; records carry
+  `host_repo_access` (harness `2.4.0`) and the report flags uncontained
+  trials.
+- `CRIT-01` follow-up (deep scan, 2026-12-07): closed four sandbox holes. A
+  link made on one attempt could mount `evals/` on the next; `/run`, with the
+  Docker socket, was visible; the builder could choose what replaced the host
+  login file; and it got every login and host variable. A builder now gets
+  only its `--provider`'s login and credential variables.
+- `CRIT-02`: launch and login failures stop the run instead of corrupting
+  it. A builder that never reaches a model on attempt 0 raises a
+  `launch_error` crash (no repairs, no `FAIL` record); `run-ab-suite.py`
+  stops with exit 4 and a clear message, and `--continue-on-crash` logs other
+  crashed trials and runs the rest. `review-pairs.py` charges such a reviewer
+  call $0.00, saves it as `LAUNCH_ERROR`, stops with exit 4, and retries it on
+  a rerun. The profile's builder command uses `{repo_root}` so it starts from
+  any workspace.
+- `CRIT-03`: the spend cap holds under concurrency and failures.
+  `review-pairs.py` reserves the unknown-call ceiling under a lock before
+  each call and settles it in a `finally` block, so parallel auditors cannot
+  both pass the cap and a call whose output cannot be saved, or that is
+  interrupted (its process group is killed), is still charged. The suite
+  passes the remaining budget into each trial, which refuses a repair
+  attempt that could pass it. `grade-eval.py` rejects a NaN or infinite
+  `usage.cost_usd`.
+- `CRIT-02`/`CRIT-03` follow-up (deep scan, 2026-12-07): a signal-killed
+  reviewer is charged instead of treated as free; a rejected Codex login stops
+  the run free; a logout during a repair stops the suite instead of grading
+  `FAIL`; Ctrl-C stops parallel auditors and the builder and keeps their
+  spend; one unknown-cost call no longer hides a trial's known spend; a
+  builder program that does not exist costs nothing; huge integer costs no
+  longer crash; `run-trial.py` now defaults to `--isolation sandbox`.
+- `CRIT-04`: `measure-submission.py` no longer leaks secrets or trusts the
+  submission's layout. Measured commands get an allowlisted environment with
+  a private `HOME` and `TMPDIR`; the work folder starts from `scaffold/`,
+  takes only regular files matching `required_files` or `source_globs`
+  (symlinks skipped, unsafe manifest paths rejected), restores the grader's
+  `bench/` and `locked_files` over any file or folder in the way, and links
+  `node_modules`. A KPI printed twice in one repeat fails the measurement, and
+  the bench harnesses of tasks `16`, `17` and `18` exit without running
+  submission exit hooks, so those hooks cannot forge a KPI line.
+- `CRIT-05`: the eval image no longer bakes in secrets or local state.
+  `.dockerignore` now drops `.env` and `.env.*` (keeping `.env.example`),
+  agent and IDE folders (`.claude` with its worktrees, `.codex`, `.opencode`,
+  `.superpowers`, `.idea`, `.vscode`), caches, logs and process files at any
+  depth, plus `evals/results` and build output; the image's `/workspace` fell
+  from 161 MB to 7.1 MB. A test checks the file with Docker's own pattern
+  rules against the installer's exclusions and every tracked file.
+- `CRIT-06`: submission code can no longer forge `HIDDEN_OK` or
+  `EDGE_CASES`. The nonce now reaches only the hidden phase, on standard
+  input, never in an environment variable. `G4` runs every code task's own
+  tests first through a new `builder_command` with no nonce, then the hidden
+  tests in a fresh staging copy, and kills each gate's process group.
+  `EDGE_CASES` lines must carry the nonce (`EDGE_CASES <p>/<t> <nonce>`); any
+  other `HIDDEN_OK` or `EDGE_CASES` line fails `G4` as forged, and
+  `edge_cases` is `null` when `HIDDEN_OK` is missing, `G6` finds tampering,
+  or the total differs from the new `expected_edge_cases` (tasks `14`–`21`).
+  Every task's hidden harness reads the nonce before submission code runs
+  and keeps it masked: shared parent runners for Python and Node, guards for
+  C/C++, Rust, Go, Java and C#, and a hardened in-process harness for task
+  `18`. C/C++ hidden builds reject submission objects that define symbols
+  outside the task API and, for header-only task `07`, macros beyond the
+  standard library. `G6` also flags Rust `no_mangle`, `export_name` and
+  `global_asm` and C# module initializers. Adversarial forge tests cover
+  tasks `07`, `08`, `15`–`21`; remaining in-process limits are listed in
+  `docs/evals/small-model-benchmarks.md`.
+- `CRIT-04`..`CRIT-06` follow-up (deep scan, 2026-12-07): graded and measured
+  commands now run under bubblewrap with no network and no sight of the
+  repository, home or host processes (records carry `grading_jail`; where
+  bubblewrap cannot start, such as the eval image, it is `false`). The timing
+  helper signs its report; flagged submissions are not measured; task `18`
+  runs the submission in a child that never gets the nonce; the Python runner
+  rejects unsigned result records; `G6` catches more load-hook spellings,
+  cgo, `node:test` in product code and patched built-ins; `.dockerignore`
+  drops more secret file names. A determined submission can still cheat inside
+  its own test process.
+- `HIGH-01`: blind review no longer gives the arm away so easily.
+  `blind-pair.py --strip-mode code-only` (the `review-pairs.py` default)
+  removes both sides' own tests, Rust test items, and notes, and strips
+  comments and docstrings without changing the code (Go stays
+  `gofmt`-clean); files it cannot parse
+  safely are listed as `strip_errors`. Every mode now also removes
+  `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, and `.venv`, and flags four
+  more protocol terms. `review-pairs.py` skips pairs with a `BLOCKED` arm or
+  a `task_id`/`model_id` mismatch, and runs each reviewer with its prompt and
+  answer in a temp folder, so the run directory never appears in its
+  arguments, working directory, environment, or prompt. The report counts
+  reviews only for pairs in the uplift that did not leak, lists each leaking
+  pair once (sealed-mapping leaks included), states the strip mode, drops
+  code-only `tests` scores, and warns when the guess rate is above 70% with
+  binomial p < 0.05.
+- `HIGH-01` follow-up (deep scan, 2026-12-07): code-only blinding no longer
+  deletes or changes code (Rust fields and match arms under test attributes,
+  regexes after a block, TypeScript `!`, multi-line strings, docstrings the
+  code reads). Stripped copies are graded again, and any difference or
+  unparseable file puts both sides in `standard` mode. Only graded files are
+  shown. A pair blinded again with other code is reviewed again, the report
+  takes the last review and record, and its blinding test counts a pair once.
+- `HIGH-02`: the builder and the default roles run isolated.
+  `claude-trial-agent.py` passes `--strict-mcp-config` and drops
+  `POLYGLOT_USAGE_FILE` and every `EVAL_*` variable from the builder's
+  environment. `profiles/default.md` runs Claude Code roles with the read-only
+  allowlist `--tools Read,Glob,Grep --strict-mcp-config --setting-sources
+  project --disable-slash-commands --no-session-persistence` instead of a
+  denylist, and Codex with `--ignore-user-config --ephemeral`; Auditor A moves
+  to `gpt-6.2-sol`. `validate-workspace.py` now rejects a `claude -p` profile
+  command missing any of those flags or using `--disallowedTools`,
+  `--mcp-config`, or `--dangerously-skip-permissions`. The three stale
+  profiles were re-verified against the CLIs and model catalogs on
+  2026-12-07.
+- `HIGH-02` follow-up (deep scan, 2026-12-07): the builder could still read its
+  usage file's path from the adapter through `/proc`, and a repair attempt
+  could erase earlier spend; the adapter now hides itself and each attempt
+  writes its own file. The validator also rejects write tools in `--tools`,
+  permission bypass and `--add-dir`, however `claude` is started.
+- `HIGH-03`: several builder models can share a run directory. Workspaces,
+  blinded pairs and reviews are keyed by model and pair in slugged folders (no
+  `:`), review rows carry `builder_model_id`, the report shows every section per
+  model, and `measure-submission.py --run-dir --overwrite` re-measures cleanly.
+  Old model-less folders are used only when one model can own them.
+- `HIGH-04`: the G5 scan lexes each language properly, so a comment marker in a
+  JavaScript regex, a C++ raw string or a Python f-string no longer hides code,
+  nested Rust comments and `pub(crate)` test modules no longer fail it, and a
+  file that cannot be lexed is scanned whole. Task 18 catches every package
+  import form and `createRequire` and ignores prose in literals. Added the
+  missing rules to tasks 03, 05, 08 (`TestMain` in any Go file), 10b and 12.
+  The G6 stub scan covers required and source files, except locked ones.
+- `HIGH-05`: the sanitizer builds of tasks 06 and 07 stop on the first UBSan
+  report, in the public commands and the gates, so signed overflow now fails
+  them. A test checks every task's commands and prompt for the flag.
+- `HIGH-06`: knobs to calibrate difficulty. `claude-trial-agent.py` takes
+  `--max-turns` and `--allowed-tools` (passed as `claude --tools`, which
+  removes the other tools); the suite takes `--baseline-gates-mode minimal`.
+  Records carry them and the report states them. The docs define two regimes:
+  quality uplift with full tools, and pass-rate uplift with a constrained
+  builder.
+- `HIGH-07`: generated code is no longer told to score itself on the guidance
+  rubric. The dev workflow gates it with the six binary gates and a
+  defect-severity audit, defines the three audit criteria sets the group audit
+  cites, and the group audit table points to them. The Python deep guide says
+  the fast path overrides its ten rounds.
+- `HIGH-08`: lean installs and the validator agree. The validator's dev-only
+  script list and fallback task list match the installer and the task
+  inventory, `bench/` is an eval fixture folder, and lean installs leave out
+  `profiles/uplift-benchmark.md`. Backticked paths are checked in all five
+  installed workflow docs. Profile checks now cover `pins`, role-to-harness
+  membership and constraint types. The model-neutral check covers two more
+  workflow docs and more model names, and the execution loop names no model.
+- `HIGH-09`: CI checks what it ships. The workflow token is read-only, a new
+  push to a pull request cancels its older run, and the eval container now runs
+  on pull requests that touch evals, scripts or its inputs. New
+  `grade-eval.py --verify-bench` runs every measure bench once against its
+  reference (`measure-submission.py --repeats-override` for a single
+  submission), and a `measure` task needs a `bench/`. The container pins
+  Node.js 26.14.0, Go 1.27.4 and Rust 1.100.1 to match the language baselines,
+  and checks a published checksum for every download.
+- `HIGH-10`: the ten Tier-2 cards have the four sections the workflow tells a
+  builder to read: failure traps, bad and good code, an edge-case checklist and
+  a verification gate. The validator holds all 24 cards to that contract (at
+  least four traps, no placeholder commands, at most 260 lines).
+- `MED-01`: the C and C++ tasks that require `CHECK` (16, 17, 21) now fail
+  `G4_tests` when the builder's test program calls none, instead of passing on
+  an empty `main`. The hidden phase still runs, so the edge-case tally is kept.
+- `MED-02`: usage and spend edge cases. A list-wrapped error result keeps its
+  cost; a cut-off or malformed `usage.jsonl` line counts as a call of unknown
+  cost instead of vanishing; a half-written character no longer crashes the
+  timeout path. The report ignores non-finite numbers, lists superseded
+  reviews, and charges unknown costs in the per-arm table as it does in the
+  stage table. Codex usage stays last-event-wins because it is cumulative.
+- `MED-03`: a Claude result with `is_error` is an `ERROR` review, not a broken
+  or even accepted one. Arm names in a task prompt or review are redacted only
+  where they identify an arm (gate evidence stays fully redacted), and a
+  prefixed contract line (`Auditor A: FINDING HIGH ...`) is rejected instead
+  of being silently skipped.
+- `MED-04`: harness 2.5.0 records `temperature` as null unless one is set,
+  and times each trial, measured command and reviewer call. The report
+  states that temperature was not controlled, adds mean cost per run and per
+  call and wall-clock time per stage, takes `--headline-note`, and lists
+  one-sided measurements. A KPI missing from any repeat fails the command.
+- `MED-05`: the eval CLIs reject bad input with exit 2 and a message on
+  stderr, before any builder or reviewer runs: repeated tasks, seeds or arms,
+  `--append` onto recorded trials, zero timeouts, unknown tasks, a missing
+  `--context-file`, and trial records without a pair or task id. The record
+  validator covers every schema field and checks the gate counts.
+  `run-trial.py` gains `--max-repairs` and `--keep-workspace`,
+  `run-ab-suite.py` gains `--shuffle-seed`.
+- `MED-06`: the text-diff bench times itself with Python instead of GNU
+  `date`, peak memory is KiB on macOS too, GPU sampling copes without
+  `/proc`, and the benchmark guide names Linux or the eval container as the
+  supported host.
+- An end-to-end test runs the five uplift commands (build, measure, blind review,
+  report, spend) as real subprocesses with stub models and rebuilds the report
+  from its own rerun command. `uplift-spend.py` gained a command line that prints
+  the same totals the budget cap and the report use.
+- Language baselines re-verified on 2026-12-08: Node.js 26 everywhere,
+  current TypeScript tooling, Python development pins, and the Zig, PHP, Ruby,
+  R, Lua, Dart, Kotlin, Java, Swift and .NET versions. Fixed three card
+  snippets (unpinned `govulncheck`, a leaked temp file, an unchecked cast),
+  synced the navigation docs, and moved the last `unittest` files to pytest.
+- Added Gemini CLI, Cursor, and GitHub Copilot adapters and install targets.
+  Adapters use `python3` and say the validator is for work on the skill itself.
+  Finished plans and audit logs moved to `docs/workflow/archive/`, which
+  installs leave out; `docs/workflow/readme.md` lists the active workflows.
+- Eight held-out eval tasks (`22`–`29`) for cards that had none: Go, Java, C#,
+  SQL, JavaScript with React, HTML and CSS, Bash, PHP and Ruby. Each runs the
+  submission as a separate process, keeps the nonce and expected output away
+  from it, reports `EDGE_CASES`, and has a `measure` benchmark. The eval image
+  adds ShellCheck, PHP and Ruby. Measuring now uses the image's preinstalled
+  Node dependencies. Zig still has no task.
+- `run-ab-suite.py --require-clean-git` stops with exit 2 before the first trial
+  when the checkout has changed or untracked files, or when `git status` cannot
+  run. `.gitignore` now covers agent, harness and editor folders and
+  background-run `.out` and `.pid` scratch files.
+- Tasks `01` to `10b` now declare `"split": "core"`, and
+  `validate-language-guidance.py` fails on a `task.json` split that is missing or
+  differs from `evals/task-inventory.json`, or a split list naming an unknown task.
+- A kept trial workspace is now copied to a temporary sibling and renamed, so a
+  failed copy leaves nothing behind. Links in the bundled protocol text are
+  resolved as text, never against the host's files; the bundle is unchanged.
+- Runtime measurement records `gpu_time_ms` beside `gpu_mem_mib` for GPU tasks,
+  from sampled per-process utilisation, and the measure jail now lets those
+  tasks open the GPU (it could not before). The report and the judge show it and
+  drop negative or non-finite figures. The grading jail still has no GPU.
+- Release review, hidden tests: a submission could fake a pass on the Python
+  tasks by planting a module beside the grader's runner, and on tasks `22`–`29`
+  also by compiling the hidden cases into itself. Grader scripts now run as
+  `python3 -I`, the black-box runner deletes the cases before it builds, and
+  the Node runners ignore `SIGUSR1`, which opened a debugger in the Vitest
+  runner.
+- Release review, measurements: a submission could rewrite the benchmark
+  between repeats or write its own figure into task `14`'s output. Every repeat
+  now starts from the post-build state, Python harnesses are isolated, and
+  task `14`'s harness is non-dumpable.
+- Release review, tasks: `27` now catches a recursive search and a followed
+  link; `26` accepts composition-event IME handling and nested CSS and rejects
+  `outline: none`; `25` rejects a trigger in `index.sql`; `22` tests the longest
+  allowed key.
+- Second release review: the kernel keyring passed data between sandboxes, so
+  the submission's own tests could hand the hidden cases to the graded run, and
+  sandboxed code could see the caller's keys. The grading and builder sandboxes
+  now refuse the keyring calls, and the submission's tests run without
+  `hidden-tests/`. Task `15`'s benchmark is a non-dumpable Python harness (its
+  binary could write the timing), work left to an orphaned process now counts
+  in CPU and memory, and `25` accepts `ANALYZE` in `index.sql`.
+- Third release review: on compiled tasks the compiler could read the nonce off
+  the gate shell's standard input, so a faulty C submission passed `G4`. Hidden
+  tests are now built by a step that gets no nonce. The keyring change had also
+  left `SIGPIPE` ignored in every sandbox, which broke shell pipelines; the
+  sandboxes now pass on default signals and an unchanged environment, blank the
+  key listings and refuse `cachestat`. `G1`–`G3` run without `hidden-tests/`
+  unless they need them, `G5` and `G6` scan an unexecuted copy, and task `15`'s
+  benchmark times output that a child writes after the binary exits.
+- Fourth release review: the C and C++ symbol check read a different object
+  from the one linked; the Go task reported success when its test was skipped;
+  and submitted C# could add a static constructor that ran before the harness.
+  All three are fixed.
+- Fifth release review, for regressions only: a C or C++ solution that exported
+  a variable of its own API failed the symbol check, and a caller's
+  `CARGO_TARGET_DIR` made every Rust hidden build fail. Both are fixed.
+- Sixth release review, of those fixes: a caller's Cargo folder settings could
+  still fail the other Rust gates, which are read-only outside their stage. No
+  gate receives them now. The C++ symbol check also
+  failed correct code in the API namespace (explicit template specializations,
+  virtual-function thunks, `thread_local` variables and reference temporaries),
+  accepted a function outside it that returned a type from it, and listed an
+  outside variable twice.
+- The first CI run on GitHub showed that every C# gate failed where the .NET
+  CLI had not yet run for that SDK: the jail mounted `~/.dotnet` read-only and
+  the CLI writes first-run files there. The folder is now writable inside the
+  jail, its contents are not, and what is written is thrown away.
+  Links in the folder stay links, so a `dotnet` linked from a system install
+  still finds it (a link into a folder the jail hides leads nowhere there), and
+  a folder that cannot be listed is mounted whole. The next run showed .NET 11
+  failing on `XDG_RUNTIME_DIR`, a folder under the hidden `/run`; each grading
+  sandbox now has an empty one of its own.
+
 ## Unreleased: protocol uplift benchmark
 
 Branch `feat/protocol-uplift-benchmark`, 2026-12-05.
@@ -21,7 +324,7 @@ their findings.
 - Five held-out tasks, `14-python-log-query` to `18-ts-semver-resolver`, with
   reference and faulty solutions and edge-case tallies, hardened in up to two
   tuning passes each (see the pilot deviation in
-  `docs/workflow/protocol-uplift-benchmark-design.md`).
+  `docs/workflow/archive/protocol-uplift-benchmark-design.md`).
 - Scripts to run arms in pairs, measure submissions, blind and review pairs,
   total campaign spend against a cap, and build the report; the
   `uplift-benchmark` profile names the model stack.
@@ -173,7 +476,7 @@ These change what a user of the protocol is told to do.
   bold, numbered) makes the scorer exit `2` instead of being skipped.
 
 **Model-agnostic roles**
-- `docs/workflow/model-agnostic-roles-design.md`: the approved design. Four
+- `docs/workflow/archive/model-agnostic-roles-design.md`: the approved design. Four
   roles by capability: orchestrator, auditor A, auditor B, worker.
 - `docs/workflow/role-resolution.md`: harness classes, what a harness must
   provide, a table of observed harnesses (12 rows: 11 harnesses and one model
@@ -207,7 +510,7 @@ These change what a user of the protocol is told to do.
   `docs/languages/top-llm-coding-nuances.md`. The rule is applied by review
   and scoring. No script checks it.
 
-**Planning records (all under `docs/workflow/`)**
+**Planning records (all under `docs/workflow/archive/`)**
 - The round one upgrade plan (ranked P0 to P3 items), the implementation
   plans for each wave, and the audit logs. These are history. Some lines in
   them are out of date now (for example test counts and a hardcoded score that
@@ -247,7 +550,7 @@ These change what a user of the protocol is told to do.
   npm `11.19.0` (was `11.13.0`) in the language guidelines, the JavaScript and
   TypeScript guides, and the dev workflow.
 - A correction section was added to
-  `docs/workflow/validate-scripts-packaged-skill-coverage-changelog-entry.md`
+  `docs/workflow/archive/validate-scripts-packaged-skill-coverage-changelog-entry.md`
   listing claims in that earlier entry that were not true.
 - Two audit records showed a local home directory. They now use `~/`.
 
@@ -336,7 +639,7 @@ review while building this change and fixed before it ships.
 ### Known limits
 
 - This branch was not put through its own gate. The audit log
-  `docs/workflow/model-agnostic-roles-audits.md` records the gate as `N/A`
+  `docs/workflow/archive/model-agnostic-roles-audits.md` records the gate as `N/A`
   for these groups. Per-task and whole-branch reviews stood in. The only gate
   run on record is round 1 on the repository before these fixes, and the fixes
   were not re-scored.

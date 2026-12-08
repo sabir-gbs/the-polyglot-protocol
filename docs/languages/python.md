@@ -86,9 +86,13 @@ def append_price(
     payload = json.dumps([str(p) for p in prices], indent=2) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as tmp:
-        tmp.write(payload)
         tmp_path = Path(tmp.name)
-    os.replace(tmp_path, path)
+    try:
+        tmp_path.write_text(payload, encoding="utf-8")
+        os.replace(tmp_path, path)
+    finally:
+        # Already gone after a successful replace; removed after a failure.
+        tmp_path.unlink(missing_ok=True)
     return prices
 ```
 

@@ -1,3 +1,10 @@
+/*
+ * Grader-owned hidden tests for 06-c-tlv-parser. A failed CHECK aborts. When
+ * every check passes the harness prints `HIDDEN_OK <nonce>`; the nonce
+ * arrives on standard input (read by polyglot_guard.h before main runs).
+ */
+#include "polyglot_guard.h"
+
 #include "test_check.h"
 #include "tlv.h"
 #include <stdio.h>
@@ -5,6 +12,10 @@
 #include <string.h>
 
 int main(void) {
+    if (!pg_has_nonce()) {
+        printf("no hidden-test nonce on standard input\n");
+        pg_finish(1);
+    }
     const uint8_t valid[] = { 0x01, 0x00, 0x02, 'h', 'i', 0x02, 0x00, 0x00 };
     tlv_frame *frames = NULL;
     size_t count = 99;
@@ -34,7 +45,7 @@ int main(void) {
     CHECK(tlv_decode_all(huge, sizeof(huge), &frames, &count) == TLV_ERR_TOO_LARGE);
     CHECK(frames == NULL && count == 0);
 
-    const char *nonce = getenv("POLYGLOT_HIDDEN_NONCE");
-    printf("HIDDEN_OK %s\n", nonce != NULL ? nonce : "");
-    return 0;
+    pg_leak_check();
+    pg_emit("HIDDEN_OK");
+    pg_finish(0);
 }

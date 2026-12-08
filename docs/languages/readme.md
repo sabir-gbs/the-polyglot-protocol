@@ -10,7 +10,8 @@ bulk-load this directory.
 
 1. Read `../workflow/small-model-execution-loop.md`.
 2. Read the individualized language file for the code being generated.
-3. Check `do-not-generate-policy.md` before editing.
+3. Check `do-not-generate-policy.md` before editing, and follow
+   `../workflow/edge-case-protocol.md` for any change to runtime behavior.
 4. Load on demand only: `../language-guidelines.md` and `decision-matrix.md`
    for language selection, `pre-codegen-checklist.md` and
    `universal-guardrails.md` for refactoring or senior checklists, and

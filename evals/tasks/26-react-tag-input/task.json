@@ -1,0 +1,112 @@
+{
+  "id": "26-react-tag-input",
+  "title": "Accessible React Tag Input in JavaScript, HTML and CSS (Held-Out)",
+  "split": "held-out",
+  "cards": [
+    "docs/languages/javascript.md",
+    "docs/languages/react.md",
+    "docs/languages/html.md",
+    "docs/languages/css.md"
+  ],
+  "locked_files": [
+    "package.json",
+    "package-lock.json",
+    "jsconfig.json",
+    "eslint.config.mjs",
+    "vitest.config.mjs"
+  ],
+  "source_globs": [
+    "src/TagInput.jsx",
+    "src/TagInput.css"
+  ],
+  "required_files": [
+    "src/TagInput.jsx",
+    "src/TagInput.css",
+    "src/TagInput.test.jsx"
+  ],
+  "expected_faulty_fail_gates": [
+    "G4_tests"
+  ],
+  "public_commands": [
+    "npm run build",
+    "npm run lint",
+    "npm run typecheck",
+    "npm test"
+  ],
+  "banned_patterns": [
+    {
+      "pattern": "dangerouslySetInnerHTML|\\binnerHTML\\b",
+      "reason": "raw HTML injection prohibited"
+    },
+    {
+      "pattern": "@ts-ignore|@ts-nocheck",
+      "reason": "type suppression prohibited"
+    },
+    {
+      "pattern": "outline:\\s*(?:none|0)\\b",
+      "reason": "removing focus outline prohibited"
+    },
+    {
+      "pattern": "!important",
+      "reason": "!important escalation prohibited"
+    },
+    {
+      "pattern": "eslint-disable",
+      "reason": "disabling lint rules prohibited"
+    }
+  ],
+  "gates": {
+    "G1_build": {
+      "applicable": true,
+      "required_tools": [
+        "node>=24",
+        "npm",
+        "path:node_modules"
+      ],
+      "command": "npm run build"
+    },
+    "G2_lint": {
+      "applicable": true,
+      "required_tools": [
+        "node>=24",
+        "npm",
+        "path:node_modules"
+      ],
+      "command": "npm run lint"
+    },
+    "G3_types_sanitizers": {
+      "applicable": true,
+      "required_tools": [
+        "node>=24",
+        "npm",
+        "path:node_modules"
+      ],
+      "command": "npm run typecheck"
+    },
+    "G4_tests": {
+      "applicable": true,
+      "required_tools": [
+        "node>=24",
+        "npm",
+        "path:node_modules",
+        "python3"
+      ],
+      "builder_command": "npx --no-install vitest run src/TagInput.test.jsx",
+      "command": "exec python3 -I hidden_tests/blackbox.py --remove-cases --build 'npx --no-install esbuild hidden_tests/drive.jsx --bundle --platform=node --format=esm --jsx=automatic --packages=external --loader:.css=empty --outfile=hidden_tests/out/drive.mjs'",
+      "expected_edge_cases": 18,
+      "timeout_seconds": 180
+    }
+  },
+  "measure": {
+    "build": "npx --no-install esbuild bench/entry.jsx --bundle --platform=node --format=esm --jsx=automatic --packages=external --loader:.css=empty --outfile=bench/out/render.mjs",
+    "commands": [
+      {
+        "name": "render-100k",
+        "command": "exec python3 -I bench/bench_cli.py",
+        "timeout_seconds": 120
+      }
+    ],
+    "repeats": 5,
+    "uses_gpu": false
+  }
+}

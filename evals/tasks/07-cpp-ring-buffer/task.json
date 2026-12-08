@@ -1,6 +1,7 @@
 {
   "id": "07-cpp-ring-buffer",
   "title": "C++23 RAII Bounded RingBuffer Template",
+  "split": "core",
   "cards": [
     "docs/languages/cpp.md"
   ],
@@ -19,7 +20,7 @@
   ],
   "public_commands": [
     "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Iinclude -fsyntax-only tests/test_ring_buffer.cpp",
-    "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude tests/test_ring_buffer.cpp -o test_rb_san && ./test_rb_san"
+    "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude tests/test_ring_buffer.cpp -o test_rb_san && ./test_rb_san"
   ],
   "banned_patterns": [
     {
@@ -51,14 +52,17 @@
       "required_tools": [
         "g++>=14"
       ],
-      "command": "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude tests/test_ring_buffer.cpp -o test_rb_san && ./test_rb_san"
+      "command": "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude tests/test_ring_buffer.cpp -o test_rb_san && ./test_rb_san"
     },
     "G4_tests": {
       "applicable": true,
       "required_tools": [
-        "g++>=14"
+        "g++>=14",
+        "python3"
       ],
-      "command": "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude tests/test_ring_buffer.cpp -o test_rb_san && ./test_rb_san && g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-omit-frame-pointer -g -Iinclude hidden_tests/test_hidden_ring_buffer.cpp -o test_rb_hidden && ./test_rb_hidden"
+      "builder_command": "g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude tests/test_ring_buffer.cpp -o test_rb_san && ./test_rb_san",
+      "hidden_build_command": "python3 -I hidden_tests/check_native.py macros --compiler g++ --std c++23 include/ring_buffer.hpp && g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude -c hidden_tests/test_hidden_ring_buffer.cpp -o hidden_symbols.o && python3 -I hidden_tests/check_native.py symbols --allow main hidden_symbols.o && g++ -std=c++23 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -Iinclude hidden_symbols.o -o test_rb_hidden",
+      "command": "exec ./test_rb_hidden"
     }
   }
 }

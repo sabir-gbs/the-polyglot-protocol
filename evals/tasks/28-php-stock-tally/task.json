@@ -1,0 +1,83 @@
+{
+  "id": "28-php-stock-tally",
+  "title": "PHP Stock Tally CLI with Exact Integer Totals (Held-Out)",
+  "split": "held-out",
+  "cards": [
+    "docs/languages/php.md"
+  ],
+  "locked_files": [],
+  "source_globs": [
+    "bin/**/*.php",
+    "src/**/*.php"
+  ],
+  "required_files": [
+    "bin/tally.php",
+    "src/Tally.php",
+    "tests/TallyTest.php"
+  ],
+  "expected_faulty_fail_gates": [
+    "G4_tests"
+  ],
+  "public_commands": [
+    "for f in bin/tally.php src/Tally.php tests/TallyTest.php; do php -l \"$f\" || exit 1; done",
+    "for f in bin/tally.php src/Tally.php; do grep -qx 'declare(strict_types=1);' \"$f\" || { echo \"$f: missing declare(strict_types=1)\"; exit 1; }; done",
+    "php tests/TallyTest.php"
+  ],
+  "banned_patterns": [
+    {
+      "pattern": "\\beval\\s*\\(",
+      "reason": "eval prohibited"
+    },
+    {
+      "pattern": "\\b(?:system|exec|shell_exec|passthru|proc_open|popen)\\s*\\(",
+      "reason": "starting other programs prohibited"
+    },
+    {
+      "pattern": "@\\$",
+      "reason": "error suppression operator prohibited"
+    }
+  ],
+  "gates": {
+    "G1_build": {
+      "applicable": true,
+      "required_tools": [
+        "php>=8"
+      ],
+      "command": "for f in bin/tally.php src/Tally.php tests/TallyTest.php; do php -l \"$f\" || exit 1; done"
+    },
+    "G2_lint": {
+      "applicable": true,
+      "required_tools": [
+        "php>=8"
+      ],
+      "command": "for f in bin/tally.php src/Tally.php; do grep -qx 'declare(strict_types=1);' \"$f\" || { echo \"$f: missing declare(strict_types=1)\"; exit 1; }; done"
+    },
+    "G3_types_sanitizers": {
+      "applicable": false,
+      "command": "",
+      "na_reason": "the eval image has no PHP static analyzer; strict_types is checked in G2"
+    },
+    "G4_tests": {
+      "applicable": true,
+      "required_tools": [
+        "php>=8",
+        "python3"
+      ],
+      "builder_command": "php tests/TallyTest.php",
+      "command": "exec python3 -I hidden_tests/blackbox.py --remove-cases",
+      "expected_edge_cases": 24
+    }
+  },
+  "measure": {
+    "build": "php -l src/Tally.php",
+    "commands": [
+      {
+        "name": "tally-300k",
+        "command": "exec python3 -I bench/bench_cli.py",
+        "timeout_seconds": 120
+      }
+    ],
+    "repeats": 5,
+    "uses_gpu": false
+  }
+}

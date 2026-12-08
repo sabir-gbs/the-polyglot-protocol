@@ -21,7 +21,18 @@ coverage/
 *.tmp
 *.bak
 
+# Agent, harness and editor state
+.claude/
+.codex/
+.opencode/
+.superpowers/
+.idea/
+.vscode/
+
 # Benchmark run artifacts (model-written code and blinded copies)
 evals/results/*/workspaces/
 evals/results/*/blind/
 evals/results/*/reviews/
+# Background-run scratch (captured output and process IDs)
+evals/results/*/*.out
+evals/results/*/*.pid

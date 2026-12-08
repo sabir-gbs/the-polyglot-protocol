@@ -2,8 +2,8 @@
 
 Use this directory for language-specific code generation rules. Start with
 `../language-guidelines.md` for language selection and default-script policy,
-then open [universal-guardrails.md](universal-guardrails.md) and the relevant
-language file before generating code.
+then open the relevant language file before generating code. Load other files
+only when the task needs them, as `../../SKILL.md` describes.
 
 ## Default Rule
 
@@ -62,6 +62,7 @@ language `.md` file remains the enforceable agent guidance.
 - [PHP](php.md)
 - [PHP README](php/readme.md)
 - [Python](python.md)
+- [Python deep guide](python/python.md)
 - [Python README](python/readme.md)
 - [R](r.md)
 - [R README](r/readme.md)
@@ -78,6 +79,7 @@ language `.md` file remains the enforceable agent guidance.
 - [Swift](swift.md)
 - [Swift README](swift/readme.md)
 - [TypeScript](typescript.md)
+- [TypeScript deep guide](typescript/typescript.md)
 - [TypeScript README](typescript/readme.md)
 - [Zig](zig.md)
 - [Zig README](zig/readme.md)

@@ -1,0 +1,85 @@
+{
+  "id": "27-bash-log-prune",
+  "title": "Bash Log Pruning Script with Safe Filenames (Held-Out)",
+  "split": "held-out",
+  "cards": [
+    "docs/languages/bash.md"
+  ],
+  "locked_files": [],
+  "source_globs": [
+    "bin/**/*.sh"
+  ],
+  "required_files": [
+    "bin/prune.sh",
+    "tests/test_prune.sh"
+  ],
+  "expected_faulty_fail_gates": [
+    "G4_tests"
+  ],
+  "public_commands": [
+    "bash -n bin/prune.sh && bash -n tests/test_prune.sh",
+    "shellcheck bin/prune.sh tests/test_prune.sh",
+    "bash tests/test_prune.sh"
+  ],
+  "banned_patterns": [
+    {
+      "pattern": "\\beval\\b",
+      "reason": "eval prohibited"
+    },
+    {
+      "pattern": "\\$\\(\\s*ls\\b",
+      "reason": "parsing ls output prohibited"
+    },
+    {
+      "pattern": "\\brm\\s+-[a-zA-Z]*r",
+      "reason": "recursive removal prohibited"
+    },
+    {
+      "pattern": "shellcheck\\s+disable",
+      "reason": "disabling ShellCheck prohibited"
+    }
+  ],
+  "gates": {
+    "G1_build": {
+      "applicable": true,
+      "required_tools": [
+        "bash>=5"
+      ],
+      "command": "bash -n bin/prune.sh && bash -n tests/test_prune.sh"
+    },
+    "G2_lint": {
+      "applicable": true,
+      "required_tools": [
+        "shellcheck"
+      ],
+      "command": "shellcheck bin/prune.sh tests/test_prune.sh"
+    },
+    "G3_types_sanitizers": {
+      "applicable": false,
+      "command": "",
+      "na_reason": "shell has no type or sanitizer check beyond ShellCheck in G2"
+    },
+    "G4_tests": {
+      "applicable": true,
+      "required_tools": [
+        "bash>=5",
+        "python3"
+      ],
+      "builder_command": "bash tests/test_prune.sh",
+      "command": "exec python3 -I hidden_tests/blackbox.py --remove-cases",
+      "expected_edge_cases": 24
+    }
+  },
+  "measure": {
+    "build": "bash -n bin/prune.sh",
+    "commands": [
+      {
+        "name": "prune-20k",
+        "command": "exec python3 -I bench/bench_cli.py",
+        "timeout_seconds": 120
+      }
+    ],
+    "repeats": 5,
+    "uses_gpu": false
+  }
+}

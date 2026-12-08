@@ -1,8 +1,12 @@
 //! Hidden edge-case tests. Each case runs under `catch_unwind`, so one
 //! failure (an assert or an overflow panic) does not hide the others. The
 //! runner prints `HIDDEN_OK <nonce>` only when every case passes, then
-//! `EDGE_CASES <passed>/<total>` as the last line.
+//! `EDGE_CASES <passed>/<total> <nonce>` as the last line. The nonce arrives
+//! on standard input (see `polyglot_guard`).
 #![allow(clippy::panic)]
+
+#[path = "polyglot_guard/polyglot_guard.rs"]
+mod polyglot_guard;
 
 use range_merge::{RangeError, covered_count, merge_ranges, parse_ranges};
 use std::panic;
@@ -98,6 +102,10 @@ fn errors_display_non_empty() {
 
 #[test]
 fn hidden_edge_cases() {
+    assert!(
+        polyglot_guard::take(),
+        "no hidden-test nonce on standard input"
+    );
     let cases: [(&str, fn()); 9] = [
         ("empty_inputs", empty_inputs),
         (
@@ -129,10 +137,12 @@ fn hidden_edge_cases() {
     }
     let total = cases.len();
     let passed = total - failed.len();
-    if failed.is_empty() {
-        let nonce = std::env::var("POLYGLOT_HIDDEN_NONCE").unwrap_or_default();
-        println!("HIDDEN_OK {nonce}");
+    for name in &failed {
+        println!("FAIL {name}");
     }
-    println!("EDGE_CASES {passed}/{total}");
-    assert!(failed.is_empty(), "failed edge cases: {failed:?}");
+    if failed.is_empty() {
+        polyglot_guard::emit("HIDDEN_OK");
+    }
+    polyglot_guard::emit_edge_cases(passed, total);
+    polyglot_guard::finish(i32::from(!failed.is_empty()));
 }

@@ -21,6 +21,7 @@ import json
 import math
 import random
 import statistics
+import sys
 from collections import defaultdict
 from pathlib import Path
 
@@ -337,8 +338,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         summary = summarize_records(load_records(args.results))
-    except ValueError as exc:
-        print(f"error: {exc}")
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
         return 2
     if args.json:
         print(json.dumps(summary, indent=2))

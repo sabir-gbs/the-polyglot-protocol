@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import pytest
 
 from src.cron_window import next_runs, parse_cron
@@ -40,4 +39,3 @@ def test_hidden_leap_day_sunday_alias_and_validation() -> None:
     with pytest.raises(ValueError):
         parse_cron("10-5 * * * *")
 
-    print(f"HIDDEN_OK {os.environ.get('POLYGLOT_HIDDEN_NONCE', '')}")
