@@ -12,6 +12,20 @@ __pycache__/
 .env.*
 !.env.example
 
+# Keys and logins that must never be committed
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+auth.json
+credentials.json
+.npmrc
+.netrc
+.pypirc
+.aws/
+
 node_modules/
 dist/
 build/
