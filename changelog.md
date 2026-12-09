@@ -305,6 +305,11 @@ task noted under known limits, and adds eight eval tasks.
   a folder that cannot be listed is mounted whole. The next run showed .NET 11
   failing on `XDG_RUNTIME_DIR`, a folder under the hidden `/run`; each grading
   sandbox now has an empty one of its own.
+- `.gitignore` now keeps key and login files out of a commit by accident:
+  `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `auth.json`,
+  `credentials.json`, `.npmrc`, `.netrc`, `.pypirc` and `.aws/`. Only `.env`
+  files were covered before. Use `git add -f` for a file that must be tracked,
+  such as a project `.npmrc` that holds no token.
 
 ## Unreleased: protocol uplift benchmark
 
