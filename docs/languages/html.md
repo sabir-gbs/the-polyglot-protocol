@@ -122,6 +122,37 @@ Keep DOM trees lean and use `width`/`height`, responsive `srcset`, and `defer`
 scripts so browser parsing, layout, and compositing run smoothly without render
 blocking.
 
+## Phones, Tablets, And Desktop
+
+- Set `<meta name="viewport" content="width=device-width, initial-scale=1">`.
+  Never add `user-scalable=no` or `maximum-scale=1`: they limit zoom.
+- Give each field the `type`, `inputmode`, and `autocomplete` that bring up the
+  right on-screen keyboard (`type="tel"`, `inputmode="numeric"`).
+- Serve images with `srcset` and `sizes`, so a phone does not download the
+  desktop file and a high-density screen stays sharp.
+- Nothing may depend on hover alone. Touch screens have no reliable hover.
+
+### Device Check
+
+When markup, styles, or browser behavior change, open the changed pages in each
+of these Playwright device profiles, or in the project's own list if it has one:
+
+| Surface | Profile | Engine |
+|---|---|---|
+| iPhone | `iPhone 13` | WebKit |
+| iPad | `iPad (gen 7)` | WebKit |
+| Android phone | `Pixel 7` | Chromium |
+| Android tablet | `Galaxy Tab S4` | Chromium |
+| Desktop | `Desktop Chrome`, `Desktop Safari` | Chromium, WebKit |
+
+Check phones and tablets upright and in their `landscape` profiles: no sideways
+scroll, no clipped or covered control, and every action works by tap.
+
+Emulation is not a real device. Playwright's WebKit is not iOS Safari, and the
+emulator shows no on-screen keyboard or browser toolbars. Report which profiles
+ran. Report the check as `BLOCKED` when the tool is missing, and real-device
+behavior as `BLOCKED` when no device was used.
+
 ## Edge-Case Checklist
 
 Add these rows to the edge-case matrix in
@@ -139,6 +170,8 @@ runtime bug it catches.
 - Right-to-left text (`dir="rtl"`) and multi-byte characters.
 - Missing optional data (no image, no description): no broken element or empty
   label remains.
+- Phone upright and sideways, tablet, and desktop window: no control hides
+  behind a toolbar, notch, or on-screen keyboard.
 
 ## Verification Gate
 
@@ -149,6 +182,8 @@ fetch unpinned `npx` packages; if `GATES.md` exists, it replaces this section):
 npm run lint
 npm run build
 ```
+
+If the change shows on screen, also run the [device check](#device-check).
 
 ## Universal Guardrails
 

@@ -43,7 +43,7 @@ obvious property declarations.
 | Animating `top`/`left`/`width`/`height` | Triggers layout thrashing & jank | Animate compositor-only `transform` and `opacity` |
 | Fixed pixel widths (`width: 600px`) | Causes horizontal overflow on mobile | Use `max-width`, `min()`, `clamp()`, and fluid Grid/Flex |
 | Deep selector chains (`.a .b .c ul li a`) | Fragile coupling & high specificity | Keep selectors flat (1–2 classes) |
-| Ignoring `prefers-reduced-motion` | Causes motion discomfort for sensitive users | Gate transitions/animations behind `@media (prefers-reduced-motion: reduce)` |
+| Ignoring `prefers-reduced-motion` | Causes motion discomfort for sensitive users | Turn motion off under `@media (prefers-reduced-motion: reduce)`, or add it only under `no-preference` |
 
 ## Idiomatic Code Patterns
 
@@ -114,6 +114,19 @@ Treat GPU acceleration as browser compositing: prefer `transform` and `opacity`
 animations, avoid layout-triggering animations, and use `will-change` sparingly
 to prevent excessive GPU memory consumption.
 
+## Phones, Tablets, And Desktop
+
+- Write the narrow layout first, then widen it with `min-width` or container
+  queries. Size parts by the space they get, not by device name.
+- Full-height layouts: use `dvh` or `svh`, not `vh`. With phone toolbars shown,
+  `100vh` is taller than the visible screen.
+- Notches and home bars: when the viewport meta has `viewport-fit=cover`, pad
+  fixed bars with `env(safe-area-inset-bottom)` and the matching other sides.
+- Put hover effects inside `@media (hover: hover) and (pointer: fine)`.
+- Touch targets: at least `24px` square or spaced apart (WCAG 2.2 AA). Aim for
+  `44px` to `48px` on touch screens (Apple's 44pt, Android's 48dp).
+- Form fields: use `16px` text or larger, or iOS Safari zooms in on focus.
+
 ## Edge-Case Checklist
 
 Add these rows to the edge-case matrix in
@@ -131,6 +144,7 @@ runtime bug it catches.
 - Images or web fonts that fail to load: fallback fonts apply and
   `aspect-ratio` prevents layout shift.
 - `:focus-visible` styles exist for every interactive element.
+- Touch with no hover: every menu, tooltip, and action still works.
 
 ## Verification Gate
 
@@ -141,6 +155,9 @@ exists, it replaces this section):
 npm run lint
 npm run build
 ```
+
+If the change shows on screen, also run the
+[device check](html.md#device-check).
 
 ## Universal Guardrails
 

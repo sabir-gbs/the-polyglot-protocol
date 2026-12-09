@@ -25,6 +25,18 @@ task noted under known limits, and adds eight eval tasks.
 - A measured program that ignores `SIGCHLD` hides its children's CPU time and
   memory from the figures.
 
+### Frontend cards
+
+- The HTML, CSS, JavaScript and Shopify Liquid cards now cover phones, tablets
+  and desktop: viewport, safe areas, touch targets, hover, the on-screen
+  keyboard and images. The HTML card adds a device check with iPhone, iPad,
+  Android and desktop profiles, which says that emulation is not a real device.
+- The CSS card had the reduced-motion rule backwards: it said to put motion
+  under `prefers-reduced-motion: reduce`. It now says to turn motion off there.
+- The Shopify Liquid card's good image sample asked `image_url` for 400 pixels,
+  which caps `srcset` there and looks soft on high-density screens. It now
+  offers widths up to 1200 with a `sizes` value.
+
 ### Changes
 
 - `CRIT-01`: builders can no longer read the grader's files. A new

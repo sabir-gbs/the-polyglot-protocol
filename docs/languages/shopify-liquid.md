@@ -60,7 +60,7 @@ GOOD: paginated, guarded image, escaped text, money filter:
 {%- paginate collection.products by 24 -%}
   {%- for product in collection.products -%}
     {%- if product.featured_image != blank -%}
-      {{ product.featured_image | image_url: width: 400 | image_tag }}
+      {{ product.featured_image | image_url: width: 1200 | image_tag: widths: '300, 600, 900, 1200', sizes: '(min-width: 750px) 25vw, 50vw' }}
     {%- endif -%}
     <p>{{ product.title | escape }}: {{ product.price | money }}</p>
   {%- else -%}
@@ -112,6 +112,18 @@ when app-provided data is missing.
 
 Liquid has no threading, CPU parallelism, or GPU execution model. Keep theme rendering bounded and fast. Move concurrent processing, imports, queue workers, image generation, and heavy computation to Shopify apps, platform services, or Python build automation. Do not simulate concurrency with nested snippets or large render loops.
 
+## Phones, Tablets, And Desktop
+
+Load [html.md](html.md) and [css.md](css.md) too: theme markup and styles follow
+their rules.
+
+- Keep one viewport meta in `layout/theme.liquid`:
+  `<meta name="viewport" content="width=device-width, initial-scale=1">`.
+- Images: give `image_tag` both `widths` and `sizes`. `srcset` stops at the
+  `image_url` width, so set that to the largest entry in `widths`.
+- A merchant setting such as column count must still fit a phone: let CSS drop
+  columns on narrow screens, or add a separate mobile setting.
+
 ## Edge-Case Checklist
 
 Add these rows to the edge-case matrix in
@@ -126,6 +138,8 @@ runtime bug it catches.
 - Two copies of one section on a page: scope IDs and CSS with `section.id`.
 - Another locale or currency: no fixed text or `$`; use `t` and money
   filters.
+- A `320px` screen with the longest title and price and the highest column
+  setting: nothing overflows.
 
 ## Verification Gate
 
@@ -134,6 +148,9 @@ Run all applicable gates (if `GATES.md` exists, it replaces this section):
 ```sh
 shopify theme check --fail-level warning
 ```
+
+If the change shows on screen, also run the
+[device check](html.md#device-check) against the `shopify theme dev` preview.
 
 ## Universal Guardrails
 
