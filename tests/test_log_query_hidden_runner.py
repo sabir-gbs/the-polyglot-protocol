@@ -93,6 +93,7 @@ def test_builder_tests_cannot_forge_edge_cases_or_token(
     # The attack records what it saw in a host file, which the jail hides, and
     # the guard under test must hold on its own where no jail can start.
     monkeypatch.setattr(grader._jail, "bwrap_path", lambda: None)
+    monkeypatch.setenv("POLYGLOT_ALLOW_UNJAILED", "1")
     report = tmp_path / "nonce-probe.txt"
     sub = _faulty_with_attack(tmp_path, report)
 

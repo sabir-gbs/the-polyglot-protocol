@@ -251,58 +251,33 @@ def current_git_sha(root: Path = ROOT) -> str:
 
 
 HIDDEN_NONCE_ENV = "POLYGLOT_HIDDEN_NONCE"
-# A caller's own Cargo folders are read-only in the jail, so no gate gets them.
-CARGO_FOLDER_ENV = frozenset(
-    {"CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"}
-)
-SECRET_ENV_NAME_RE = re.compile(
-    r"KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE", re.IGNORECASE
-)
-SECRET_ENV_PREFIXES: tuple[str, ...] = (
-    "ANTHROPIC_",
-    "OPENAI_",
-    "AWS_",
-    "AZURE_",
-    "GOOGLE_",
-    "GEMINI_",
-    "GH_",
-    "GITHUB_",
-    "HF_",
-)
-
-
-def is_secret_env_name(name: str) -> bool:
-    """Return True when an environment variable name looks like a credential.
-
-    Args:
-        name: Environment variable name.
-
-    Returns:
-        True for credential-like names that must never reach submission code.
-
-    Raises:
-        None.
-
-    Time complexity:
-        O(N), where N is the length of ``name``.
-
-    Space complexity:
-        O(1).
-    """
-    upper = name.upper()
-    return upper.startswith(SECRET_ENV_PREFIXES) or bool(
-        SECRET_ENV_NAME_RE.search(name)
-    )
+# The host variables a gate command gets, besides ``LC_*``: the shell basics,
+# where toolchains live, and the one test database a task asks for. Submitted
+# code can print whatever it sees into gate evidence, which goes back to the
+# builder and into saved records, so nothing else passes. Cargo's build folder
+# settings are left out too, so cargo builds inside the stage.
+GATE_ENV_NAMES: frozenset[str] = frozenset(
+    {
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TMPDIR", "TZ",
+        "LANG", "LANGUAGE", "CC", "CXX", "LD_LIBRARY_PATH", "PKG_CONFIG_PATH",
+        "CARGO_HOME", "CARGO_NET_OFFLINE", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN",
+        "CGO_ENABLED", "GOCACHE", "GOFLAGS", "GOMODCACHE", "GOPATH", "GOROOT",
+        "GOTOOLCHAIN", "JAVA_HOME", "NODE_OPTIONS", "NODE_PATH", "VIRTUAL_ENV",
+        "PYTHONUNBUFFERED", "UV_PYTHON_INSTALL_DIR", "NUGET_PACKAGES",
+        "DOTNET_ROOT", "DOTNET_CLI_HOME", "DOTNET_CLI_TELEMETRY_OPTOUT",
+        "DOTNET_NOLOGO", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE",
+        "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "TEST_DATABASE_URL",
+    }
+)  # fmt: skip
 
 
 def _build_env(root: Path) -> dict[str, str]:
-    """Build a credential-free subprocess environment with repo ``.venv/bin``.
+    """Build the gate subprocess environment, with repo ``.venv/bin`` first.
 
-    Untrusted submission code runs inside every gate, so credential-like
-    variables (API keys, tokens, passwords) are removed. The hidden-test nonce
+    Untrusted submission code runs inside every gate, so only
+    ``GATE_ENV_NAMES`` and ``LC_*`` come from the host. The hidden-test nonce
     never goes into any environment: the hidden ``G4`` phase gets it on
-    standard input (see ``_evaluate_tests_gate``). The ``CARGO_FOLDER_ENV``
-    settings are removed too, so cargo builds inside the stage.
+    standard input (see ``_evaluate_tests_gate``).
 
     Args:
         root: Repository root containing optional ``.venv/bin``.
@@ -322,9 +297,7 @@ def _build_env(root: Path) -> dict[str, str]:
     env = {
         name: value
         for name, value in os.environ.items()
-        if not is_secret_env_name(name)
-        and name != HIDDEN_NONCE_ENV
-        and name not in CARGO_FOLDER_ENV
+        if name in GATE_ENV_NAMES or name.startswith("LC_")
     }
     venv_bin = root / ".venv" / "bin"
     if venv_bin.is_dir():
@@ -419,9 +392,20 @@ def check_tool_available(tool: str, workdir: Path, env: dict[str, str]) -> str |
     return None
 
 
+def _hide_local_paths(text: str) -> str:
+    """Replace this machine's repository and home paths, which records keep."""
+    for path, name in ((ROOT, "<repo>"), (Path.home(), "~")):
+        if len(path.parts) > 1:
+            text = text.replace(str(path), name)
+    return text
+
+
 def _clip_evidence(text: str, limit: int = 2400) -> str:
-    """Keep both head (first actionable error) and tail of gate output."""
-    clean = text.strip()
+    """Keep both head (first actionable error) and tail of gate output.
+
+    This machine's paths are replaced, because evidence is saved and shared.
+    """
+    clean = _hide_local_paths(text.strip())
     if len(clean) <= limit:
         return clean
     half = limit // 2
@@ -524,24 +508,25 @@ def _run_shell_gate(
         stdin=subprocess.DEVNULL if stdin_text is None else subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        errors="replace",
         env=env,
         start_new_session=True,
     )
     try:
-        stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout_seconds)
+        output = _jail.communicate_capped(proc, stdin_text, timeout_seconds)
+        stopped = f"output passed {_jail.OUTPUT_LIMIT} characters"
     except subprocess.TimeoutExpired:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGKILL)
-        proc.communicate()
+        output, stopped = None, f"timed out after {timeout_seconds}s"
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    if output is None:
         return GateResult(
             status="FAIL",
             command=command,
             exit_code=None,
-            evidence=f"timed out after {timeout_seconds}s (process group killed)",
+            evidence=f"{stopped} (process group killed)",
         )
-
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(proc.pid, signal.SIGKILL)
+    stdout, stderr = output
     if stdout_sink is not None:
         stdout_sink.append(stdout)
     combined = "\n".join(part for part in (stdout.strip(), stderr.strip()) if part)
@@ -1124,6 +1109,23 @@ def _overlay_directory(src: Path, dst: Path) -> None:
             target = dst / rel_dir / fname
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(item, target)
+
+
+def _task_paths(manifest: dict[str, object], key: str) -> list[str]:
+    """Return the manifest's ``key`` paths or globs.
+
+    Raises:
+        ValueError: If one is absolute or holds ``..``, so it could name a
+            file outside the folder it is joined to.
+    """
+    raw = manifest.get(key, [])
+    names = [str(name) for name in raw] if isinstance(raw, list) else []
+    for name in names:
+        path = PurePosixPath(name)
+        if path.is_absolute() or ".." in path.parts:
+            msg = f"unsafe path in task.json: {name!r}"
+            raise ValueError(msg)
+    return names
 
 
 def _restore_locked_files(
@@ -1828,23 +1830,21 @@ def grade_submission(
         msg = f"missing submission directory: {submission_dir}"
         raise FileNotFoundError(msg)
 
+    _jail.require_jail()
     manifest: dict[str, object] = json.loads(task_json.read_text(encoding="utf-8"))
     nonce = secrets.token_hex(8)
     env = _build_env(root)
     scaffold_dir = task_dir / "scaffold"
     hidden_dir = task_dir / "hidden-tests"
 
-    raw_locked = manifest.get("locked_files", [])
-    locked_files = [str(f) for f in raw_locked] if isinstance(raw_locked, list) else []
+    locked_files = _task_paths(manifest, "locked_files")
+    source_globs = _task_paths(manifest, "source_globs")
+    required_files = _task_paths(manifest, "required_files")
     is_full_workspace = arm not in {"reference", "faulty"}
     tamper_issues = detect_locked_file_tampering(
         scaffold_dir, submission_dir, locked_files, require_present=is_full_workspace
     )
     hidden_rel_paths = _list_relative_files(hidden_dir)
-    raw_globs = manifest.get("source_globs", [])
-    source_globs = [str(g) for g in raw_globs] if isinstance(raw_globs, list) else []
-    raw_req = manifest.get("required_files", [])
-    required_files = [str(f) for f in raw_req] if isinstance(raw_req, list) else []
     graded_files, ignored_files = collect_submission_files(
         submission_dir, required_files, source_globs
     )
@@ -2300,21 +2300,30 @@ def _load_context(parser: argparse.ArgumentParser, path: Path) -> dict[str, obje
     return context
 
 
-def main(argv: list[str] | None = None) -> int:
-    """CLI entry point for ``grade-eval.py``."""
-    parser = build_parser()
-    args = parser.parse_args(argv)
-
+def _run_verification(args: argparse.Namespace) -> int:
+    """Run ``--verify-bench``, or else ``--verify-self``; return the exit code."""
     if args.verify_bench:
         # Measured code must not read this process's environment through /proc.
         _jail.hide_this_process()
         return run_verify_bench(EVALS_DIR, strict=args.strict)
+    code, _ = run_verify_self(
+        EVALS_DIR, strict=args.strict, out_path=args.out, root=ROOT
+    )
+    return code
 
-    if args.verify_self:
-        code, _ = run_verify_self(
-            EVALS_DIR, strict=args.strict, out_path=args.out, root=ROOT
-        )
-        return code
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point for ``grade-eval.py``."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        _jail.require_jail()
+    except _jail.JailUnavailableError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+
+    if args.verify_bench or args.verify_self:
+        return _run_verification(args)
 
     if not args.task or args.submission is None:
         parser.error(

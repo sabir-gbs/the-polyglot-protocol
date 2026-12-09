@@ -1165,6 +1165,82 @@ def test_sandbox_returns_refreshed_credentials_to_the_host(
     assert stat.S_IMODE(host_file.stat().st_mode) == 0o600
 
 
+CODEX_LOGIN = (
+    '{"auth_mode": "chatgpt", "OPENAI_API_KEY": null,'
+    ' "tokens": {"access_token": "old", "account_id": "mine"}}'
+)
+
+
+def _copy_back(tmp_path: Path, written: str) -> str:
+    """Return the host login after a builder left ``written`` in its copy."""
+    folder = tmp_path.resolve()
+    host, copy = folder / "host.json", folder / "copy.json"
+    host.write_text(CODEX_LOGIN)
+    copy.write_text(written)
+    staged = trial_driver.StagedCredential(host, copy, CODEX_LOGIN.encode())
+    trial_driver.return_refreshed_credentials([staged])
+    return host.read_text()
+
+
+def test_a_rotated_token_for_the_same_account_goes_back(tmp_path: Path) -> None:
+    rotated = CODEX_LOGIN.replace('"old"', '"new"')
+    assert _copy_back(tmp_path, rotated) == rotated
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ('"account_id": "mine"', '"account_id": "theirs"'),
+        ('"auth_mode": "chatgpt"', '"auth_mode": "apikey"'),
+        ('"access_token": "old"', '"access_token": "new", "email": "x@y.z"'),
+        ('"auth_mode"', '"accountUuid": "theirs", "auth_mode"'),
+        ('"auth_mode"', '"oauth": {"organizationUuid": "o"}, "auth_mode"'),
+    ],
+    ids=["account", "mode", "added-email", "added-uuid", "added-nested-org"],
+)
+def test_a_login_for_another_account_stays_in_the_sandbox(
+    tmp_path: Path, old: str, new: str
+) -> None:
+    assert _copy_back(tmp_path, CODEX_LOGIN.replace(old, new)) == CODEX_LOGIN
+
+
+def test_a_deeply_nested_login_does_not_stop_the_harness(tmp_path: Path) -> None:
+    deep = '{"y": ' * 5000 + "1" + "}" * 5000
+    written = CODEX_LOGIN.replace('"auth_mode"', f'"x": {deep}, "auth_mode"')
+    assert _copy_back(tmp_path, written) == CODEX_LOGIN
+
+
+@pytest.mark.parametrize("isolation", ["home", "cli-native"])
+def test_uncontained_builders_get_only_their_providers_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolation: str
+) -> None:
+    keys = ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY")
+    for name in (*keys, "GEMINI_API_KEY"):
+        monkeypatch.setenv(name, "fake")
+    seen = tmp_path / "env.json"
+    agent = tmp_path / "agent.py"
+    agent.write_text(
+        "import json, os\nfrom pathlib import Path\n"
+        f"Path({str(seen)!r}).write_text(json.dumps(sorted(os.environ)))\n",
+        encoding="utf-8",
+    )
+    trial_driver.run_single_trial(
+        SQL_TASK,
+        "baseline",
+        f"{sys.executable} {agent}",
+        model_id="mock-model",
+        provider="openai",
+        max_repairs=0,
+        isolation=isolation,
+        root=REPO_ROOT,
+    )
+    names = set(json.loads(seen.read_text()))
+    assert {"OPENAI_API_KEY", "PATH"} <= names
+    assert (
+        not {"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "GEMINI_API_KEY"} & names
+    )
+
+
 def _probe_trial(
     tmp_path: Path,
     body: str,

@@ -9,6 +9,46 @@ First release candidate. It closes the 30 findings of a repository-wide gap
 review (the `CRIT`, `HIGH`, `MED` and `LOW` IDs below), apart from the Zig eval
 task noted under known limits, and adds eight eval tasks.
 
+### Security fixes from the pre-release review
+
+- Submitted code is no longer run unjailed when bubblewrap cannot start. The
+  grader, measure step, trials, suites and stripped-copy check now stop unless
+  `POLYGLOT_ALLOW_UNJAILED=1`; the eval Docker image sets it. On a host without
+  bubblewrap, including macOS, set it only inside a disposable container or VM.
+- A run directory from someone else can no longer reach outside itself: a
+  `task_id` must be a plain name, stored review paths and the run's own links
+  must stay inside it, reviewers get no links, and a `task.json` path with `..`
+  or a leading `/` stops grading.
+- Gate commands get only listed host variables. The old filter dropped names
+  that looked like keys, so `DATABASE_URL`, `DOCKER_HOST` and the like reached
+  submitted code, and from there gate evidence, the builder and saved records.
+- Gate evidence now writes the repository and home paths as `<repo>` and `~`,
+  and a committed pilot record that named a home folder was cleaned.
+- Builders can no longer connect to the host's abstract Unix sockets, such as
+  the X server's, on Linux 6.12 or newer (Landlock). TCP services on localhost
+  stay reachable.
+- Sandboxed code and builders are limited to 4096 processes, 4 GiB files and no
+  core dumps, are first in line when memory runs out, and a gate or benchmark
+  that floods its output now fails instead of filling the harness's memory.
+- Codex reviewers in the shipped profiles can read only their work folder and
+  system files, and their commands no longer see the caller's environment.
+  `--sandbox read-only` stopped writes but let them read any file on the host.
+  Copy the new `-c` flags into your own profiles.
+- A sandboxed builder's login file is no longer copied back if any account
+  field changed or appeared, so a builder cannot move your Codex login to
+  another account. Claude logins carry no such field and stay swappable.
+- `home` and `cli-native` builders no longer get other providers' API keys.
+  They still get the rest of the host environment.
+- Sandboxed code and builders can no longer read `/mnt`, `/media` or `/srv`.
+  A toolchain installed under one of them is no longer visible there.
+- `install-skill.py` skips symlinks and secret files (`*.pem`, `*.key`,
+  `*.env`, `.npmrc`, `.netrc`, `.aws`, `credentials.json`) instead of copying
+  what a stray link or key file held into the installed skill.
+- CI checkouts no longer keep the workflow token in the git config, and
+  `requirements-dev.txt` pins every tool by hash (`--require-hashes`).
+- The OpenCode profile now warns that its web-enabled auditor can read outside
+  the project, and says how to turn that off. Its behaviour is unchanged.
+
 ### Known limits
 
 - No model uplift is established: the one pilot of the benchmark tasks passed

@@ -647,6 +647,9 @@ def _pair_problem(pair_id: str, records: dict[str, Record]) -> str:
         values = [records[arm].get(key) for arm in ARMS]
         if values[0] != values[1]:
             return f"{key} differs between arms ({values[0]!r} vs {values[1]!r})"
+    task_id = records[ARMS[0]].get("task_id")
+    if _paths.safe_dir_slug(str(task_id)) != task_id:
+        return f"unsafe task_id {task_id!r}"
     return ""
 
 
@@ -1921,6 +1924,11 @@ def _reusable(ctx: ReviewContext, pair: Pair, role: str) -> Record | None:
     return row
 
 
+def _links(folder: str, names: list[str]) -> list[str]:
+    """Return the ``names`` in ``folder`` that are links, for ``copytree``."""
+    return [name for name in names if (Path(folder) / name).is_symlink()]
+
+
 @contextlib.contextmanager
 def review_copy(blind_dir: Path) -> Iterator[Path]:
     """Yield a private temp copy of a blinded pair's ``A/`` and ``B/``.
@@ -1928,11 +1936,12 @@ def review_copy(blind_dir: Path) -> Iterator[Path]:
     The copy lives in the system temp directory, outside any repository, so a
     reviewer CLI cannot pick up project instructions (``AGENTS.md``,
     ``CLAUDE.md``) from parent folders, and cannot see the sealed mapping.
+    Links are left out, so the copy never points a reviewer at another file.
     """
     with tempfile.TemporaryDirectory(prefix="blind-review-") as tmp:
         workdir = Path(tmp)
         for side in SIDES:
-            shutil.copytree(blind_dir / side, workdir / side, symlinks=True)
+            shutil.copytree(blind_dir / side, workdir / side, ignore=_links)
         yield workdir
 
 
@@ -2136,9 +2145,8 @@ def _launch_stop(ctx: ReviewContext, record: Record) -> ReviewLaunchError:
     """Return the error that stops the run after a ``LAUNCH_ERROR`` record."""
     role = str(record.get("role"))
     spec = ctx.roles[role]
-    error_file = ctx.run_dir / Path(str(record.get("raw_path"))).with_suffix(
-        ".error.txt"
-    )
+    stored = Path(str(record.get("raw_path"))).with_suffix(".error.txt")
+    error_file = _paths.path_in_run(ctx.run_dir, str(stored))
     reason = (
         error_file.read_text(encoding="utf-8").strip()
         if error_file.is_file()
@@ -2242,7 +2250,8 @@ def _auditor_text(ctx: ReviewContext, record: Record) -> str:
             f"(No valid review: this auditor's answer was {record.get('status')} "
             f"after {record.get('attempts')} attempt(s). Ignore it.)"
         )
-    raw = (ctx.run_dir / str(record["raw_path"])).read_text(encoding="utf-8")
+    stored = _paths.path_in_run(ctx.run_dir, str(record["raw_path"]))
+    raw = stored.read_text(encoding="utf-8")
     return strip_guess_lines(raw)
 
 
@@ -2694,6 +2703,10 @@ def main(argv: list[str] | None = None, *, blind_pair_fn: BlindFn | None = None)
     """
     args = build_parser().parse_args(argv)
     try:
+        # Code-only blinding grades each stripped copy before any review.
+        if args.strip_mode == "code-only" and not args.dry_run:
+            _load_sibling("jail.py").require_jail()
+        _paths.refuse_outward_links(args.run_dir)
         ctx = _build_context(args, blind_pair_fn)
         pairs = _select_pairs(args)
         if not args.dry_run:

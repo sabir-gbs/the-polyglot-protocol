@@ -13,9 +13,11 @@ import json
 import os
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 from conftest import REPO_ROOT, load_script
@@ -340,6 +342,7 @@ def test_the_syscall_filter_refuses_only_what_it_should(
 def unjailed(monkeypatch: pytest.MonkeyPatch) -> None:
     """Act like a host without bubblewrap, so probes reach the test."""
     monkeypatch.setattr(grader._jail, "bwrap_path", lambda: None)
+    monkeypatch.setenv("POLYGLOT_ALLOW_UNJAILED", "1")
 
 
 @pytest.mark.usefixtures("unjailed")
@@ -444,3 +447,160 @@ def test_every_gate_that_names_a_hidden_file_asks_for_the_hidden_tests() -> None
     # ``go test -race ./...`` runs 08's hidden tests without naming them.
     pool = json.loads((TASKS / "08-go-worker-pool" / "task.json").read_text("utf-8"))
     assert pool["gates"]["G3_types_sanitizers"]["needs_hidden_tests"] is True
+
+
+# Abstract sockets live in the network namespace, which builders share with the
+# host, so hiding /run does not hide them.
+SOCKET_PROBE = """\
+import socket, sys
+
+def reach(name):
+    try:
+        socket.socket(socket.AF_UNIX).connect(name)
+    except PermissionError:
+        return "refused"
+    return "reached"
+
+own = socket.socket(socket.AF_UNIX)
+own.bind("\\0{name}-own")
+own.listen(1)
+print("host", reach("\\0{name}"), "own", reach("\\0{name}-own"))
+"""
+
+
+def test_a_builder_cannot_connect_to_the_hosts_abstract_sockets(
+    tmp_path: Path,
+) -> None:
+    name = f"polyglot-test-{os.getpid()}"
+    with socket.socket(socket.AF_UNIX) as host:
+        host.bind(f"\0{name}")
+        host.listen(1)
+        done = _builder_run(
+            tmp_path, "probe.py", SOCKET_PROBE.format(name=name), "python3"
+        )
+
+    # Linux 6.12 (Landlock ABI 6) is the first that can scope these sockets.
+    expected = "refused" if jail.landlock_abi() >= 6 else "reached"
+    assert done.stdout.strip() == f"host {expected} own reached", done.stderr
+
+
+@pytest.mark.parametrize(("abi", "warned"), [(5, True), (6, False)])
+def test_a_kernel_that_cannot_scope_sockets_is_reported(
+    abi: int,
+    warned: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    load = trial_driver._load_sibling
+
+    def sibling(script: str) -> ModuleType:
+        module: ModuleType = load(script)
+        monkeypatch.setattr(module, "landlock_abi", lambda: abi)
+        return module
+
+    monkeypatch.setattr(trial_driver, "_load_sibling", sibling)
+
+    trial_driver.require_sandbox()
+
+    assert ("abstract sockets" in capsys.readouterr().err) is warned
+
+
+def _gate(command: str, folder: Path, timeout: int = 60) -> dict[str, object]:
+    return dict(
+        grader._run_shell_gate(
+            command, folder, grader._build_env(REPO_ROOT), timeout_seconds=timeout
+        )
+    )
+
+
+def test_jailed_code_cannot_start_unlimited_processes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(grader._jail, "PROCESS_LIMIT", 64)
+    (tmp_path / "fork.py").write_text(
+        "import os, time\n"
+        "for made in range(200):\n"
+        "    if os.fork() == 0:\n"
+        "        time.sleep(5)\n"
+        "        os._exit(0)\n"
+        "print('made them all')\n",
+        encoding="utf-8",
+    )
+
+    result = _gate("python3 fork.py", tmp_path)
+
+    # The kernel does not limit root's processes.
+    if os.getuid() != 0:
+        assert result["status"] == "FAIL", result["evidence"]
+        assert "Resource temporarily unavailable" in str(result["evidence"])
+
+
+def test_jailed_code_is_limited_and_first_to_be_killed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(grader._jail, "FILE_LIMIT_BYTES", 1024 * 1024)
+
+    settings = _gate("cat /proc/self/oom_score_adj; ulimit -c", tmp_path)
+    large = _gate("head -c 2000000 /dev/zero > large", tmp_path)
+
+    assert str(settings["evidence"]).split() == ["1000", "0"]
+    assert large["status"] == "FAIL", large["evidence"]
+    assert (tmp_path / "large").stat().st_size <= 1024 * 1024
+
+
+def test_a_builder_is_limited_too(tmp_path: Path) -> None:
+    done = _builder_run(
+        tmp_path, "probe.sh", "cat /proc/self/oom_score_adj; ulimit -c; ulimit -p", "sh"
+    )
+
+    assert done.stdout.split()[:2] == ["1000", "0"], done.stderr
+
+
+@pytest.mark.parametrize("stream", ["", " >&2"], ids=["stdout", "stderr"])
+def test_a_gate_that_floods_its_output_is_stopped(
+    stream: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(grader._jail, "OUTPUT_LIMIT", 100_000)
+
+    result = _gate(f"yes{stream}", tmp_path, timeout=30)
+
+    assert result["status"] == "FAIL"
+    assert "output passed 100000 characters" in str(result["evidence"])
+
+
+def test_output_under_the_limit_is_kept_whole(tmp_path: Path) -> None:
+    result = _gate("echo out; echo err >&2; printf '\\377\\n'", tmp_path)
+
+    assert result["status"] == "PASS", result["evidence"]
+    assert str(result["evidence"]).split() == ["out", "�", "err"]
+
+
+def test_a_gate_that_never_ends_still_times_out(tmp_path: Path) -> None:
+    result = _gate("echo started; sleep 30", tmp_path, timeout=2)
+
+    assert result["status"] == "FAIL"
+    assert "timed out after 2s" in str(result["evidence"])
+
+
+def test_a_benchmark_that_floods_its_output_is_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    measure = load_script("measure-submission.py")
+    monkeypatch.setattr(measure._jail, "OUTPUT_LIMIT", 100_000)
+
+    flood = measure.run_once(
+        "head -c 200000 /dev/zero | tr '\\0' x", tmp_path, 60, sample_gpu=False
+    )
+    quiet = measure.run_once("echo fine", tmp_path, 60, sample_gpu=False)
+
+    assert flood == {"error": "output passed 100000 characters"}
+    assert quiet["stdout"] == "fine\n"
+
+
+def test_mounted_drives_and_served_folders_are_hidden() -> None:
+    # Backups and other clones often sit on a mounted drive or under /srv.
+    folders = {
+        Path(p).resolve() for p in ("/mnt", "/media", "/srv") if Path(p).is_dir()
+    }
+    assert folders, "this host has none of the folders to hide"
+    assert folders <= set(jail.masked_paths(REPO_ROOT))

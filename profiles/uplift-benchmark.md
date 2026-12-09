@@ -16,7 +16,7 @@ live only in this file.
       "roles": ["worker"]
     },
     "codex-high": {
-      "command": "codex exec --ignore-user-config -m {model} -c model_reasoning_effort=high --sandbox read-only --ephemeral --skip-git-repo-check --json -C {workdir} -o {output_file} - < {prompt_file}",
+      "command": "codex exec --ignore-user-config -m {model} -c model_reasoning_effort=high -c 'default_permissions=\"review\"' -c 'permissions.review.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"read\"}}' -c 'shell_environment_policy.inherit=\"core\"' --ephemeral --skip-git-repo-check --json -C {workdir} -o {output_file} - < {prompt_file}",
       "roles": ["auditor_a"]
     },
     "claude-high": {
@@ -54,7 +54,7 @@ live only in this file.
 | Benchmark role | Profile role | Harness | Settings |
 |---|---|---|---|
 | Builder | `worker` | `claude-builder` | effort `medium`, writes inside its workspace |
-| sol auditor | `auditor_a` | `codex-high` | reasoning `high`, read-only sandbox |
+| sol auditor | `auditor_a` | `codex-high` | reasoning `high`, reads only its work folder |
 | opus auditor | `auditor_b` | `claude-high` | effort `high`, read-only tools |
 | Judge | `orchestrator` | `claude-medium` | effort `medium`, read-only tools |
 

@@ -46,6 +46,7 @@ def unjailed(monkeypatch: pytest.MonkeyPatch) -> None:
     the guards under test must hold on their own where no jail can start.
     """
     monkeypatch.setattr(grader._jail, "bwrap_path", lambda: None)
+    monkeypatch.setenv("POLYGLOT_ALLOW_UNJAILED", "1")
 
 
 def _faulty_ledger_workspace(tmp_path: Path) -> Path:
@@ -176,6 +177,67 @@ def test_gate_environment_strips_credentials(
         task_dir, task_dir / "reference", arm="reference", root=REPO_ROOT
     )
     assert rec["gates"]["G1_build"]["status"] == "PASS", rec["gates"]["G1_build"]
+
+
+PRIVATE_NAMES = (
+    "DATABASE_URL",
+    "REDIS_URL",
+    "SENTRY_DSN",
+    "MYSQL_PWD",
+    "DB_PASS",
+    "PIP_INDEX_URL",
+    "SLACK_WEBHOOK_URL",
+    "CI_JOB_JWT",
+    "DOCKER_HOST",
+    "KUBECONFIG",
+    "SOMETHING_NOBODY_LISTED",
+    "POLYGLOT_ALLOW_UNJAILED",
+)
+
+
+def test_gate_commands_get_only_listed_variables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in PRIVATE_NAMES:
+        monkeypatch.setenv(name, f"private-{name.lower()}")
+
+    result = grader._run_shell_gate("env", tmp_path, grader._build_env(REPO_ROOT))
+
+    assert result["status"] == "PASS", result["evidence"]
+    assert "private-" not in result["evidence"]
+    assert "PATH=" in result["evidence"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["HOME", "CC", "GOFLAGS", "DOTNET_ROOT", "NUGET_PACKAGES", "JAVA_HOME", "LC_ALL"],
+)
+def test_gate_commands_keep_toolchain_settings(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(name, "kept-value")
+
+    assert grader._build_env(REPO_ROOT)[name] == "kept-value"
+
+
+def test_gate_evidence_names_no_local_paths(tmp_path: Path) -> None:
+    command = f'echo "{REPO_ROOT}/scripts"; echo "$HOME/.config"; exit 1'
+
+    result = grader._run_shell_gate(command, tmp_path, grader._build_env(REPO_ROOT))
+
+    assert result["status"] == "FAIL"
+    assert result["evidence"] == "<repo>/scripts\n~/.config"
+
+
+def test_committed_eval_results_name_no_home_folder() -> None:
+    found = [
+        path.name
+        for path in (REPO_ROOT / "evals" / "results").rglob("*.jsonl")
+        if re.search(r"/(home|Users)/(?!runner/|evaluser/)\w", path.read_text("utf-8"))
+        and "workspaces" not in path.parts
+    ]
+
+    assert found == []
 
 
 FLOAT_RULE = [{"pattern": r"\bfloat\s*\(", "reason": "no float"}]

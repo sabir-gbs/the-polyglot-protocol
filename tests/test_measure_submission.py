@@ -29,6 +29,7 @@ def unjailed(monkeypatch: pytest.MonkeyPatch) -> None:
     the guards under test must hold on their own where no jail can start.
     """
     monkeypatch.setattr(ms._jail, "bwrap_path", lambda: None)
+    monkeypatch.setenv("POLYGLOT_ALLOW_UNJAILED", "1")
 
 
 def make_task(
@@ -1106,7 +1107,7 @@ def test_peak_rss_is_kib_on_both_rusage_units(
     # this host reports KiB, so the darwin branch must divide the number by 1024.
     code = f"import sys; sys.platform = {platform!r}\n{ms.HELPER_CODE}"
     done = subprocess.run(
-        [sys.executable, "-I", "-c", code, "true", str(tmp_path)],
+        [sys.executable, "-I", "-c", code, "true", str(tmp_path), "1000"],
         input="token",
         capture_output=True,
         text=True,

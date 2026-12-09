@@ -416,6 +416,21 @@ def test_ci_has_read_only_token_concurrency_and_bench_smoke() -> None:
     assert "needs: changes\n    if: needs.changes.outputs.docker == 'true'\n" in ci
 
 
+def test_ci_keeps_no_git_token_and_installs_only_hashed_tools() -> None:
+    ci = CI_WORKFLOW.read_text(encoding="utf-8")
+    checkouts = [s for s in ci.split("\n      - ") if "actions/checkout@" in s]
+    assert checkouts
+    assert all("persist-credentials: false" in step for step in checkouts)
+
+    lock = (REPO_ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
+    entries = [e for e in re.split(r"\n(?=\S)", lock.strip()) if e[0] != "#"]
+    assert entries
+    assert all("--hash=sha256:" in entry for entry in entries)
+    docker = DOCKERFILE.read_text(encoding="utf-8")
+    assert "pip install --require-hashes -r requirements-dev.txt\n" in ci
+    assert "--require-hashes -r /tmp/requirements-dev.txt" in docker
+
+
 def _docker_scope_script() -> str:
     ci = CI_WORKFLOW.read_text(encoding="utf-8")
     block = re.search(r"id: scope\n.*?run: \|\n((?: {10}[^\n]*\n)+)", ci, re.DOTALL)

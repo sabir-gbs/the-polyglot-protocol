@@ -564,6 +564,13 @@ AGENT_CREDENTIAL_FILES: tuple[tuple[str, str, str, str], ...] = (
     ("openai", "CODEX_HOME", ".codex", "auth.json"),
 )
 MAX_CREDENTIAL_BYTES = 1 << 20
+# Login fields that say whose account it is. A token refresh never changes them.
+IDENTITY_FIELDS: frozenset[str] = frozenset(
+    {
+        "account_id", "accountUuid", "organizationUuid", "auth_mode",
+        "OPENAI_API_KEY", "email",
+    }
+)  # fmt: skip
 
 
 class SandboxUnavailableError(ValueError):
@@ -588,7 +595,8 @@ def require_sandbox() -> str:
             "`apt-get install bubblewrap`)"
         )
         raise SandboxUnavailableError(msg)
-    probe_cmd = _load_sibling("jail.py").sandbox_command(
+    jail = _load_sibling("jail.py")
+    probe_cmd = jail.sandbox_command(
         bwrap,
         [
             "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
@@ -614,6 +622,12 @@ def require_sandbox() -> str:
             "namespaces may be turned off"
         )
         raise SandboxUnavailableError(msg)
+    if jail.landlock_abi() < 6:
+        print(
+            "warning: this kernel cannot keep builders off the host's abstract "
+            "sockets (X server, D-Bus); that needs Linux 6.12 with Landlock",
+            file=sys.stderr,
+        )
     return bwrap
 
 
@@ -692,7 +706,8 @@ def build_bwrap_sandbox_cmd(
     for path in [workspace, sandbox_home, *writable_files]:
         resolved = str(path.resolve())
         cmd += ["--bind", resolved, resolved]
-    cmd += ["--chdir", str(workspace.resolve()), "--", *inner_cmd]
+    cmd += ["--chdir", str(workspace.resolve()), "--"]
+    cmd += [*jail.limit_command(), *inner_cmd]
     command: list[str] = jail.sandbox_command(bwrap, cmd)
     return command
 
@@ -772,14 +787,35 @@ def _keeps_shape(original: object, new: object) -> bool:
     return type(original) is type(new)
 
 
+def _identity(login: object, at: tuple[str, ...] = ()) -> dict[tuple[str, ...], object]:
+    """Return every account-naming field of ``login``, keyed by where it sits."""
+    found: dict[tuple[str, ...], object] = {}
+    if isinstance(login, dict):
+        for key, value in login.items():
+            if key in IDENTITY_FIELDS:
+                found[(*at, key)] = value
+            else:
+                found |= _identity(value, (*at, key))
+    return found
+
+
 def _is_refreshed_login(original: bytes, data: bytes) -> bool:
-    """Whether ``data`` is JSON laid out like the login that was copied in."""
+    """Whether ``data`` is the copied-in login with only its tokens renewed.
+
+    It must be JSON laid out like the original, with the same account fields:
+    none changed, added or removed.
+    """
     try:
         before = json.loads(original.decode("utf-8"))
         after = json.loads(data.decode("utf-8"))
+        return (
+            isinstance(before, dict)
+            and bool(before)
+            and _keeps_shape(before, after)
+            and _identity(before) == _identity(after)
+        )
     except UnicodeDecodeError, ValueError, RecursionError:
         return False
-    return isinstance(before, dict) and bool(before) and _keeps_shape(before, after)
 
 
 def return_refreshed_credentials(staged: list[StagedCredential]) -> None:
@@ -788,8 +824,9 @@ def return_refreshed_credentials(staged: list[StagedCredential]) -> None:
     A refresh rotates the token, so the host copy goes stale unless the new
     file comes back. The builder controls the sandbox copy, so it comes back
     only when it is still a plain file (no link or pipe), changed, is laid out
-    like the login copied in, and the host file still holds the bytes copied
-    in (so a refresh on the host during the trial is never overwritten). The
+    like the login copied in and names the same account, and the host file
+    still holds the bytes copied in (so a refresh on the host during the trial
+    is never overwritten). The
     host file is replaced atomically with mode ``0600``.
 
     Args:
@@ -860,7 +897,9 @@ def _build_agent_env(
         stay out and a warning explains why API-backed agents will fail.
     """
     agent_env = PROVIDER_ENV.get(provider.lower(), ())
-    env = dict(os.environ)
+    others = {name for names in PROVIDER_ENV.values() for name in names}
+    others -= set(agent_env)
+    env = {name: value for name, value in os.environ.items() if name not in others}
     if sandboxed:
         env = {
             name: value
@@ -1504,12 +1543,15 @@ def _sandbox_for(isolation: str, docker_image: str | None) -> str | None:
     """Validate ``isolation``; return the ``bwrap`` path when it is used.
 
     Raises:
-        ValueError: If ``isolation`` is not a known mode.
+        ValueError: If ``isolation`` is not a known mode, or the submission
+            could not be graded in a jail (checked before any builder runs).
         SandboxUnavailableError: If ``sandbox`` cannot run on this host.
     """
     if isolation not in ISOLATION_CHOICES:
         msg = f"isolation must be one of {', '.join(ISOLATION_CHOICES)}: {isolation}"
         raise ValueError(msg)
+    # Refuse builders whose code could not then be graded in a jail.
+    _load_sibling("jail.py").require_jail()
     if isolation == SANDBOX_ISOLATION and not docker_image:
         return require_sandbox()
     return None

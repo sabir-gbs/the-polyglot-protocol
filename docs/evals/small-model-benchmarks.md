@@ -159,7 +159,9 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   authentication".
 - **Grading jail**: every gate command and measured command runs under
   `bwrap`. The host root is read-only; the repository, the user's home,
-  temporary dirs and `/run` are empty; there is no network; and a private
+  temporary dirs, `/run`, `/mnt`, `/media` and `/srv` are empty (toolchain
+  folders under the home that `PATH` names come back read-only, a versioned
+  install's `bin` with its parent); there is no network; and a private
   process namespace hides host processes and ends background ones with the
   command. Only the staged workspace is writable. `XDG_RUNTIME_DIR` names an
   empty folder of the sandbox's own, because the host's is under `/run` and
@@ -170,14 +172,20 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   also refuses `cachestat`, which reports what another run left in the page
   cache. It stops 32-bit programs and covers x86-64 and AArch64 only. Runs
   still share the machine, so timing can pass information between them.
-  Records carry `grading_jail`.
-  Where `bwrap` cannot start (for example inside the eval Docker image),
-  commands run unjailed, the harness warns, and the field is `false`: rely on
-  the container itself, and treat the host's files as readable by submissions.
-- **Credential scrubbing**: gate subprocesses receive the host environment
-  minus credential-like variables (names containing `KEY`, `TOKEN`, `SECRET`,
-  `PASSWORD`, `CREDENTIAL`, `AUTH`, `COOKIE`, or prefixed `ANTHROPIC_`,
-  `OPENAI_`, `AWS_`, `AZURE_`, `GOOGLE_`, `GEMINI_`, `GH_`, `GITHUB_`, `HF_`).
+  Records carry `grading_jail`. Each jailed command and sandboxed builder may
+  run 4096 processes (not enforced for root), write files up to 4 GiB each and
+  dump no core, and the kernel kills it first when memory runs out; there is no
+  memory cap. A gate or benchmark that prints more than 16 million characters
+  fails.
+  Where `bwrap` cannot start, the grader, the measure step, trials, suites and
+  the stripped-copy check stop before running anything. Setting
+  `POLYGLOT_ALLOW_UNJAILED=1` lets them run unjailed (the harness warns and the
+  field is `false`); do that only in a disposable container or VM, as the eval
+  Docker image does, because submissions can then read its files and processes.
+- **Gate environment**: gate subprocesses receive only listed host variables
+  (`GATE_ENV_NAMES` in `scripts/grade-eval.py`, and `LC_*`): shell basics,
+  toolchain locations, and `TEST_DATABASE_URL` for the Postgres task. API keys,
+  tokens and other URLs never reach submitted code or its output.
 - **Trial tamper check**: `scripts/run-trial.py` fingerprints the task
   directory (including `node_modules` and symlink targets), `scripts/`, and
   `evals/task-inventory.json` before the agent runs and after every attempt;
@@ -190,9 +198,14 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   `run-ab-suite.py` default) runs the builder under bubblewrap (`bwrap`), with
   the same system calls refused and key listings blanked as in the grading
   jail. The host root is
-  read-only, and the repository, the user's home, temporary dirs, and `/run`
-  (Docker and other service sockets) are replaced by empty mounts, so no
-  task's `reference/` or `hidden-tests/` exists inside. Only the workspace, a
+  read-only, and the repository, the user's home, temporary dirs, `/run`
+  (Docker and other service sockets), `/mnt`, `/media` and `/srv` are
+  replaced by empty mounts, so no
+  task's `reference/` or `hidden-tests/` exists inside. The builder shares the
+  host's network so it can reach its model: it can use any TCP service on
+  localhost. Abstract Unix sockets (the X server, D-Bus) live in that network
+  too; Landlock keeps the builder off them on Linux 6.12 or newer, and the
+  harness warns where it cannot. Only the workspace, a
   fresh `HOME`, the usage log, the repo `.venv`, the shared `node_modules`
   that the provisioned workspace links to (fixed before the first attempt),
   the DNS resolver file, and files named on the agent command line come back.
@@ -201,12 +214,18 @@ Score per task = `passed_gates / applicable_gates`. Overall task outcome is
   the login file, `anthropic` gets a copy of `~/.claude/.credentials.json`,
   `openai` a copy of `~/.codex/auth.json`, and any other provider none. A
   refreshed login is copied back only if it is still a plain file laid out
-  like the original, so a builder can spoil its own tokens but cannot make the
-  harness copy another file. `run-ab-suite.py` refuses `home` and `cli-native` (exit `2`)
+  like the original with the same account fields (`account_id`, `accountUuid`,
+  `organizationUuid`, `auth_mode`, `OPENAI_API_KEY`, `email`), so a builder
+  cannot make the harness copy another file. The tokens themselves are not
+  checked: a builder can spoil them, and a Claude login has no account field,
+  so a builder that brings another account's token can swap it in there.
+  `run-ab-suite.py` refuses `home` and `cli-native` (exit `2`)
   unless `--allow-host-repo-access` is passed, and the report then flags those
   trials as uncontained. The sandbox needs `bwrap` and unprivileged user
   namespaces; without them the suite exits `2` before any trial.
-- **Residual risk**: host-mode trials can modify files outside the guarded
+- **Residual risk**: `home` and `cli-native` builders get the host's whole
+  environment except other providers' credential variables, and can read the
+  user's files. Host-mode trials can modify files outside the guarded
   paths (for example toolchains), so treat `home` and `cli-native` results as
   evidence against non-adversarial agents only and use `--isolation sandbox` or
   the `--docker-image` sandbox for adversarial or published runs. The sandbox path is covered by unit tests

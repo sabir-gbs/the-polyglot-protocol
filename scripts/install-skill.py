@@ -46,12 +46,21 @@ ALWAYS_EXCLUDED_NAMES: frozenset[str] = frozenset(
         "node_modules",
         ".DS_Store",
         "Thumbs.db",
+        # Secrets, as ``.dockerignore`` leaves them out.
+        ".aws",
+        ".netrc",
+        ".npmrc",
+        "credentials.json",
+        ".credentials.json",
     }
 )
 
 # Secrets and local environment files (``.env``, ``.env.local``, ...).
 ALWAYS_EXCLUDED_PREFIXES: tuple[str, ...] = (".env",)
-ALWAYS_EXCLUDED_SUFFIXES: tuple[str, ...] = (".log", ".tmp", ".bak", ".pyc")
+ALWAYS_EXCLUDED_SUFFIXES: tuple[str, ...] = (
+    ".log", ".tmp", ".bak", ".pyc",
+    ".env", ".pem", ".key",
+)  # fmt: skip
 
 DEV_ONLY_TOP_LEVEL: frozenset[str] = frozenset(
     {
@@ -247,6 +256,8 @@ def build_ignore_filter(
             if name in ALWAYS_EXCLUDED_NAMES
             or name.startswith(ALWAYS_EXCLUDED_PREFIXES)
             or name.endswith(ALWAYS_EXCLUDED_SUFFIXES)
+            # A link would copy in whatever it points at on this machine.
+            or (current / name).is_symlink()
         }
         # Finished plans and audit logs are history, not guidance.
         if current == workflow_dir:

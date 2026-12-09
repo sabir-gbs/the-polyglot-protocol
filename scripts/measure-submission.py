@@ -118,7 +118,7 @@ GPU_UTIL_QUERY = ["nvidia-smi", "pmon", "-c", "1", "-s", "u"]
 # standard input, so the command can neither read nor fake the report.
 HELPER_CODE = """
 import ctypes, json, os, resource, signal, subprocess, sys, time
-cmd, cwd = sys.argv[1], sys.argv[2]
+cmd, cwd, limit = sys.argv[1], sys.argv[2], int(sys.argv[3])
 token = sys.stdin.read()
 if sys.platform == "linux":
     libc = ctypes.CDLL(None)
@@ -158,7 +158,8 @@ ru = resource.getrusage(resource.RUSAGE_CHILDREN)
 rss = ru.ru_maxrss / 1024.0 if sys.platform == "darwin" else float(ru.ru_maxrss)
 print(json.dumps({"token": token, "exit": proc.returncode, "wall": wall,
                   "cpu": ru.ru_utime + ru.ru_stime, "rss": rss,
-                  "stdout": proc.stdout, "stderr": proc.stderr[-2000:]}))
+                  "stdout": proc.stdout if len(proc.stdout) <= limit else None,
+                  "stderr": proc.stderr[-2000:]}))
 """
 
 
@@ -441,8 +442,9 @@ def run_once(
     command_env = dict(os.environ) if env is None else env
     # The private HOME and TMPDIR sit next to the work folder.
     private = [Path(env[n]) for n in ("HOME", "TMPDIR") if env and n in env]
+    helper = [sys.executable, "-I", "-c", HELPER_CODE, command, str(workdir)]
     argv = _jail.wrap(
-        [sys.executable, "-I", "-c", HELPER_CODE, command, str(workdir)],
+        [*helper, str(_jail.OUTPUT_LIMIT)],
         root=ROOT,
         env=command_env,
         writable=[workdir, *private],
@@ -487,6 +489,8 @@ def run_once(
     if info["exit"] != 0:
         tail = str(info["stderr"]).strip()[-300:]
         return {"error": f"exit code {info['exit']}: {tail}"}
+    if info["stdout"] is None:
+        return {"error": f"output passed {_jail.OUTPUT_LIMIT} characters"}
     info["error"] = None
     info["gpu"] = usage.memory()
     info["gpu_time_ms"] = usage.time_ms()
@@ -1100,8 +1104,9 @@ def _check_trial_record(record: object, where: str) -> None:
     """Require the fields a measurement row is keyed by.
 
     Raises:
-        ValueError: If ``task_id`` or ``pair_id`` is missing or blank, or
-            ``seed`` is not an integer or null.
+        ValueError: If ``task_id`` or ``pair_id`` is missing or blank,
+            ``task_id`` is not a plain folder name, or ``seed`` is not an
+            integer or null.
     """
     if not isinstance(record, dict):
         msg = f"{where}: not a JSON object"
@@ -1111,6 +1116,10 @@ def _check_trial_record(record: object, where: str) -> None:
         if not isinstance(value, str) or not value.strip():
             msg = f"{where}: needs a non-empty {key}"
             raise ValueError(msg)
+    task_id = str(record["task_id"])
+    if _paths.safe_dir_slug(task_id) != task_id:
+        msg = f"{where}: unsafe task_id {task_id!r}"
+        raise ValueError(msg)
     seed = record.get("seed")
     if isinstance(seed, bool) or not isinstance(seed, int | None):
         msg = f"{where}: seed must be an integer or null, got {seed!r}"
@@ -1153,6 +1162,7 @@ def measure_run_dir(
     seen = set(done or ())
     text = (run_dir / "records.jsonl").read_text(encoding="utf-8")
     records = [json.loads(line) for line in text.splitlines() if line.strip()]
+    _paths.refuse_outward_links(run_dir)
     # Check every row first, so a bad one stops the run before any work.
     for number, record in enumerate(records, start=1):
         _check_trial_record(record, f"{run_dir / 'records.jsonl'} record {number}")
@@ -1271,6 +1281,11 @@ def main(argv: list[str] | None = None) -> int:
     # Measured code must not read this process's environment through /proc.
     _jail.hide_this_process()
     args = parser.parse_args(argv)
+    try:
+        _jail.require_jail()
+    except _jail.JailUnavailableError as exc:
+        print(exc, file=sys.stderr)
+        return 2
     tasks_dir: Path = args.tasks_dir
     if args.overwrite and args.run_dir is None:
         print("--overwrite needs --run-dir", file=sys.stderr)

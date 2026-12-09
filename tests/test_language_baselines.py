@@ -16,7 +16,8 @@ vlg = load_script("validate-language-guidance.py")
 LANGUAGES = REPO_ROOT / "docs" / "languages"
 GUIDELINES = REPO_ROOT / "docs" / "language-guidelines.md"
 DEEP_TS = LANGUAGES / "typescript" / "typescript.md"
-PIN_RE = re.compile(r"^\s*([A-Za-z0-9_.-]+)==([0-9][0-9.]*)\s*$", re.MULTILINE)
+# A hashed requirement continues on the next line, so a ``\`` may follow.
+PIN_RE = re.compile(r"^\s*([A-Za-z0-9_.-]+)==([0-9][0-9.]*)[ \t\\]*$", re.MULTILINE)
 
 
 def _text(path: Path) -> str:
@@ -48,6 +49,7 @@ def test_python_guide_pins_match_the_development_requirements() -> None:
         (n, v, required[n]) for n, v in guide if n in required and v != required[n]
     ]
     assert stale == []
+    assert set(required) >= {"ruff", "mypy", "pytest"}
     assert {n for n, _ in guide} >= {"ruff", "mypy", "pytest"}
 
 

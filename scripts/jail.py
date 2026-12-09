@@ -9,8 +9,9 @@ keyrings are not namespaced and would carry data from one run to the next (and
 show the caller's own keys). ``cachestat`` is refused too: it reports what an
 earlier run left in the shared page cache.
 
-Where bubblewrap cannot start (for example inside the eval Docker image),
-callers run the command as is and record that it was not jailed.
+Where bubblewrap cannot start, nothing runs unless ``ALLOW_UNJAILED_ENV`` is
+``1``, which a disposable container (the eval Docker image sets it) or VM may
+do; callers then run the command as is and record that it was not jailed.
 """
 
 from __future__ import annotations
@@ -21,15 +22,29 @@ import errno
 import functools
 import os
 import platform
+import resource
 import shutil
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
+from typing import IO
 
 PROBE_TIMEOUT_S = 30
 PR_SET_DUMPABLE = 4
+# Limits for each sandbox. Processes are counted per user namespace, so a fork
+# bomb stops inside it (the kernel does not limit root). Memory has no cap of
+# its own; the launcher makes sandboxed processes the first the kernel kills.
+PROCESS_LIMIT = 4096
+FILE_LIMIT_BYTES = 4 * 1024**3
+# Most characters of one output stream the harness keeps from submitted code.
+OUTPUT_LIMIT = 16 * 1024**2
+# Set to ``1`` only where the whole machine or container is the boundary.
+ALLOW_UNJAILED_ENV = "POLYGLOT_ALLOW_UNJAILED"
 # Folders tools write inside a shared ``node_modules`` (Vite fails without them).
 DEPS_CACHE_DIRS: tuple[str, ...] = (".cache", ".vite", ".vite-temp")
 # Toolchain folders under ``HOME`` that hold programs and packages, no secrets.
@@ -64,10 +79,27 @@ SECCOMP_ALLOW, SECCOMP_ERRNO = 0x7FFF0000, 0x00050000
 # Files that list the keys without a system call the filter would see.
 KEY_LISTINGS: tuple[str, ...] = ("/proc/keys", "/proc/key-users")
 # Hands the filter to bwrap through a pipe (it is far smaller than the buffer).
+# It first puts itself in a Landlock domain that cannot connect to abstract Unix
+# sockets made outside it (the X server, D-Bus): a builder shares the host's
+# network, where those live. Where the kernel is too old the call fails and
+# nothing changes. A setuid bwrap would lose its rights, so it is left alone.
 # Python ignores two signals and may set LC_CTYPE as it starts, so both are put
 # back: the command gets the signals and environment this process was given.
 SECCOMP_LAUNCHER = """
-import os, signal, sys
+import ctypes, os, signal, struct, sys
+libc = ctypes.CDLL(None)
+scope = struct.pack("QQQ", 0, 0, 1)
+ruleset = libc.syscall(444, scope, len(scope), 0)
+if ruleset >= 0:
+    if not os.stat(sys.argv[2]).st_mode & 0o4000:
+        libc.prctl(38, 1, 0, 0, 0)
+        libc.syscall(446, ruleset, 0)
+    os.close(ruleset)
+try:
+    with open("/proc/self/oom_score_adj", "w") as score:
+        score.write("1000")
+except OSError:
+    pass
 reader, writer = os.pipe()
 os.write(writer, bytes.fromhex(sys.argv[1]))
 os.close(writer)
@@ -150,6 +182,99 @@ def sandbox_command(bwrap: str, args: list[str]) -> list[str]:
     return [sys.executable, "-I", "-c", SECCOMP_LAUNCHER, program.hex(), bwrap, *args]
 
 
+def landlock_abi() -> int:
+    """Return the kernel's Landlock ABI version, or 0 or less where it has none."""
+    # landlock_create_ruleset with LANDLOCK_CREATE_RULESET_VERSION.
+    return int(ctypes.CDLL(None).syscall(444, None, 0, 1))
+
+
+def limit_command() -> list[str]:
+    """Return the ``prlimit`` prefix that caps a command run inside a sandbox."""
+    wanted = (
+        ("nproc", resource.RLIMIT_NPROC, PROCESS_LIMIT),
+        ("fsize", resource.RLIMIT_FSIZE, FILE_LIMIT_BYTES),
+    )
+    flags = []
+    for name, kind, value in wanted:
+        # A limit above the one this process already has cannot be set.
+        hard = resource.getrlimit(kind)[1]
+        flags.append(
+            f"--{name}={value if hard == resource.RLIM_INFINITY else min(value, hard)}"
+        )
+    return [shutil.which("prlimit") or "prlimit", *flags, "--core=0", "--"]
+
+
+def _kill_group(pid: int) -> None:
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pid, signal.SIGKILL)
+
+
+def _drain(group: int, stream: IO[str], into: list[str], over: threading.Event) -> None:
+    """Read ``stream`` into ``into``; past ``OUTPUT_LIMIT``, kill ``group``."""
+    size = 0
+    with stream:
+        while chunk := stream.read(65536):
+            size += len(chunk)
+            if size > OUTPUT_LIMIT:
+                over.set()
+                _kill_group(group)
+                return
+            into.append(chunk)
+
+
+def communicate_capped(
+    proc: subprocess.Popen[str], text: str | None, timeout: float
+) -> tuple[str, str] | None:
+    """Do ``proc.communicate`` for untrusted code, keeping a bounded output.
+
+    Args:
+        proc: Process with piped output, leading its own process group.
+        text: Text for its standard input, when that is a pipe.
+        timeout: Wall-clock limit in seconds.
+
+    Returns:
+        ``(stdout, stderr)``, or None when a stream passed ``OUTPUT_LIMIT``;
+        the process group is then killed.
+
+    Raises:
+        subprocess.TimeoutExpired: After killing the process group.
+
+    Time complexity:
+        O(T) for the run time T.
+
+    Space complexity:
+        O(OUTPUT_LIMIT).
+    """
+    over = threading.Event()
+    kept: list[list[str]] = []
+    readers = []
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            kept.append([])
+            args = (proc.pid, stream, kept[-1], over)
+            readers.append(threading.Thread(target=_drain, args=args, daemon=True))
+            readers[-1].start()
+    deadline = time.monotonic() + timeout
+    if proc.stdin is not None:
+        with contextlib.suppress(BrokenPipeError):
+            proc.stdin.write(text or "")
+        with contextlib.suppress(BrokenPipeError):
+            proc.stdin.close()
+    for reader in readers:
+        reader.join(max(0.0, deadline - time.monotonic()))
+    try:
+        if any(reader.is_alive() for reader in readers):
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        proc.wait(max(0.0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        _kill_group(proc.pid)
+        proc.wait()
+        raise
+    if over.is_set():
+        return None
+    return "".join(kept[0]), "".join(kept[1])
+
+
 def blank_key_listings() -> list[str]:
     """Return mounts, after ``--proc``, that leave ``KEY_LISTINGS`` empty."""
     return [
@@ -164,8 +289,9 @@ def masked_paths(root: Path) -> list[Path]:
     """Return host paths a sandbox hides behind empty tmpfs mounts.
 
     The repository, the user's home (agent logins, transcripts, other
-    clones), temporary dirs (other trials), and ``/run`` (the Docker socket,
-    D-Bus, and other service sockets) are hidden. A path inside another hidden
+    clones), temporary dirs (other trials), ``/run`` (the Docker socket,
+    D-Bus, and other service sockets), and ``/mnt``, ``/media`` and ``/srv``
+    (mounted drives and served files) are hidden. A path inside another hidden
     path is dropped, because it is already hidden.
 
     Args:
@@ -188,6 +314,10 @@ def masked_paths(root: Path) -> list[Path]:
         Path("/tmp"),  # noqa: S108
         Path("/var/tmp"),  # noqa: S108
         Path("/run"),
+        # Mounted drives and served folders hold backups and other clones.
+        Path("/mnt"),
+        Path("/media"),
+        Path("/srv"),
         Path(tempfile.gettempdir()),
         Path.home(),
         root,
@@ -207,7 +337,8 @@ def masked_paths(root: Path) -> list[Path]:
 def bwrap_path() -> str | None:
     """Return ``bwrap`` if it can build a jail on this host, else None.
 
-    The first failure prints a warning to standard error.
+    Where running unjailed was allowed, the first failure prints a warning to
+    standard error.
     """
     bwrap = shutil.which("bwrap")
     if bwrap is not None:
@@ -223,12 +354,47 @@ def bwrap_path() -> str | None:
             probe = None
         if probe is not None and probe.returncode == 0:
             return bwrap
-    print(
-        "warning: bubblewrap cannot start here, so submitted code is NOT jailed; "
-        "records say so",
-        file=sys.stderr,
-    )
+    if os.environ.get(ALLOW_UNJAILED_ENV) == "1":
+        print(
+            "warning: bubblewrap cannot start here, so submitted code is NOT "
+            "jailed; records say so",
+            file=sys.stderr,
+        )
     return None
+
+
+class JailUnavailableError(ValueError):
+    """Submitted code would run unjailed and the operator did not allow that."""
+
+
+def require_jail() -> str | None:
+    """Return ``bwrap``, or None where running unjailed was allowed.
+
+    Call this before doing any work that ends in running submitted code.
+
+    Returns:
+        The path of ``bwrap``, or None when no jail can start and
+        ``ALLOW_UNJAILED_ENV`` is ``1``.
+
+    Raises:
+        JailUnavailableError: If no jail can start and that was not allowed.
+
+    Time complexity:
+        O(1) after the first probe.
+
+    Space complexity:
+        O(1).
+    """
+    bwrap = bwrap_path()
+    if bwrap is None and os.environ.get(ALLOW_UNJAILED_ENV) != "1":
+        msg = (
+            "error: bubblewrap cannot start here, so submitted code would run "
+            "with your files, network and processes in reach. Install or enable "
+            f"bubblewrap, or set {ALLOW_UNJAILED_ENV}=1 inside a disposable "
+            "container or VM."
+        )
+        raise JailUnavailableError(msg)
+    return bwrap
 
 
 def _toolchain_dirs(env: dict[str, str]) -> list[Path]:
@@ -330,10 +496,11 @@ def wrap(
             jail's ``/dev`` otherwise has none.
 
     Returns:
-        The full argument list, or ``argv`` unchanged when no jail can start.
+        The full argument list, or ``argv`` unchanged when no jail can start
+        and running unjailed was allowed.
 
     Raises:
-        None.
+        JailUnavailableError: If no jail can start and that was not allowed.
 
     Time complexity:
         O(P), where P is the number of ``PATH`` entries.
@@ -341,7 +508,7 @@ def wrap(
     Space complexity:
         O(P).
     """
-    bwrap = bwrap_path()
+    bwrap = require_jail()
     if bwrap is None:
         return argv
     masked = masked_paths(root)
@@ -365,7 +532,7 @@ def wrap(
         cmd += ["--bind", str(path.resolve()), str(path.resolve())]
     for device in devices or []:
         cmd += ["--dev-bind", str(device), str(device)]
-    cmd += ["--chdir", str(writable[0].resolve()), "--", *argv]
+    cmd += ["--chdir", str(writable[0].resolve()), "--", *limit_command(), *argv]
     return sandbox_command(bwrap, cmd)
 
 

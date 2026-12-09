@@ -1370,6 +1370,8 @@ def _run_review_cli(
         "PATH": f"{bin_dir}:{Path(sys.executable).parent}",
         "STUB_DIR": str(harness.stub_dir),
         "HOME": str(harness.stub_dir),
+        # This PATH has no bwrap, and the graded task is the test's own stub.
+        "POLYGLOT_ALLOW_UNJAILED": "1",
     }
     return subprocess.run(
         [
